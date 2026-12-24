@@ -26,6 +26,14 @@ import {
   Row,
 } from "pkg:postgres/client"
 
+/// The failed step is the result; closing its session cannot improve on it.
+function abandon(client: =Client): void {
+  return match postgres.close(client: client) {
+    Ok(_) => void,
+    Err(_) => void,
+  }
+}
+
 function testConfiguration(unused: Int): Result<Config, PostgresError> {
   if (unused != 0) {
     return Err(Protocol(message: "testConfiguration expects sentinel 0"))
@@ -47,11 +55,11 @@ function failed(step: =QueryStep): Result<=Client, PostgresError> {
   return match step {
     QuerySucceeded(=client, _) => Ok(client),
     QueryRejected(=client, fields) => {
-      let _ = postgres.close(client: client)
+      abandon(client: client)
       produce Err(Server(fields: fields))
     },
     QueryInvalid(=client, error) => {
-      let _ = postgres.close(client: client)
+      abandon(client: client)
       produce Err(error)
     },
     QueryConnectionLost(error) => Err(error),
@@ -61,15 +69,15 @@ function failed(step: =QueryStep): Result<=Client, PostgresError> {
 function failBatch(step: =BatchQueryStep, message: String): Result<=Client, PostgresError> {
   return match step {
     BatchSucceeded(=client, _) => {
-      let _ = postgres.close(client: client)
+      abandon(client: client)
       produce Err(Protocol(message: message))
     },
     BatchRejected(=client, _, fields) => {
-      let _ = postgres.close(client: client)
+      abandon(client: client)
       produce Err(Server(fields: fields))
     },
     BatchInvalid(=client, error) => {
-      let _ = postgres.close(client: client)
+      abandon(client: client)
       produce Err(error)
     },
     BatchConnectionLost(error) => Err(error),
@@ -103,7 +111,7 @@ function verifyBatch(client: =Client): Result<=Client, PostgresError> {
           ),
         ],
       ) => if (bytes.toUtf8(of: found) != Some("pipelined")) {
-        let _ = postgres.close(client: afterMixed)
+        abandon(client: afterMixed)
         produce Err(Protocol(message: "queryBatch returned unexpected row value"))
       } else {
         produce match postgres.queryBatch(
@@ -197,15 +205,15 @@ async function run(unused: Int): AsyncResult<Int, PostgresError> {
       }
     },
     QuerySucceeded(client: =done, result: _) => {
-      let _ = postgres.close(client: done)
+      abandon(client: done)
       produce Ok(3)
     },
     QueryRejected(client: =done, fields) => {
-      let _ = postgres.close(client: done)
+      abandon(client: done)
       produce Err(Server(fields: fields))
     },
     QueryInvalid(client: =done, error) => {
-      let _ = postgres.close(client: done)
+      abandon(client: done)
       produce Err(error)
     },
     QueryConnectionLost(error) => Err(error),

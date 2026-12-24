@@ -70,6 +70,7 @@ import {
   Paused,
 } from "posix:net"
 import "posix:io/fd" as stream
+import "posix:internal/cleanup" as failures
 import "posix:internal/http_transfer_worker" as transferKernel
 import {
   type Config,
@@ -444,7 +445,11 @@ function created(
       produce match step {
         ServerOpened(=server) => Ok(server),
         ServerOpenFailed(=afterOpen, error) => {
-          let _ = net.close(reactor: afterOpen)
+          match net.close(reactor: afterOpen) {
+            Ok(_) => void,
+            // The server never opened, so the open failure is the cause.
+            Err(_) => void,
+          }
           produce Err(error)
         },
       }
@@ -655,9 +660,9 @@ function startTransfer(
       stream: body,
     ) {
       WriteChannelAdoptFailed(=afterAdopt, =returnedBody, error) => {
-        let _ = stream.close(stream: returnedBody)
-        let _ = stream.close(stream: events)
-        let _ = transferKernel.cancel(task: task)
+        let bodyClosed = failures.withCloseStep(error: error, step: stream.close(stream: returnedBody))
+        let eventsClosed = failures.withCloseStep(error: bodyClosed, step: stream.close(stream: events))
+        let failure = cancelAfterFailure(task: task, error: eventsClosed)
         produce TransferStartRejected(
           server: Server(
             reactor: afterAdopt,
@@ -672,7 +677,7 @@ function startTransfer(
               ),
             ),
           ),
-          error: NetworkError(error: error),
+          error: NetworkError(error: failure),
         )
       },
       WriteChannelAdopted(=afterBody, bodyChannel) => match net.adoptRead(
@@ -680,8 +685,8 @@ function startTransfer(
         stream: events,
       ) {
         ReadChannelAdoptFailed(=afterAdopt, =returnedEvents, error) => {
-          let _ = stream.close(stream: returnedEvents)
-          let _ = transferKernel.cancel(task: task)
+          let eventsClosed = failures.withCloseStep(error: error, step: stream.close(stream: returnedEvents))
+          let failure = cancelAfterFailure(task: task, error: eventsClosed)
           produce match net.closeWriteChannel(
             reactor: afterAdopt,
             channel: bodyChannel,
@@ -701,7 +706,7 @@ function startTransfer(
                     ),
                   ),
                 ),
-                error: NetworkError(error: error),
+                error: NetworkError(error: failure),
               ),
           }
         },
@@ -1466,7 +1471,7 @@ function watchClient(
 ): =ActionStep {
   return match net.watch(reactor: reactor, connection: connection, interest: interest) {
     WatchFailed(=next, error) => {
-      let _ = dropClientState(state: state)
+      dropClientState(state: state)
       produce ActionRejected(
         server: Server(
           reactor: next,
@@ -1477,7 +1482,7 @@ function watchClient(
       )
     },
     Watching(=next) => {
-      let _ = dropClientState(state: restore)
+      dropClientState(state: restore)
       produce ActionAccepted(server: Server(
         reactor: next,
         listener: listener,
@@ -1569,7 +1574,7 @@ export function closeClient(server: =Server, connection: Connection): =ActionSte
     },
     =other => match net.closeConnection(reactor: reactor, connection: connection) {
         RegistrationClosed(=next) => {
-          let _ = dropClientState(state: other)
+          dropClientState(state: other)
           produce ActionAccepted(server: Server(
             reactor: next, listener: listener, clients: rest,
           ))
@@ -1608,21 +1613,37 @@ function discardTransfers(
         clients: rest,
       ),
       =other => {
-        let _ = dropClientState(state: other)
+        dropClientState(state: other)
         produce discardTransfers(reactor: reactor, clients: rest)
       },
     },
   }
 }
 
-function dropClientState(state: =ClientState): Int {
+/// Stop a worker whose exchange nobody is waiting for any more, so there is no
+/// event left to carry a cancellation failure.
+function abandonTransfer(task: =TransferTask): void {
+  return match transferKernel.cancel(task: task) {
+    KernelCancelled => void,
+    KernelCancelFailed(_) => void,
+  }
+}
+
+/// Stop a worker after another failure, reporting a cancellation failure too.
+function cancelAfterFailure(task: =TransferTask, error: SystemError): SystemError {
+  return match transferKernel.cancel(task: task) {
+    KernelCancelled => error,
+    KernelCancelFailed(message) => failures.withCleanupFailure(error: error, cleanup: "kernel cancel failed: " + message),
+  }
+}
+
+function dropClientState(state: =ClientState): void {
   return match state {
     ReadingHttp(_) | AwaitingHttpResponse(_, _, _) | Writing(_, _, _, _) | ReadingRaw | Closing
-      | ReadingBody(_, _, _, _) | BodyFinished(_, _, _, _) | StreamingResponse(_, _, _, _) => 0,
+      | ReadingBody(_, _, _, _) | BodyFinished(_, _, _, _) | StreamingResponse(_, _, _, _) => void,
     Transferring(=transfer) => {
       let TransferState(=task, _, _, _, _, _) = transfer
-      let _ = transferKernel.cancel(task: task)
-      produce 0
+      produce abandonTransfer(task: task)
     },
   }
 }
@@ -2123,7 +2144,7 @@ function consumeTransferDone(
   let status = match bytes.readI32Be(of: payload, at: 0) | Err(_) => 0 | Ok(value) => value
   let uploaded = match bytes.readI32Be(of: payload, at: 4) | Err(_) => 0 | Ok(value) => value
   let downloaded = match bytes.readI32Be(of: payload, at: 8) | Err(_) => 0 | Ok(value) => value
-  let _ = transferKernel.finish(task: task)
+  let finished = transferKernel.finish(task: task)
   let =afterChannels = closeTransferChannels(
     reactor: reactor, input: input, events: events,
   )
@@ -2136,12 +2157,18 @@ function consumeTransferDone(
       listener: listener,
       clients: remaining,
     ),
-    event: HttpTransferCompleted(
-      connection: connection,
-      status: status,
-      uploadedBytes: uploaded,
-      downloadedBytes: downloaded,
-    ),
+    event: match finished {
+      KernelFinished => HttpTransferCompleted(
+        connection: connection,
+        status: status,
+        uploadedBytes: uploaded,
+        downloadedBytes: downloaded,
+      ),
+      KernelFinishFailed(message) => HttpTransferFailed(
+        connection: connection,
+        error: TransferError(message: "kernel finish failed: " + message),
+      ),
+    },
   )
 }
 
@@ -3161,7 +3188,10 @@ function finishTransferFailure(
   error: TransferError,
 ): =NextStep {
   let TransferState(=task, input, events, _, _, _) = transfer
-  let _ = transferKernel.cancel(task: task)
+  let reported = match transferKernel.cancel(task: task) {
+    KernelCancelled => error,
+    KernelCancelFailed(message) => TransferError(message: error.message + "; kernel cancel failed: " + message),
+  }
   let =afterChannels = closeTransferChannels(
     reactor: reactor, input: input, events: events,
   )
@@ -3174,13 +3204,13 @@ function finishTransferFailure(
       listener: listener,
       clients: remaining,
     ),
-    event: HttpTransferFailed(connection: connection, error: error),
+    event: HttpTransferFailed(connection: connection, error: reported),
   )
 }
 
 function discardTransfer(reactor: =Reactor, transfer: =TransferState): =Reactor {
   let TransferState(=task, input, events, _, _, _) = transfer
-  let _ = transferKernel.cancel(task: task)
+  abandonTransfer(task: task)
   return closeTransferChannels(reactor: reactor, input: input, events: events)
 }
 
@@ -3268,7 +3298,7 @@ function serviceConnection(
           error: TransferError(message: "client disconnected during HTTPS transfer"),
         ),
         =other => {
-          let _ = dropClientState(state: other)
+          dropClientState(state: other)
           produce closeForEvent(
             reactor: reactor, listener: listener, clients: rest,
             connection: connection,
@@ -3662,7 +3692,7 @@ function queueWrite(
       error: NetworkError(error: error),
     ),
     Watching(=next) => {
-      let _ = dropClientState(state: restore)
+      dropClientState(state: restore)
       produce ActionAccepted(server: Server(
         reactor: next,
         listener: listener,
@@ -3992,7 +4022,7 @@ function deliverBodyChunk(
 ): =NextStep {
   return match net.watch(reactor: reactor, connection: connection, interest: interest) {
     WatchFailed(=next, error) => {
-      let _ = dropClientState(state: state)
+      dropClientState(state: state)
       produce ServerFailed(
         server: Server(
           reactor: next,
@@ -4003,7 +4033,7 @@ function deliverBodyChunk(
       )
     },
     Watching(=next) => {
-      let _ = dropClientState(state: undelivered)
+      dropClientState(state: undelivered)
       produce EventReady(
         server: Server(
           reactor: next,

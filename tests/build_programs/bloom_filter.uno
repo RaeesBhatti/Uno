@@ -6,8 +6,8 @@ import "uno:string" as string
 
 type Failure = Failure(message: String)
 
-function require(condition: Bool, message: String): Result<Int, Failure> {
-  return condition ? Ok(0) : Err(Failure(message: message))
+function require(condition: Bool, message: String): Result<void, Failure> {
+  return condition ? Ok(void) : Err(Failure(message: message))
 }
 
 function insertRange(filter: BloomFilter, from: Int, to: Int): BloomFilter {

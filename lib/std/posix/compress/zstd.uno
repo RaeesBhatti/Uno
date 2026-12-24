@@ -133,10 +133,11 @@ extern "<stdlib.h>" for posix {
 
 extern "<string.h>" for posix {
   function "memcpy" as copyBytes(destination: *Storage, source: *Bytes, count: HostSize): Pointer
-  function "memcpy" as copyStorage(destination: *Storage, source: *Storage, count: HostSize): Pointer
-  function "memcpy" as copyErrorName(destination: *Storage, source: ErrorName, count: HostSize): Pointer
+  function "memcpy" as copyStorage(destination: *Storage, source: *Storage, count: HostSize): void
+  function "memcpy" as copyErrorName(destination: *Storage, source: ErrorName, count: HostSize): void
   function "strlen" as errorNameLength(name: ErrorName): HostSize
-  function "memset" as fill(destination: *Storage, value: CInt, count: HostSize): Pointer
+  function "memset" as fill(destination: *Storage, value: CInt, count: HostSize): void
+  function "memset" as filledPointer(destination: *Storage, value: CInt, count: HostSize): Pointer
 }
 
 type CompressSymbols = CompressSymbols(
@@ -233,11 +234,20 @@ function withErrorDetail(primary: ZstdError, extra: String): ZstdError {
   return ZstdError(message: primary.message + "; " + extra)
 }
 
+/// `dlerror` forgets the failure it reports, so one read leaves only the next
+/// loader call's own failure pending.
+function clearLoaderError(): void {
+  return match loaderError() == noLoaderError {
+    true => void,
+    false => void,
+  }
+}
+
 function openLibraryCandidates(candidates: List<String>, prefix: String): Result<Library, ZstdError> {
   return match candidates {
     [] => Err(ZstdError(message: prefix + ": system libzstd is unavailable")),
     [candidate, ...rest] => {
-      loaderError()
+      clearLoaderError()
       let mode = match loadImmediately.value + keepLocal.value {
         Ok(value) => CInt(value: value),
         Err(_) => panic("zstd loader flags overflow"),
@@ -263,7 +273,7 @@ function openLibraryCandidates(candidates: List<String>, prefix: String): Result
 }
 
 function loadSymbol(library: Library, name: String, prefix: String): Result<Symbol, ZstdError> {
-  loaderError()
+  clearLoaderError()
   let found = findSymbol(library: library, name: *name)
   let error = loaderError()
   return if (found != noSymbol && error == noLoaderError) {
@@ -494,13 +504,14 @@ export function startCompress(level: Int): Result<=ZstdCompressor, ZstdError> {
           endSetParam(fn: setParamFn)
           if (callIsError(fn: *isErrorFn, code: paramResult).value != 0) {
             let reason = readErrorName(name: callGetErrorName(fn: *getErrorNameFn, code: paramResult))
-            let _ = callFreeCCtx(fn: *freeFn, cctx: cctx)
+            let freed = callIsError(fn: *isErrorFn, code: callFreeCCtx(fn: *freeFn, cctx: cctx)).value == 0
             endCompressStream(fn: compressFn)
             endFreeCCtx(fn: freeFn)
             endIsError(fn: isErrorFn)
             endGetErrorName(fn: getErrorNameFn)
             let closed = closeLibrary(library: library).value
-            let primary = ZstdError(message: "zstd.compress: ZSTD_CCtx_setParameter: " + reason)
+            let rejected = ZstdError(message: "zstd.compress: ZSTD_CCtx_setParameter: " + reason)
+            let primary = freed ? rejected : withErrorDetail(primary: rejected, extra: "ZSTD_freeCCtx failed")
             produce Err(if (closed == 0) {
               produce primary
             } else {
@@ -509,16 +520,17 @@ export function startCompress(level: Int): Result<=ZstdCompressor, ZstdError> {
           } else {
             produce match allocateBuffer(capacity: defaultScratchBytes, prefix: "zstd.compress") {
               Err(error) => {
-                let _ = callFreeCCtx(fn: *freeFn, cctx: cctx)
+                let freed = callIsError(fn: *isErrorFn, code: callFreeCCtx(fn: *freeFn, cctx: cctx)).value == 0
                 endCompressStream(fn: compressFn)
                 endFreeCCtx(fn: freeFn)
                 endIsError(fn: isErrorFn)
                 endGetErrorName(fn: getErrorNameFn)
+                let primary = freed ? error : withErrorDetail(primary: error, extra: "ZSTD_freeCCtx failed")
                 let closed = closeLibrary(library: library).value
                 produce Err(if (closed == 0) {
-                  produce error
+                  produce primary
                 } else {
-                  produce withErrorDetail(primary: error, extra: "dlclose failed for system libzstd")
+                  produce withErrorDetail(primary: primary, extra: "dlclose failed for system libzstd")
                 })
               },
               Ok(=scratch) => {
@@ -576,7 +588,7 @@ function drainCompressPush(
     return DrainCompressOk(compressor: done, chunks: chunks)
   }
   let Buffer(=scratchStorage, =scratchReservation, scratchCapacity) = scratch
-  let outputPointer = fill(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
+  let outputPointer = filledPointer(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
   setOutDst(of: *outBuf, to: outputPointer)
   setOutSize(of: *outBuf, to: HostSize(value: scratchCapacity))
   setOutPos(of: *outBuf, to: HostSize(value: 0))
@@ -614,8 +626,8 @@ function drainCompressPush(
       Err(error) => Err(error),
       Ok(=destination) => {
         let Buffer(=destStorage, =destReservation, _) = destination
-        let _ = copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
-        let _ = fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
+        copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
+        fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
         produce Ok(byteModule.adoptStorage(storage: destStorage, initializedBytes: produced, reservation: destReservation))
       },
     }
@@ -802,7 +814,7 @@ function drainCompressFinish(
   setInSrc(of: *inBuf, to: noConstPointer)
   setInSize(of: *inBuf, to: HostSize(value: 0))
   setInPos(of: *inBuf, to: HostSize(value: 0))
-  let outputPointer = fill(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
+  let outputPointer = filledPointer(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
   setOutDst(of: *outBuf, to: outputPointer)
   setOutSize(of: *outBuf, to: HostSize(value: scratchCapacity))
   setOutPos(of: *outBuf, to: HostSize(value: 0))
@@ -839,8 +851,8 @@ function drainCompressFinish(
       Err(error) => Err(error),
       Ok(=destination) => {
         let Buffer(=destStorage, =destReservation, _) = destination
-        let _ = copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
-        let _ = fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
+        copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
+        fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
         produce Ok(byteModule.adoptStorage(storage: destStorage, initializedBytes: produced, reservation: destReservation))
       },
     }
@@ -972,16 +984,17 @@ export function startDecompress(maximumOutputBytes: Int): Result<=ZstdDecompress
         } else {
           produce match allocateBuffer(capacity: scratchCapacity, prefix: "zstd.decompress") {
             Err(error) => {
-              let _ = callFreeDCtx(fn: *freeFn, dctx: dctx)
+              let freed = callIsError(fn: *isErrorFn, code: callFreeDCtx(fn: *freeFn, dctx: dctx)).value == 0
               endDecompressStream(fn: decompressFn)
               endFreeDCtx(fn: freeFn)
               endIsError(fn: isErrorFn)
               endGetErrorName(fn: getErrorNameFn)
+              let primary = freed ? error : withErrorDetail(primary: error, extra: "ZSTD_freeDCtx failed")
               let closed = closeLibrary(library: library).value
               produce Err(if (closed == 0) {
-                produce error
+                produce primary
               } else {
-                produce withErrorDetail(primary: error, extra: "dlclose failed for system libzstd")
+                produce withErrorDetail(primary: primary, extra: "dlclose failed for system libzstd")
               })
             },
             Ok(=scratch) => {
@@ -1119,7 +1132,7 @@ function drainDecompressPush(
   } else {
     produce exactAdd(left: remainingBudget, right: 1, message: "zstd decompress step capacity overflow")
   }
-  let outputPointer = fill(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
+  let outputPointer = filledPointer(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
   setOutDst(of: *outBuf, to: outputPointer)
   setOutSize(of: *outBuf, to: HostSize(value: stepCapacity))
   setOutPos(of: *outBuf, to: HostSize(value: 0))
@@ -1207,8 +1220,8 @@ function drainDecompressPush(
       Err(error) => Err(error),
       Ok(=destination) => {
         let Buffer(=destStorage, =destReservation, _) = destination
-        let _ = copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
-        let _ = fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
+        copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
+        fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
         produce Ok(byteModule.adoptStorage(storage: destStorage, initializedBytes: produced, reservation: destReservation))
       },
     }

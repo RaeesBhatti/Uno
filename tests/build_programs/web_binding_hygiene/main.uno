@@ -5,8 +5,7 @@ type Special = Special(constructor: String, value: Int)
 
 function cents(value: Int): Int { return value }
 function select(first: Int, second: Int): Int {
-  second
-  return first
+  return second == 0 ? first : second
 }
 function parameter(value: Int): Int {
   let nested = if (value > 0) {
@@ -18,8 +17,7 @@ function parameter(value: Int): Int {
 }
 function pattern(): Int {
   let Pair(value: cents, marker: marker) = Pair(value: cents(value: 42), marker: 0)
-  marker
-  return cents
+  return marker == 0 ? cents : marker
 }
 function imported(): Int {
   let provided = provider.value()

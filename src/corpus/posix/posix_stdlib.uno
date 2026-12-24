@@ -6,9 +6,17 @@ import "posix:path"
 import { type Path } from "posix:path"
 import "posix:fs"
 import "posix:io/fd" as stream
+import { type CloseStep, StreamClosed, StreamCloseFailed } from "posix:io/fd"
 import "posix:clock"
 import "posix:crypto/random"
 import "posix:system"
+
+function requireClosed(step: CloseStep): void {
+  return match step {
+    StreamClosed => void,
+    StreamCloseFailed(error) => panic("stream close failed: " + error.message),
+  }
+}
 
 function writeFixture(pathValue: Path, contents: Bytes): Int {
   return match fs.createWrite(path: pathValue) {
@@ -49,7 +57,7 @@ function fileStreamProbe(filePath: Path): Int {
       let =step = stream.read(stream: readStream, maximumBytes: 4)
       produce match step {
         StreamData(=next, contents) => {
-          let _ = stream.close(stream: next)
+          requireClosed(step: stream.close(stream: next))
           if (bytes.toIntList(of: contents) == [65, 0, 66, 255]) {
             produce 0
           } else {
@@ -57,15 +65,15 @@ function fileStreamProbe(filePath: Path): Int {
           }
         },
         StreamEnd(=next) => {
-          let _ = stream.close(stream: next)
+          requireClosed(step: stream.close(stream: next))
           produce 82
         },
         StreamReadWouldBlock(=next) => {
-          let _ = stream.close(stream: next)
+          requireClosed(step: stream.close(stream: next))
           produce 83
         },
         StreamReadFailed(=next, _) => {
-          let _ = stream.close(stream: next)
+          requireClosed(step: stream.close(stream: next))
           produce 84
         },
       }

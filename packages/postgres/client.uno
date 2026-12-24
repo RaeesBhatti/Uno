@@ -92,6 +92,7 @@ import {
   TlsExchangeFailed,
   ClientContextConnectFailed,
   ClientContextConnected,
+  TlsClosed,
 } from "posix:net/tls"
 import "posix:net" as net
 import {
@@ -371,7 +372,7 @@ async function connectPoolEncrypted(
           transport: PoolEncrypted(context: context), error: Transport(error: error),
         )),
         SocketEnd(=ended) => {
-          let _ = tcp.close(socket: ended)
+          abandonSocket(socket: ended)
           produce Ok(PoolTransportFailed(
             transport: PoolEncrypted(context: context), error: ConnectionClosed,
           ))
@@ -389,7 +390,7 @@ async function connectPoolEncrypted(
               timeoutMilliseconds: timeoutMilliseconds,
             ) {
               ClientContextConnectFailed(=nextContext, =remaining, error) => {
-                let _ = net.close(reactor: remaining)
+                abandonReactor(reactor: remaining)
                 produce Ok(PoolTransportFailed(
                   transport: PoolEncrypted(context: nextContext),
                   error: Tls(error: error),
@@ -411,13 +412,13 @@ async function connectPoolEncrypted(
             }
           },
           [78] => {
-            let _ = tcp.close(socket: answered)
+            abandonSocket(socket: answered)
             produce Ok(PoolTransportFailed(
               transport: PoolEncrypted(context: context), error: TlsRefused,
             ))
           },
           _ => {
-            let _ = tcp.close(socket: answered)
+            abandonSocket(socket: answered)
             produce Ok(PoolTransportFailed(
               transport: PoolEncrypted(context: context),
               error: Protocol(message: "unexpected PostgreSQL SSLRequest response"),
@@ -642,16 +643,16 @@ function reusableClient(client: =Client): Result<=Client, PostgresError> {
     QuerySucceeded(=ready, result) => match result.transactionStatus {
       Idle => Ok(ready),
       _ => {
-        let _ = close(client: ready)
+        abandonClient(client: ready)
         produce Err(Protocol(message: "PostgreSQL pool session remained in a transaction"))
       },
     },
     QueryRejected(=failed, fields) => {
-      let _ = close(client: failed)
+      abandonClient(client: failed)
       produce Err(Server(fields: fields))
     },
     QueryInvalid(=failed, error) => {
-      let _ = close(client: failed)
+      abandonClient(client: failed)
       produce Err(error)
     },
     QueryConnectionLost(error) => Err(error),
@@ -673,7 +674,7 @@ export function closePool(pool: =ConnectionPool): Result<ClientClosed, PostgresE
   match transport {
     PoolPlain => void,
     PoolEncrypted(=context) => {
-      let _ = tls.closeClientContext(context: context)
+      let TlsClosed = tls.closeClientContext(context: context)
       produce void
     },
   }
@@ -1394,17 +1395,17 @@ function waitNotificationUntil(listener: =TlsListener, deadline: Int): =TlsNotif
       notification: notification,
     ),
     ReceivedFailure(error) => {
-      let _ = closeLink(link: link)
+      abandonLink(link: link)
       produce TlsListenerFailed(error: error)
     },
     ReceivedNothing(rest) => match link {
       Plain(=reactor, _, _) => {
-        let _ = net.close(reactor: reactor)
+        abandonReactor(reactor: reactor)
         produce TlsListenerFailed(error: Protocol(message: "TLS listener was not encrypted"))
       },
       Encrypted(=stream, commandTimeout) => match millisecondsUntil(deadline: deadline) {
         Err(error) => {
-          let _ = tls.close(stream: stream)
+          abandonSession(stream: stream)
           produce TlsListenerFailed(error: error)
         },
         Ok(0) => TlsNotificationPending(listener: TlsListener(client: Client(
@@ -1416,7 +1417,7 @@ function waitNotificationUntil(listener: =TlsListener, deadline: Int): =TlsNotif
           TlsReadData(=next, data) => {
             let combined = bytes.concat(left: rest, right: data)
             produce if (bytes.length(of: combined) > maximumBufferedBytes) {
-              let _ = tls.close(stream: next)
+              abandonSession(stream: next)
               produce TlsListenerFailed(error: Protocol(
                 message: "PostgreSQL notification buffer exceeds limit",
               ))
@@ -1439,11 +1440,11 @@ function waitNotificationUntil(listener: =TlsListener, deadline: Int): =TlsNotif
             )),
           ),
           TlsReadEof(=next) => {
-            let _ = tls.close(stream: next)
+            abandonSession(stream: next)
             produce TlsListenerFailed(error: ConnectionClosed)
           },
           TlsReadTimeoutFailed(=reactor, error) => {
-            let _ = net.close(reactor: reactor)
+            abandonReactor(reactor: reactor)
             produce TlsListenerFailed(error: Tls(error: error))
           },
         },
@@ -1741,7 +1742,7 @@ export async function connectTls(
         SocketWritten(=requested) => match tcp.read(socket: requested, maximumBytes: 1) {
           SocketReadFailed(error) => Err(Transport(error: error)),
           SocketEnd(=ended) => {
-            let _ = tcp.close(socket: ended)
+            abandonSocket(socket: ended)
             produce Err(ConnectionClosed)
           },
           SocketData(=answered, reply) => match bytes.toIntList(of: reply) {
@@ -1759,11 +1760,11 @@ export async function connectTls(
               ),
             },
             [78] => {
-              let _ = tcp.close(socket: answered)
+              abandonSocket(socket: answered)
               produce Err(TlsRefused)
             },
             _ => {
-              let _ = tcp.close(socket: answered)
+              abandonSocket(socket: answered)
               produce Err(Protocol(message: "unexpected PostgreSQL SSLRequest response"))
             },
           },
@@ -1781,7 +1782,7 @@ async function startSession(
 ): AsyncResult<=Client, PostgresError> {
   return match wire.startup(user: user, database: database) {
     Err(error) => {
-      let _ = closeLink(link: link)
+      abandonLink(link: link)
       produce Err(Protocol(message: error.message))
     },
     Ok(startup) => match send(link: link, contents: startup) {
@@ -1812,7 +1813,7 @@ async function connectShared(
   ) = configuration
   return match net.waitTimeout(milliseconds: timeoutMilliseconds) {
     Err(error) => {
-      let _ = net.close(reactor: reactor)
+      abandonReactor(reactor: reactor)
       produce Err(Transport(error: error))
     },
     Ok(timeout) => match tcp.connectOn(
@@ -1822,7 +1823,7 @@ async function connectShared(
       timeoutMilliseconds: timeoutMilliseconds,
     ) {
       SocketConnectFailed(=remaining, error) => {
-        let _ = net.close(reactor: remaining)
+        abandonReactor(reactor: remaining)
         produce Err(Transport(error: error))
       },
       SocketConnected(=connected) => {
@@ -1859,7 +1860,7 @@ function detachShared(client: =Client): =SharedPoolOpenStep {
     // connectShared only establishes plaintext sessions; a TLS session owns
     // its engine and cannot be detached onto a shared reactor.
     Encrypted(=stream, _) => {
-      let _ = tls.close(stream: stream)
+      abandonSession(stream: stream)
       produce SharedPoolOpenFailed(error: Protocol(
         message: "TLS sessions cannot join a shared PostgreSQL pool",
       ))
@@ -1949,7 +1950,7 @@ export function queryBatch(
               timeoutMilliseconds: timeoutMilliseconds,
             ) {
               TlsExchangeStartFailed(=reactor, error) => {
-                let _ = net.close(reactor: reactor)
+                abandonReactor(reactor: reactor)
                 produce BatchConnectionLost(error: Tls(error: error))
               },
               TlsExchangeStarted(=exchange) => driveTlsBatchExchange(
@@ -2145,7 +2146,7 @@ function collectCommand(
               ),
             )
           } else {
-            let _ = closeLink(link: next)
+            abandonLink(link: next)
             produce CommandConnectionLost(error: Protocol(
               message: "PostgreSQL did not acknowledge a prepared-statement command",
             ))
@@ -2180,7 +2181,7 @@ function collectCommand(
             rejected: rejected,
           ),
           Err(error) => {
-            let _ = closeLink(link: next)
+            abandonLink(link: next)
             produce CommandConnectionLost(error: error)
           },
         }
@@ -2886,7 +2887,7 @@ export function close(client: =Client): Result<ClientClosed, PostgresError> {
   ) = client
   return match wire.terminate(unused: 0) {
     Err(error) => {
-      let _ = closeLink(link: connected)
+      abandonLink(link: connected)
       produce Err(Protocol(message: error.message))
     },
     Ok(message) => match send(link: connected, contents: message) {
@@ -2913,7 +2914,7 @@ async function authenticate(
         password: password,
       ) {
         Err(error) => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
           produce Err(Protocol(message: error.message))
         },
         Ok(response) => match send(link: next, contents: response) {
@@ -2937,15 +2938,15 @@ async function authenticate(
           password: password,
         )
       } else {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
         produce Err(Authentication(message: "server does not offer SCRAM-SHA-256"))
       },
       ErrorResponse(fields) => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
         produce Err(Server(fields: fields))
       },
       _ => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
         produce Err(Protocol(message: "unexpected PostgreSQL startup message"))
       },
     },
@@ -2960,7 +2961,7 @@ async function beginScram(
 ): AsyncResult<=Client, PostgresError> {
   return match crypto.randomBytes(count: 18) {
     Err(CryptoError(message)) => {
-      let _ = closeLink(link: link)
+      abandonLink(link: link)
       produce Err(Cryptography(message: message))
     },
     Ok(random) => {
@@ -2972,7 +2973,7 @@ async function beginScram(
         clientFirst: first,
       ) {
         Err(error) => {
-      let _ = closeLink(link: link)
+      abandonLink(link: link)
           produce Err(Protocol(message: error.message))
         },
         Ok(response) => match send(link: link, contents: response) {
@@ -3001,14 +3002,14 @@ async function continueScram(
     MessageFailed(error) => Err(error),
     MessageReceived(=next, message, rest) => match message {
       ErrorResponse(fields) => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
         produce Err(Server(fields: fields))
       },
       AuthenticationRequest(authentication: SaslContinue(serverFirst)) => match parseScram(
         value: serverFirst,
       ) {
         Err(ScramError(message)) => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
           produce Err(Authentication(message: message))
         },
         Ok(attributes) => match scramChallenge(
@@ -3016,7 +3017,7 @@ async function continueScram(
           clientNonce: clientNonce,
         ) {
           Err(ScramError(message)) => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
             produce Err(Authentication(message: message))
           },
           Ok(challenge) => {
@@ -3030,14 +3031,14 @@ async function continueScram(
             )
             produce match proofResult {
               Err(error) => {
-                let _ = closeLink(link: next)
+                abandonLink(link: next)
                 produce Err(error)
               },
               Ok(proof) => match wire.saslResponse(
                 clientFinal: proof.clientFinal,
               ) {
                 Err(error) => {
-                  let _ = closeLink(link: next)
+                  abandonLink(link: next)
                   produce Err(Protocol(message: error.message))
                 },
                 Ok(response) => match send(link: next, contents: response) {
@@ -3054,7 +3055,7 @@ async function continueScram(
         },
       },
       _ => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
         produce Err(Authentication(message: "expected PostgreSQL SASLContinue"))
       },
     },
@@ -3178,34 +3179,34 @@ async function finishScram(
         value: serverFinal,
       ) {
         Err(ScramError(message)) => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
           produce Err(Authentication(message: message))
         },
         Ok(attributes) => match attributes.error {
           Some(message) => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
             produce Err(Authentication(message: "SCRAM server error: " + message))
           },
           None => match attributes.verifier {
             Some(verifier) => if (verifier == expectedServerSignature) {
               produce await authenticateAfterScram(link: next, buffer: rest)
             } else {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
               produce Err(Authentication(message: "SCRAM server signature mismatch"))
             },
             None => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
               produce Err(Authentication(message: "SCRAM final message lacks verifier"))
             },
           },
         },
       },
       ErrorResponse(fields) => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
         produce Err(Server(fields: fields))
       },
       _ => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
         produce Err(Authentication(message: "expected PostgreSQL SASLFinal"))
       },
     },
@@ -3224,11 +3225,11 @@ async function authenticateAfterScram(
         buffer: rest,
       ),
       ErrorResponse(fields) => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
         produce Err(Server(fields: fields))
       },
       _ => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
         produce Err(Authentication(message: "expected AuthenticationOk after SCRAM"))
       },
     },
@@ -3253,11 +3254,11 @@ async function drainStartup(
       BackendKeyData(_, _) => await drainStartup(link: next, buffer: rest),
       NoticeResponse(_) => await drainStartup(link: next, buffer: rest),
       ErrorResponse(fields) => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
         produce Err(Server(fields: fields))
       },
       _ => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
         produce Err(Protocol(message: "unexpected PostgreSQL startup drain message"))
       },
     },
@@ -3358,7 +3359,7 @@ function collectQuery(
         rejected: rejected,
       ),
       PortalSuspended => {
-      let _ = closeLink(link: next)
+      abandonLink(link: next)
         produce QueryConnectionLost(error: Protocol(
           message: "unexpected PortalSuspended for unbounded execute",
         ))
@@ -3380,7 +3381,7 @@ function collectQuery(
           rejected: rejected,
         ),
         Err(error) => {
-          let _ = closeLink(link: next)
+          abandonLink(link: next)
           produce QueryConnectionLost(error: error)
         },
       },
@@ -3683,7 +3684,7 @@ function drivePlainBatch(
   let writeComplete = writeOffset >= totalWrite
   return match wire.decodeAt(buffer: buffer, offset: readOffset) {
     DecodeFailedAt(error) => {
-      let _ = net.close(reactor: reactor)
+      abandonReactor(reactor: reactor)
       produce BatchConnectionLost(error: Protocol(message: error.message))
     },
     DecodedAt(message, nextReadOffset) => match stepBatchMessage(
@@ -3704,7 +3705,7 @@ function drivePlainBatch(
         state: nextState,
       ),
       BatchProtocolError(error) => {
-        let _ = net.close(reactor: reactor)
+        abandonReactor(reactor: reactor)
         produce BatchConnectionLost(error: error)
       },
       BatchFinishedSucceeded(results, status, pending) => BatchSucceeded(
@@ -3741,7 +3742,7 @@ function drivePlainBatch(
         ) {
           WriteProgress(=afterWrite, count) => match writeOffset + count {
             Err(_) => {
-              let _ = net.close(reactor: afterWrite)
+              abandonReactor(reactor: afterWrite)
               produce BatchConnectionLost(error: Protocol(
                 message: "PostgreSQL batch write offset overflow",
               ))
@@ -3753,7 +3754,7 @@ function drivePlainBatch(
                 interest: Readable,
               ) {
                 WatchFailed(=failed, error) => {
-                  let _ = net.close(reactor: failed)
+                  abandonReactor(reactor: failed)
                   produce BatchConnectionLost(error: Transport(error: error))
                 },
                 Watching(=afterReset) => drivePlainBatch(
@@ -3785,7 +3786,7 @@ function drivePlainBatch(
             },
           },
           WriteFailed(=afterWrite, error) => {
-            let _ = net.close(reactor: afterWrite)
+            abandonReactor(reactor: afterWrite)
             produce BatchConnectionLost(error: Transport(error: error))
           },
           WriteWouldBlock(=afterWrite) => match net.read(
@@ -3798,7 +3799,7 @@ function drivePlainBatch(
               chunk: chunk,
             ) {
               Err(error) => {
-                let _ = net.close(reactor: afterRead)
+                abandonReactor(reactor: afterRead)
                 produce BatchConnectionLost(error: error)
               },
               Ok(nextBuffer) => drivePlainBatch(
@@ -3815,11 +3816,11 @@ function drivePlainBatch(
               ),
             },
             ReadEnd(=afterRead) => {
-              let _ = net.close(reactor: afterRead)
+              abandonReactor(reactor: afterRead)
               produce BatchConnectionLost(error: ConnectionClosed)
             },
             ReadFailed(=afterRead, error) => {
-              let _ = net.close(reactor: afterRead)
+              abandonReactor(reactor: afterRead)
               produce BatchConnectionLost(error: Transport(error: error))
             },
             ReadWouldBlock(=afterRead) => if (watchingWrite) {
@@ -3840,7 +3841,7 @@ function drivePlainBatch(
                 interest: ReadableAndWritable,
               ) {
                 WatchFailed(=failed, error) => {
-                  let _ = net.close(reactor: failed)
+                  abandonReactor(reactor: failed)
                   produce BatchConnectionLost(error: Transport(error: error))
                 },
                 Watching(=afterWatch) => waitPlainBatch(
@@ -3865,7 +3866,7 @@ function drivePlainBatch(
         ) {
           ChunkFailed(error) => BatchConnectionLost(error: error),
           ChunkEnd(=ended) => {
-            let _ = closeLink(link: ended)
+            abandonLink(link: ended)
             produce BatchConnectionLost(error: ConnectionClosed)
           },
           Chunk(=nextLink, chunk) => match nextLink {
@@ -3874,7 +3875,7 @@ function drivePlainBatch(
               chunk: chunk,
             ) {
               Err(error) => {
-                let _ = net.close(reactor: nextReactor)
+                abandonReactor(reactor: nextReactor)
                 produce BatchConnectionLost(error: error)
               },
               Ok(nextBuffer) => drivePlainBatch(
@@ -3891,7 +3892,7 @@ function drivePlainBatch(
               ),
             },
             Encrypted(=stream, _) => {
-              let _ = tls.close(stream: stream)
+              abandonSession(stream: stream)
               produce BatchConnectionLost(error: Protocol(
                 message: "unexpected encrypted link in plaintext batch",
               ))
@@ -3927,13 +3928,13 @@ function waitPlainBatch(
       state: state,
     ),
     WaitTimedOut(=afterWait) => {
-      let _ = net.close(reactor: afterWait)
+      abandonReactor(reactor: afterWait)
       produce BatchConnectionLost(error: Transport(
         error: timeoutError(operation: "postgres.queryBatch"),
       ))
     },
     ReactorWaitFailed(=afterWait, error) => {
-      let _ = net.close(reactor: afterWait)
+      abandonReactor(reactor: afterWait)
       produce BatchConnectionLost(error: Transport(error: error))
     },
   }
@@ -3949,7 +3950,7 @@ function driveTlsBatchExchange(
 ): =BatchQueryStep {
   return match wire.decodeAt(buffer: buffer, offset: readOffset) {
     DecodeFailedAt(error) => {
-      let _ = tls.abortExchange(exchange: exchange)
+      abandonExchange(exchange: exchange)
       produce BatchConnectionLost(error: Protocol(message: error.message))
     },
     DecodedAt(message, nextReadOffset) => match stepBatchMessage(
@@ -3966,11 +3967,11 @@ function driveTlsBatchExchange(
         state: nextState,
       ),
       BatchProtocolError(error) => {
-        let _ = tls.abortExchange(exchange: exchange)
+        abandonExchange(exchange: exchange)
         produce BatchConnectionLost(error: error)
       },
       BatchFinishedSucceeded(_, _, _) | BatchFinishedRejected(_, _, _, _) => {
-        let _ = tls.abortExchange(exchange: exchange)
+        abandonExchange(exchange: exchange)
         produce BatchConnectionLost(error: Protocol(
           message: "unexpected PostgreSQL ReadyForQuery before batch write completed",
         ))
@@ -3984,7 +3985,7 @@ function driveTlsBatchExchange(
           chunk: chunk,
         ) {
           Err(error) => {
-            let _ = tls.abortExchange(exchange: nextExchange)
+            abandonExchange(exchange: nextExchange)
             produce BatchConnectionLost(error: error)
           },
           Ok(nextBuffer) => driveTlsBatchExchange(
@@ -4005,11 +4006,11 @@ function driveTlsBatchExchange(
           state: state,
         ),
         TlsExchangeEof(=reactor) => {
-          let _ = net.close(reactor: reactor)
+          abandonReactor(reactor: reactor)
           produce BatchConnectionLost(error: ConnectionClosed)
         },
         TlsExchangeFailed(=reactor, error) => {
-          let _ = net.close(reactor: reactor)
+          abandonReactor(reactor: reactor)
           produce BatchConnectionLost(error: Tls(error: error))
         },
       }
@@ -4027,7 +4028,7 @@ function collectTlsBatchAfterWrite(
 ): =BatchQueryStep {
   return match wire.decodeAt(buffer: buffer, offset: readOffset) {
     DecodeFailedAt(error) => {
-      let _ = tls.close(stream: stream)
+      abandonSession(stream: stream)
       produce BatchConnectionLost(error: Protocol(message: error.message))
     },
     DecodedAt(message, nextReadOffset) => match stepBatchMessage(
@@ -4044,7 +4045,7 @@ function collectTlsBatchAfterWrite(
         state: nextState,
       ),
       BatchProtocolError(error) => {
-        let _ = tls.close(stream: stream)
+        abandonSession(stream: stream)
         produce BatchConnectionLost(error: error)
       },
       BatchFinishedSucceeded(results, status, pending) => BatchSucceeded(
@@ -4077,11 +4078,11 @@ function collectTlsBatchAfterWrite(
         timeoutMilliseconds: timeoutMilliseconds,
       ) {
         TlsReadFailed(=reactor, error) => {
-          let _ = net.close(reactor: reactor)
+          abandonReactor(reactor: reactor)
           produce BatchConnectionLost(error: Tls(error: error))
         },
         TlsEnd(=ended) => {
-          let _ = tls.close(stream: ended)
+          abandonSession(stream: ended)
           produce BatchConnectionLost(error: ConnectionClosed)
         },
         TlsData(=nextStream, chunk) => match appendReceivedChunk(
@@ -4089,7 +4090,7 @@ function collectTlsBatchAfterWrite(
           chunk: chunk,
         ) {
           Err(error) => {
-            let _ = tls.close(stream: nextStream)
+            abandonSession(stream: nextStream)
             produce BatchConnectionLost(error: error)
           },
           Ok(nextBuffer) => collectTlsBatchAfterWrite(
@@ -4155,14 +4156,14 @@ function plainSendFrom(
         offset: nextOffset,
       ),
       Err(_) => {
-        let _ = net.close(reactor: next)
+        abandonReactor(reactor: next)
         produce SendFailed(error: Transport(
           error: timeoutError(operation: "socket.write"),
         ))
       },
     },
     WriteFailed(=next, error) => {
-      let _ = net.close(reactor: next)
+      abandonReactor(reactor: next)
       produce SendFailed(error: Transport(error: error))
     },
     WriteWouldBlock(=next) => match net.watch(
@@ -4171,7 +4172,7 @@ function plainSendFrom(
       interest: Writable,
     ) {
       WatchFailed(=afterWatch, error) => {
-        let _ = net.close(reactor: afterWatch)
+        abandonReactor(reactor: afterWatch)
         produce SendFailed(error: Transport(error: error))
       },
       Watching(=afterWatch) => match net.wait(
@@ -4184,7 +4185,7 @@ function plainSendFrom(
           interest: Readable,
         ) {
           WatchFailed(=afterReset, error) => {
-            let _ = net.close(reactor: afterReset)
+            abandonReactor(reactor: afterReset)
             produce SendFailed(error: Transport(error: error))
           },
           Watching(=afterReset) => plainSendFrom(
@@ -4196,13 +4197,13 @@ function plainSendFrom(
           ),
         },
         WaitTimedOut(=afterWait) => {
-          let _ = net.close(reactor: afterWait)
+          abandonReactor(reactor: afterWait)
           produce SendFailed(error: Transport(
             error: timeoutError(operation: "socket.write"),
           ))
         },
         ReactorWaitFailed(=afterWait, error) => {
-          let _ = net.close(reactor: afterWait)
+          abandonReactor(reactor: afterWait)
           produce SendFailed(error: Transport(error: error))
         },
       },
@@ -4228,7 +4229,7 @@ function plainReadChunk(
       link: Plain(reactor: next, handle: handle, timeout: timeout),
     ),
     ReadFailed(=next, error) => {
-      let _ = net.close(reactor: next)
+      abandonReactor(reactor: next)
       produce ChunkFailed(error: Transport(error: error))
     },
     ReadWouldBlock(=next) => match net.wait(reactor: next, timeout: timeout) {
@@ -4238,13 +4239,13 @@ function plainReadChunk(
         timeout: timeout,
       ),
       WaitTimedOut(=afterWait) => {
-        let _ = net.close(reactor: afterWait)
+        abandonReactor(reactor: afterWait)
         produce ChunkFailed(error: Transport(
           error: timeoutError(operation: "socket.read"),
         ))
       },
       ReactorWaitFailed(=afterWait, error) => {
-        let _ = net.close(reactor: afterWait)
+        abandonReactor(reactor: afterWait)
         produce ChunkFailed(error: Transport(error: error))
       },
     },
@@ -4270,7 +4271,7 @@ function send(link: =Link, contents: Bytes): =SendStep {
         timeoutMilliseconds: timeoutMilliseconds,
       )),
       TlsWriteFailed(=reactor, error) => {
-        let _ = net.close(reactor: reactor)
+        abandonReactor(reactor: reactor)
         produce SendFailed(error: Tls(error: error))
       },
     },
@@ -4298,10 +4299,56 @@ function readChunk(link: =Link): =ChunkStep {
         timeoutMilliseconds: timeoutMilliseconds,
       )),
       TlsReadFailed(=reactor, error) => {
-        let _ = net.close(reactor: reactor)
+        abandonReactor(reactor: reactor)
         produce ChunkFailed(error: Tls(error: error))
       },
     },
+  }
+}
+
+// Each `abandon` releases a resource whose exchange already failed. The failure
+// the caller returns is the cause; a close error on the dead connection only
+// restates it.
+
+function abandonReactor(reactor: =Reactor): void {
+  return match net.close(reactor: reactor) {
+    Ok(_) => void,
+    Err(_) => void,
+  }
+}
+
+function abandonSocket(socket: =Socket): void {
+  return match tcp.close(socket: socket) {
+    Ok(_) => void,
+    Err(_) => void,
+  }
+}
+
+function abandonSession(stream: =TlsStream): void {
+  return match tls.close(stream: stream) {
+    Ok(_) => void,
+    Err(_) => void,
+  }
+}
+
+function abandonExchange(exchange: =TlsExchange): void {
+  return match tls.abortExchange(exchange: exchange) {
+    Ok(_) => void,
+    Err(_) => void,
+  }
+}
+
+function abandonLink(link: =Link): void {
+  return match closeLink(link: link) {
+    Ok(_) => void,
+    Err(_) => void,
+  }
+}
+
+function abandonClient(client: =Client): void {
+  return match close(client: client) {
+    Ok(_) => void,
+    Err(_) => void,
   }
 }
 
@@ -4338,7 +4385,7 @@ function receiveAt(link: =Link, buffer: Bytes, offset: Int): =MessageAtStep {
       nextOffset: nextOffset,
     ),
     DecodeFailedAt(error) => {
-      let _ = closeLink(link: link)
+      abandonLink(link: link)
       produce MessageAtFailed(error: Protocol(message: error.message))
     },
     NeedMoreAt => {
@@ -4346,16 +4393,16 @@ function receiveAt(link: =Link, buffer: Bytes, offset: Int): =MessageAtStep {
       produce match readChunk(link: link) {
         ChunkFailed(error) => MessageAtFailed(error: error),
         ChunkEnd(=ended) => {
-          let _ = closeLink(link: ended)
+          abandonLink(link: ended)
           produce MessageAtFailed(error: ConnectionClosed)
         },
         Chunk(=next, chunk) => match bytes.length(of: remaining) + bytes.length(of: chunk) {
           Err(_) => {
-            let _ = closeLink(link: next)
+            abandonLink(link: next)
             produce MessageAtFailed(error: Protocol(message: "PostgreSQL receive buffer overflow"))
           },
           Ok(length) => if (length > maximumBufferedBytes) {
-            let _ = closeLink(link: next)
+            abandonLink(link: next)
             produce MessageAtFailed(error: Protocol(
               message: "PostgreSQL receive buffer exceeds 64 MiB",
             ))

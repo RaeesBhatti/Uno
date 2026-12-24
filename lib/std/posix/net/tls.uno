@@ -333,8 +333,8 @@ extern "<pthread.h>" for posix {
 }
 
 extern "<string.h>" for posix {
-  function "memset" as hostFill(destination: *Storage, value: CInt, count: HostSize): VoidPointer
-  function "memcpy" as hostCopyText(destination: *Storage, source: ConstText, count: HostSize): VoidPointer
+  function "memset" as hostFill(destination: *Storage, value: CInt, count: HostSize): void
+  function "memcpy" as hostCopyText(destination: *Storage, source: ConstText, count: HostSize): void
   function "strlen" as hostTextLength(text: ConstText): HostSize
 }
 
@@ -782,12 +782,21 @@ function closeLibraryOrPanic(library: DynamicLibrary): void {
   return void
 }
 
+/// `dlerror` forgets the failure it reports, so one read leaves only the next
+/// loader call's own failure pending.
+function clearLoaderError(): void {
+  return match loaderError() == nullDynamicError {
+    true => void,
+    false => void,
+  }
+}
+
 function openFirstLibrary(candidates: List<String>): Result<DynamicLibrary, TlsError> {
   return match candidates {
     [] => Err(TlsUnavailable(message: "OpenSSL 3 libssl is unavailable")),
     [candidate, ...rest] => {
       // dlerror state is thread-local; clear it so only this call is observed.
-      loaderError()
+      clearLoaderError()
       let library = openLibrary(path: *candidate, mode: loaderMode())
       let failure = loaderError()
       if (library != nullLibrary && failure == nullDynamicError) {
@@ -803,7 +812,7 @@ function openFirstLibrary(candidates: List<String>): Result<DynamicLibrary, TlsE
 }
 
 function symbol(library: DynamicLibrary, name: String): Result<DynamicSymbol, TlsError> {
-  loaderError()
+  clearLoaderError()
   let found = loadSymbol(library: library, name: *name)
   let failure = loaderError()
   return if (found != nullSymbol && failure == nullDynamicError) {
@@ -1046,6 +1055,19 @@ function contextControl(
   return result.value
 }
 
+/// Both session-cache controls return the previous setting, not a status.
+function setSessionCache(
+  symbols: Symbols,
+  context: SslContextPointer,
+  command: Int,
+  argument: Int,
+): void {
+  return match contextControl(symbols: symbols, context: context, command: command, argument: argument) {
+    0 => void,
+    _ => void,
+  }
+}
+
 function freeContext(symbols: Symbols, context: SslContextPointer): void {
   let =fn = contextFreeFunction(of: symbols.contextFree)
   callContextFree(fn: *fn, context: context)
@@ -1069,8 +1091,11 @@ function freeSession(symbols: Symbols, session: SessionPointer): void {
 
 function freeBio(symbols: Symbols, bio: BioPointer): void {
   let =fn = bioFreeFunction(of: symbols.bioFree)
-  callBioFree(fn: *fn, bio: bio)
+  let freed = callBioFree(fn: *fn, bio: bio)
   endBioFree(fn: fn)
+  if (freed.value != 1) {
+    return panic("BIO_free refused a live TLS memory BIO")
+  }
   return void
 }
 
@@ -1264,8 +1289,7 @@ function configureClientContext(
   context: SslContextPointer,
   caBundlePath: Option<String>,
 ): Result<Int, TlsError> {
-  // Both cache controls return the previous setting, not a status.
-  contextControl(
+  setSessionCache(
     symbols: symbols,
     context: context,
     command: controlSessionCacheMode,
@@ -1317,13 +1341,13 @@ function configureServerContext(
   certificateChainPath: String,
   privateKeyPath: String,
 ): Result<Int, TlsError> {
-  contextControl(
+  setSessionCache(
     symbols: symbols,
     context: context,
     command: controlSessionCacheMode,
     argument: sessionCacheServer,
   )
-  contextControl(
+  setSessionCache(
     symbols: symbols,
     context: context,
     command: controlSessionCacheSize,
@@ -1424,9 +1448,11 @@ function newEngine(
 /// connection performs a full, fully verified handshake.
 function offerSession(symbols: Symbols, ssl: SslPointer, session: SessionPointer): void {
   let =fn = setSessionFunction(of: symbols.sslSetSession)
-  callSetSession(fn: *fn, ssl: ssl, session: session)
+  let accepted = callSetSession(fn: *fn, ssl: ssl, session: session)
   endSetSession(fn: fn)
-  clearErrors(symbols: symbols)
+  if (accepted.value != 1) {
+    clearErrors(symbols: symbols)
+  }
   return void
 }
 
@@ -3431,7 +3457,11 @@ function closeReactor(step: =ConnectionCloseStep): Result<TlsClosed, TlsError> {
       Err(error) => Err(TlsTransportFailed(error: error)),
     },
     TlsConnectionCloseFailed(=reactor, error) => {
-      let _ = net.close(reactor: reactor)
+      // The TLS failure is the cause; it stays the reported error.
+      match net.close(reactor: reactor) {
+        Ok(_) => void,
+        Err(_) => void,
+      }
       produce Err(error)
     },
   }

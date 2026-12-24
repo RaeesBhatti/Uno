@@ -40,7 +40,7 @@ export function parseNotification(body: Bytes): Result<Notification, WireError> 
   let pid = try readI32(body: body, at: 0)
   let channel = try readCString(body: body, at: 4)
   let payload = try readCString(body: body, at: channel.next)
-  let _ = try requireLength(body: body, expected: payload.next)
+  try requireLength(body: body, expected: payload.next)
   return Ok(Notification(
     backendPid: pid,
     channel: channel.value,
@@ -129,9 +129,9 @@ function subtract(left: Int, right: Int): Result<Int, WireError> {
   }
 }
 
-function requireLength(body: Bytes, expected: Int): Result<Int, WireError> {
+function requireLength(body: Bytes, expected: Int): Result<void, WireError> {
   if (bytes.length(of: body) == expected) {
-    return Ok(expected)
+    return Ok(void)
   }
   return Err(WireError(message: "PostgreSQL message has an invalid body length"))
 }
@@ -886,11 +886,11 @@ function decodeBodyRange(
     83 => {
       let name = try readCStringRange(buffer: buffer, at: start, end: end)
       let value = try readCStringRange(buffer: buffer, at: name.next, end: end)
-      let _ = try requireExact(actual: value.next, expected: end)
+      try requireExact(actual: value.next, expected: end)
       produce Ok(ParameterStatus(name: name.value, value: value.value))
     },
     75 => {
-      let _ = try requireRangeLength(start: start, end: end, expected: 8)
+      try requireRangeLength(start: start, end: end, expected: 8)
       let secretAt = try add(left: start, right: 4)
       let processId = try readI32(body: buffer, at: start)
       let secretKey = try readI32(body: buffer, at: secretAt)
@@ -900,7 +900,7 @@ function decodeBodyRange(
       ))
     },
     90 => {
-      let _ = try requireRangeLength(start: start, end: end, expected: 1)
+      try requireRangeLength(start: start, end: end, expected: 1)
       produce match readU8(body: buffer, at: start) {
         Ok(73) => Ok(ReadyForQuery(status: Idle)),
         Ok(84) => Ok(ReadyForQuery(status: InTransaction)),
@@ -941,9 +941,9 @@ function decodeBodyRange(
   }
 }
 
-function requireExact(actual: Int, expected: Int): Result<Int, WireError> {
+function requireExact(actual: Int, expected: Int): Result<void, WireError> {
   if (actual == expected) {
-    return Ok(expected)
+    return Ok(void)
   }
   return Err(WireError(message: "PostgreSQL message has an invalid body length"))
 }
@@ -952,7 +952,7 @@ function requireRangeLength(
   start: Int,
   end: Int,
   expected: Int,
-): Result<Int, WireError> {
+): Result<void, WireError> {
   let actual = try subtract(left: end, right: start)
   return requireExact(actual: actual, expected: expected)
 }
@@ -973,11 +973,11 @@ function decodeAuthentication(body: Bytes): Result<BackendMessage, WireError> {
   let data = bytes.slice(of: body, from: 4, to: bytes.length(of: body))
   return match code {
     0 => {
-      let _ = try requireLength(body: body, expected: 4)
+      try requireLength(body: body, expected: 4)
       produce Ok(AuthenticationRequest(authentication: AuthenticationOk))
     },
     3 => {
-      let _ = try requireLength(body: body, expected: 4)
+      try requireLength(body: body, expected: 4)
       produce Ok(AuthenticationRequest(authentication: CleartextPassword))
     },
     10 => match decodeStrings(body: data, at: 0, acc: []) {

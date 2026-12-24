@@ -1,5 +1,4 @@
-function wrapper(unused: Int): Int {
-  unused
+function wrapper(): Int {
   let userT = fetchUser(id) // starts now
   let quotaT = fetchQuota(plan) // starts now — both in flight
   let user = try await userT

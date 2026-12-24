@@ -1,4 +1,5 @@
 import "posix:clock" as clock
+import { Slept } from "posix:clock"
 import "posix:net/http" as httpServer
 import { type =Server, HttpRequest } from "posix:net/http"
 import "posix:net" as net
@@ -170,7 +171,7 @@ function requests(port: Int, remaining: Int, retries: Int): Check {
     Err(_) => if (retries == 0) {
       produce Failed
     } else {
-      let _ = expect(result: clock.sleepMilliseconds(milliseconds: 5))
+      let Slept = expect(result: clock.sleepMilliseconds(milliseconds: 5))
       produce requests(port: port, remaining: remaining, retries: expect(result: retries - 1))
     },
     Ok(=client) => match socket.write(

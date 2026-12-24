@@ -41,8 +41,8 @@ async function send(model: Store<Model>,method: Method,path: String,body: String
       Ok(error) => Err(error), Err(error) => Err(ApiError(field: "response",message: "Invalid server error at " + error.path + ": " + error.message)),
     }
   }
-  let _ = try match codec.decode(input: response.body,using: contract.identityCodec) {
-    Err(error) => Err(ApiError(field: "response",message: error.message)), Ok(value) => Ok(value),
+  try match codec.decode(input: response.body,using: contract.identityCodec) {
+    Err(error) => Err(ApiError(field: "response",message: error.message)), Ok(_) => Ok(void),
   }
   forms.navigate(url: (path == "/api/logout") ? "/login" : (path == "/api/login") ? "/dashboard" : "/dashboard/invoices?query=&page=1")
   return Ok(void)

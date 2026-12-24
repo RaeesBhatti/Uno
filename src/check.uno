@@ -4231,7 +4231,7 @@ function preludeNominalName(name: String): String {
     return "uno:core::" + name
   } else if (name == "Utf8Error") {
     return "uno:string::" + name
-  } else if (name == "Printed" || name == "Written") {
+  } else if (name == "Written") {
     return "posix:io::" + name
   } else {
     return name
@@ -4239,7 +4239,7 @@ function preludeNominalName(name: String): String {
 }
 
 function preludeTypeNames(): List<String> {
-  return ["Ordering", "Filter", "ArithError", "Printed", "Written", "Utf8Error"]
+  return ["Ordering", "Filter", "ArithError", "Written", "Utf8Error"]
 }
 
 /// Each has a dedicated checker representation, so a user declaration would be conflated with it.
@@ -8268,15 +8268,16 @@ function checkDecl(
       }
       let d3a = checkExpr(e: value, env: env, tenv: tenv, expected: expected, diags: checkControlPosition(e: value, statement: false, diags: d1))
       let inferred = synthExpr(e: value, tenv: tenv)
+      let dUsed = if (name == "_") { produce checkDiscardedValue(e: value, tenv: tenv, diags: d3a) } else { produce d3a }
       // An unannotated module value whose type stays unresolved (and no earlier
       // error explains it) has no complete interface (§3.6).
       let d3 = match ty {
         None => if (diagnosticCount(items: d3a) == diagnosticCount(items: diags) && typeHasHole(ty: lookupTy(tenv: tenv, name: name)) == Yes) {
-          produce list.append(item: diag.errorHint(code: "E0311", span: span, message: "value `" + name + "` cannot infer a complete type", hint: "annotate the declaration; the inferred type contains an unresolved type"), onto: d3a)
+          produce list.append(item: diag.errorHint(code: "E0311", span: span, message: "value `" + name + "` cannot infer a complete type", hint: "annotate the declaration; the inferred type contains an unresolved type"), onto: dUsed)
         } else {
-          produce d3a
+          produce dUsed
         },
-        Some(_) => d3a,
+        Some(_) => dUsed,
       }
       produce if (exported && containsAnonymousRecord(t: inferred) == Yes) {
         produce recordRestError(span: span, diags: d3)
@@ -12754,16 +12755,18 @@ function solveCallBindings(params: List<LabeledValue<Ty>>, subject: Option<Ty>, 
   }
 }
 
-function typeIsLinearInEnv(name: String, tenv: TypeEnv): Pred {
+function linearNamesInEnv(tenv: TypeEnv): LinearNames {
   return match lookupTy(tenv: tenv, name: "__uno_linear_scheme_context") {
-    TRecord(fields: fields) => {
-      let linearNames = LinearNames(names: recordFieldNames(fields: fields))
-      produce linearNamesHas(names: linearNames, name: name) == Yes
-        || linearNamesHas(names: linearNames, name: nominalSourceName(name: name)) == Yes
-        ? Yes : No
-    },
-    _ => No,
+    TRecord(fields: fields) => LinearNames(names: recordFieldNames(fields: fields)),
+    _ => LinearNames(names: []),
   }
+}
+
+function typeIsLinearInEnv(name: String, tenv: TypeEnv): Pred {
+  let linearNames = linearNamesInEnv(tenv: tenv)
+  return linearNamesHas(names: linearNames, name: name) == Yes
+    || linearNamesHas(names: linearNames, name: nominalSourceName(name: name)) == Yes
+    ? Yes : No
 }
 
 function tysMentionVar(types: List<Ty>, wanted: String): Pred {
@@ -15011,6 +15014,33 @@ function checkExprs(
   return checkExprsInRegion(items: items, env: env, tenv: tenv, expected: expected, produced: THole, valueTail: false, diags: diags)
 }
 
+/// R-NO-DISCARD (E0423): evaluating an expression only for its effects may drop
+/// nothing but `void`, or `Never`, which has no value. An unresolved type already
+/// has its own diagnostic, and a dropped linear value is R-LINEAR's E0419.
+function checkDiscardedValue(e: Expr, tenv: TypeEnv, diags: List<Diagnostic>): List<Diagnostic> {
+  let discarded = synthExpr(e: e, tenv: tenv)
+  return match discarded {
+    TUnit | TNever | THole => diags,
+    _ => if (tyIsLinear(ty: discarded, names: linearNamesInEnv(tenv: tenv)) == Yes) {
+      produce diags
+    } else {
+      produce list.append(
+        item: diag.errorHint(
+          code: "E0423",
+          span: exprSpan(e: e),
+          message: "value of type `" + typeDisplay(t: discarded) + "` is discarded",
+          hint: match discarded {
+            TResult(ok: _, err: _) => "handle both outcomes with `match`, or propagate the error with `try`",
+            TAsyncResult(ok: _, err: _) => "`await` the task and handle its `Result`",
+            _ => "only `void` and `Never` may be discarded (R-NO-DISCARD); use the value or handle it with `match` (`let _ = …` does not make a discard legal)",
+          },
+        ),
+        onto: diags,
+      )
+    },
+  }
+}
+
 function checkExprsInRegion(
   items: List<Expr>,
   env: Env,
@@ -15069,7 +15099,7 @@ function checkExprsInRegion(
           expected: expected,
           produced: produced,
           valueTail: valueTail,
-          diags: dStored,
+          diags: if (name == "_") { produce checkDiscardedValue(e: value, tenv: tenv, diags: dStored) } else { produce dStored },
         )
       },
       ELetPattern(pat: pat, value: value, span: span) => {
@@ -15121,7 +15151,12 @@ function checkExprsInRegion(
           } else {
             produce checkExpr(e: e, env: env, tenv: tenv, expected: want, diags: diags)
           },
-          _ => checkExpr(e: e, env: env, tenv: tenv, expected: want, diags: diags),
+          EReturn(inner: _, span: _) | EProduce(inner: _, span: _) =>
+            checkExpr(e: e, env: env, tenv: tenv, expected: want, diags: diags),
+          _ => {
+            let checked = checkExpr(e: e, env: env, tenv: tenv, expected: want, diags: diags)
+            produce if (tail) { produce checked } else { produce checkDiscardedValue(e: e, tenv: tenv, diags: checked) }
+          },
         }
         // `produce` leaves its value region; only a bare `produce` is unconditional here.
         let dReachable = match e {
@@ -18262,7 +18297,9 @@ function checkMatchArms(
                 checkExprs(items: items, env: env1, tenv: bodyEnv, expected: THole, diags: dGuard),
               EMatch(scrut: inner, arms: innerArms, span: innerSpan) =>
                 checkMatchExpr(scrut: inner, pats: innerArms, span: innerSpan, env: env1, tenv: bodyEnv, expected: THole, valueUsed: false, diags: dGuard),
-              _ => checkExpr(e: body, env: env1, tenv: bodyEnv, expected: THole, diags: dGuard),
+              EReturn(inner: _, span: _) =>
+                checkExpr(e: body, env: env1, tenv: bodyEnv, expected: THole, diags: dGuard),
+              _ => checkDiscardedValue(e: body, tenv: bodyEnv, diags: checkExpr(e: body, env: env1, tenv: bodyEnv, expected: THole, diags: dGuard)),
             }
           }
           produce checkMatchArms(scrut: scrut, remaining: match guard {
@@ -23133,7 +23170,7 @@ let builtinConstructorTypes: List<NamedValue<Ty>> = [
   NamedValue(name: "Err", value: TFun(params: [LabeledValue(label: None, value: TVar("'Error"))], ret: TResult(ok: THole, err: TVar("'Error")))),
   NamedValue(name: "Less", value: TNamed("uno:core::Ordering")), NamedValue(name: "Equal", value: TNamed("uno:core::Ordering")), NamedValue(name: "Greater", value: TNamed("uno:core::Ordering")),
   NamedValue(name: "Keep", value: TNamed("uno:core::Filter")), NamedValue(name: "Drop", value: TNamed("uno:core::Filter")),
-  NamedValue(name: "Printed", value: TNamed("posix:io::Printed")), NamedValue(name: "Written", value: TNamed("posix:io::Written")),
+  NamedValue(name: "Written", value: TNamed("posix:io::Written")),
   NamedValue(name: "Overflow", value: TNamed("uno:core::ArithError")), NamedValue(name: "DivisionByZero", value: TNamed("uno:core::ArithError")),
 ]
 

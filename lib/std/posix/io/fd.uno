@@ -110,12 +110,11 @@ extern "<stdlib.h>" for posix {
 
 extern "<string.h>" for posix {
   type "int" as FillByte(value: Int)
-  type "void *" as StorageObservation
   function "memset" as hostFill(
     destination: *Storage,
     value: FillByte,
     length: HostSize,
-  ): StorageObservation
+  ): void
 }
 
 extern "<unistd.h>" for posix {
@@ -595,15 +594,15 @@ export function childInputPipe(unused: Int): Result<=ChildInputPipe, SystemError
           child: ChildStreamReading(descriptor: descriptor),
         )),
         Err(HostErrno(code)) => {
-          let _ = close(stream: write)
+          let parentClosed = close(stream: write)
           let closeStatus = hostCloseStatus(descriptor: descriptor).value
           let closeCode = hostErrno.value
-          produce Err(configurationAndCloseError(
+          produce Err(withParentClose(error: configurationAndCloseError(
             operation: "stream.childInputPipe",
             code: code,
             closeStatus: closeStatus,
             closeCode: closeCode,
-          ))
+          ), parent: parentClosed))
         },
       }
     },
@@ -626,15 +625,15 @@ export function childOutputPipe(unused: Int): Result<=ChildOutputPipe, SystemErr
           child: ChildStreamWriting(descriptor: descriptor),
         )),
         Err(HostErrno(code)) => {
-          let _ = close(stream: read)
+          let parentClosed = close(stream: read)
           let closeStatus = hostCloseStatus(descriptor: descriptor).value
           let closeCode = hostErrno.value
-          produce Err(configurationAndCloseError(
+          produce Err(withParentClose(error: configurationAndCloseError(
             operation: "stream.childOutputPipe",
             code: code,
             closeStatus: closeStatus,
             closeCode: closeCode,
-          ))
+          ), parent: parentClosed))
         },
       }
     },
@@ -1307,7 +1306,7 @@ export function sendFromDescriptor(
   let symbolName = "sendfile64"
   let symbol = findSymbol(library: library, name: *symbolName)
   if (symbol == noSymbol) {
-    let _ = closeLibrary(library: library)
+    closeProgramImage(library: library)
     return StreamSendFailed(stream: stream, error: sendUnsupported())
   }
   let StreamWriting(descriptor) = stream
@@ -1332,7 +1331,7 @@ export function sendFromDescriptor(
   )
   endSendFile(fn: usedFunction)
   releaseOffsetCell(of: usedCell)
-  let _ = closeLibrary(library: library)
+  closeProgramImage(library: library)
   let =owned = fromWriteDescriptor(descriptor: descriptor)
   return if (sent > 0) {
     produce StreamSendProgress(stream: owned, bytesSent: sent)
@@ -1608,6 +1607,28 @@ function hostError(operation: String, code: Int): SystemError {
     code: code,
     message: operation + " failed with errno " + int.toString(of: code),
   )
+}
+
+/// A child pipe that could not be configured also closes its parent end.
+function withParentClose(error: SystemError, parent: CloseStep): SystemError {
+  return match parent {
+    StreamClosed => error,
+    StreamCloseFailed(closing) => SystemError(
+      kind: error.kind,
+      operation: error.operation,
+      subject: error.subject,
+      code: error.code,
+      message: error.message + "; " + closing.message,
+    ),
+  }
+}
+
+/// The library is the running program itself, so its handle always closes.
+function closeProgramImage(library: DynamicLibrary): void {
+  if (closeLibrary(library: library).value != 0) {
+    return panic("dlclose failed for the running program image")
+  }
+  return void
 }
 
 function configurationAndCloseError(

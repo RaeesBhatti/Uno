@@ -16,8 +16,11 @@ JSON layering.*
   Multi-way choice is **declared ADTs** only (nominal, tagged, matched).
 - **Language carriers:** `Bool`, `Int`, `UInt`, `Float`, `String`, `Never`,
   `Bytes`. Fixed widths (`U8`…`I32`) are abstract types in std.
-- **Empty success:** domain nullary ADT tokens (`Logged`, `Written`, …) when
-  a named proof is needed — **no** ambient `Done`/`std/done` (R-NO-DONE).
+- **Empty success:** `void` when a function has nothing to report; a domain
+  nullary ADT token (`Written`, `ReactorClosed`, …) when a named proof is
+  needed — **no** ambient `Done`/`std/done` (R-NO-DONE).
+- **Only `void` and `Never` may be dropped** (R-NO-DISCARD, **E0423**). `let _ = e`
+  is not an exception.
   `main` returns any `T` | `Result<T, E>` | `AsyncResult<T, E>`.
 - **`if` requires `else`.** There is no unit-typed one-armed `if`.
 - **Nominal walls are private-field shapes today.** `type Name = Carrier`
@@ -32,14 +35,14 @@ JSON layering.*
    `string`, and (for bulk binary) `Uint8Array`. (`undefined` appears only as
    an FFI/JS detail, not as a Uno value type.)
 2. **Strict Uno types** — no silent int/float mixing; domain values are
-   unforgeable outside their home module; **no silent “void.”**
+   unforgeable outside their home module; **no silently dropped value** (E0423).
 3. **Fine-grained data when needed** — fixed-width integers and `Bytes` for
    packing, wire formats, and bit ops.
 4. **Userland depth** — refinements (`Port`, `Percentage`, `UserId`,
    `Deleted`) are ordinary abstract types, not language extensions.
 5. **Functional pressure** — APIs name outcomes. Absence is `Option`;
-   failure is `Result`; empty success is a **domain nullary ADT** token
-   (`Logged`, …) when named, not a universal unit and not a Bool brand
+   failure is `Result`; empty success is `void`, or a **domain nullary ADT**
+   token (`Written`, …) when named, and not a Bool brand
    (R-NO-PROP / R-NO-DONE).
 6. **Sums are declared, not structural** — multi-way data is an ADT you name
    and `match`; not an untagged `Int | String`.
@@ -139,26 +142,30 @@ return `Bool` (R-NO-PROP / E0410); use conditions at the call site.
 | `String` | Text. Default length/ops count Unicode **code points**; expose UTF-16 length for FFI when required. |
 | `Never` | No value (panic, `return`, the propagating arm of `try`). Not a runtime scalar. **Uninhabited**, not unit. Nameable only as the return annotation of a diverging function or extern function (E0311 elsewhere). |
 
-**There is no `Nil`, `Unit`, `()`, or void type.**
+| `void` | Nothing to report. Its only value is written `void`. With `Never`, the only type a statement may drop (E0423). |
+
+**There is no `Nil`, `Unit`, or `()`.**
 
 No `null` scalar. Absence of a `T` is **`Option<T>`** (`None` | `Some(T)`).
 JSON `null` is handled only in the JSON layer (§10).
 
-### 4.3 No unit — intentional restriction
+### 4.3 `void` says there is nothing to report
 
-A universal unit type lets APIs type-check without modeling outcomes
-(`() => Nil`, `Result<Nil, E>`, `List<Nil>`). Uno rejects that hatch.
+A function returns `void` when its caller has nothing to decide: `log.info`,
+`io.print`, releasing memory. An operation that can fail, or whose outcome a
+caller could act on, returns that outcome, and R-NO-DISCARD makes the caller
+handle it.
 
 | Need | Use |
 |------|-----|
 | Optional value of type `T` | `Option<T>` |
 | Success with payload `T`, or error `E` | `Result<T, E>` |
-| Success with **no** payload, or error `E` | `Result<Proof, E>` where `Proof` is a **nullary ADT** token |
-| Side-effecting operation | Return a **named token**, an updated value, `Result`, or `Option` — not void |
+| Success with **no** payload, or error `E` | `Result<void, E>`, or `Result<Proof, E>` where `Proof` is a **nullary ADT** token |
+| Side-effecting operation | `void` if it has no outcome to report; otherwise a named token, an updated value, `Result`, or `Option` |
 | `main` / process entry | e.g. `Result<T, E>` or `AsyncResult<T, E>` for any payload `T` — not `Nil`/`Done` |
 | Unreachable / diverging | `Never` |
 
-**Empty success is a nullary ADT (or opaque non-Bool brand), not abstract Bool.**
+**Empty success is `void`, a nullary ADT or an opaque non-Bool brand, not abstract Bool.**
 Functions must not return pure `Bool` (or Bool-equation abstract types) — see
 R-NO-PROP / E0410. Domain ADTs, including two-nullary sums (`Close|KeepAlive`),
 are allowed as results. **Bool is for conditions**, not APIs.
@@ -470,15 +477,17 @@ function find(id: UserId): Option<User> { … }
 function load(id: UserId): Result<Option<User>, IoError> { … }
 ```
 
-Std effect-style helpers that would have returned unit now return a small
-nullary ADT token, or the affected value, e.g.:
+Std helpers with no outcome to report return `void`; the others return a
+`Result`, a small nullary ADT token, or the affected value, e.g.:
 
 ```text
-log.info(…)  →  type Logged = | Logged   (nullary ADT; R-NO-PROP)
+log.info(…)   →  void
+io.print(…)   →  void
+io.write(…)   →  Result<Written, IoError>
 ```
 
 Mutable accumulation (buffers, sockets) lives in **platform shims**, not Uno
-values. Exact std signatures favor named outcomes over void.
+values. Std signatures name every outcome a caller could act on.
 
 ### 10.2 Function types carry call labels
 
@@ -657,7 +666,7 @@ Optional later std brands (same mechanism as userland): e.g. `Port`,
 
 ## 15. Non-goals (this document)
 
-- A unit / `Nil` / `void` type (explicitly rejected)
+- A `Nil` / `Unit` type besides `void`
 - Singleton types `True` / `False`, or `Bool = True | False`
 - Anonymous / structural unions `A | B` (TypeScript-style)
 - CFA-style narrowing into callback parameters

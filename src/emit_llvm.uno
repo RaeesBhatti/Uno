@@ -6624,7 +6624,16 @@ function emitPosixExternFunction(
       produce paramTypes + ", " + podPointerType
     },
   }
-  let prototype = returnType + " (*)" + "(" + prototypeParams + ")"
+  // The C standard defines the result of these three as their destination
+  // argument, so declaring them `void` loses nothing. Any other C result must be
+  // declared in Uno, where R-NO-DISCARD makes the caller handle it.
+  let cReturnType = if (returnType == "void"
+    && (foreign == "memcpy" || foreign == "memmove" || foreign == "memset")) {
+    produce "void *"
+  } else {
+    produce returnType
+  }
+  let prototype = cReturnType + " (*)" + "(" + prototypeParams + ")"
   let assertion = match callKind {
     ExternCMacroFunction => externMacroExpressionAssertion(
       foreign: foreign,
@@ -6736,7 +6745,9 @@ function emitPosixExternFunction(
       failure: failure,
     ),
     None => if (returnType == "void") {
-    let callStmt = emitExternStrictCall(callKind: callKind, statement: "  " + call + ";\n")
+    let callStmt = "  _Static_assert(__builtin_types_compatible_p(__typeof__(" + call + "), " + cReturnType
+      + "), \"C function `" + foreign + "` returns a value that Uno extern `" + local + "` declares as void\");\n"
+      + emitExternStrictCall(callKind: callKind, statement: "  " + call + ";\n")
     produce if (match successType {
       TENamed(name: "Never", args: [], linear: _) => true,
       _ => false,

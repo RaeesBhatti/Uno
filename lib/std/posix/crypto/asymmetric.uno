@@ -287,9 +287,9 @@ extern "<pthread.h>" for posix {
 }
 
 extern "<string.h>" for posix {
-  function "memset" as hostFill(destination: *Storage, value: CInt, count: HostSize): VoidPointer
-  function "memcpy" as hostCopyText(destination: *Storage, source: ConstText, count: HostSize): VoidPointer
-  function "memcpy" as hostCopyBytes(destination: *Storage, source: *Bytes, count: HostSize): VoidPointer
+  function "memset" as hostFill(destination: *Storage, value: CInt, count: HostSize): void
+  function "memcpy" as hostCopyText(destination: *Storage, source: ConstText, count: HostSize): void
+  function "memcpy" as hostCopyBytes(destination: *Storage, source: *Bytes, count: HostSize): void
   function "strlen" as hostTextLength(text: ConstText): HostSize
 }
 
@@ -448,7 +448,7 @@ function requireLength(
   name: String,
   value: Bytes,
   length: Int,
-): Result<Int, CryptoAsymError> {
+): Result<void, CryptoAsymError> {
   let actual = bytes.length(of: value)
   if (actual != length) {
     return Err(invalid(
@@ -456,23 +456,32 @@ function requireLength(
       detail: name + " must be exactly " + inspect(length) + " bytes, not " + inspect(actual),
     ))
   }
-  return Ok(actual)
+  return Ok(void)
 }
 
 function requireBounded(
   operation: String,
   name: String,
   value: Bytes,
-): Result<Int, CryptoAsymError> {
-  let actual = bytes.length(of: value)
-  if (actual > maximumInputBytes) {
+): Result<void, CryptoAsymError> {
+  if (bytes.length(of: value) > maximumInputBytes) {
     return Err(invalid(operation: operation, detail: name + " must fit within 64 MiB"))
   }
-  return Ok(actual)
+  return Ok(void)
 }
 
 function loaderMode(): CInt {
   return CInt(value: exactAdd(left: loadNow.value, right: loadLocal.value))
+}
+
+function freeBioOrPanic(symbols: Symbols, bio: BioPointer): void {
+  let =fn = bioFreeFunction(of: symbols.bioFree)
+  let freed = callBioFree(fn: *fn, bio: bio)
+  endBioFree(fn: fn)
+  if (freed.value != 1) {
+    return panic("BIO_free refused a live OpenSSL memory BIO")
+  }
+  return void
 }
 
 function closeLibraryOrPanic(library: DynamicLibrary): void {
@@ -484,12 +493,21 @@ function closeLibraryOrPanic(library: DynamicLibrary): void {
   return void
 }
 
+/// `dlerror` forgets the failure it reports, so one read leaves only the next
+/// loader call's own failure pending.
+function clearLoaderError(): void {
+  return match loaderError() == nullDynamicError {
+    true => void,
+    false => void,
+  }
+}
+
 function openFirstLibrary(candidates: List<String>): Result<DynamicLibrary, CryptoAsymError> {
   return match candidates {
     [] => Err(CryptoAsymUnavailable(message: "OpenSSL 3 libcrypto is unavailable")),
     [candidate, ...rest] => {
       // dlerror state is thread-local; clear it so only this call is observed.
-      loaderError()
+      clearLoaderError()
       let library = openLibrary(path: *candidate, mode: loaderMode())
       let failure = loaderError()
       if (library != nullLibrary && failure == nullDynamicError) {
@@ -505,7 +523,7 @@ function openFirstLibrary(candidates: List<String>): Result<DynamicLibrary, Cryp
 }
 
 function symbol(library: DynamicLibrary, name: String): Result<DynamicSymbol, CryptoAsymError> {
-  loaderError()
+  clearLoaderError()
   let found = loadSymbol(library: library, name: *name)
   let failure = loaderError()
   return if (found != nullSymbol && failure == nullDynamicError) {
@@ -857,10 +875,8 @@ function decodeKey(
       length: CInt(value: contentsLength),
     ).value == contentsLength
   endBioWrite(fn: writeFn)
-  let =freeFn = bioFreeFunction(of: symbols.bioFree)
   if (!joined) {
-    callBioFree(fn: *freeFn, bio: bio)
-    endBioFree(fn: freeFn)
+    freeBioOrPanic(symbols: symbols, bio: bio)
     return Err(failed(
       operation: operation,
       detail: withLastError(symbols: symbols, detail: "BIO_write failed"),
@@ -869,8 +885,7 @@ function decodeKey(
   let =decodeFn = keyDecodeFunction(of: decoder)
   let =key = callKeyDecode(fn: *decodeFn, bio: bio, output: nullKeyOutput)
   endKeyDecode(fn: decodeFn)
-  callBioFree(fn: *freeFn, bio: bio)
-  endBioFree(fn: freeFn)
+  freeBioOrPanic(symbols: symbols, bio: bio)
   return requireKey(symbols: symbols, key: key, operation: operation, name: name)
 }
 
@@ -1344,8 +1359,8 @@ function fieldEuler(of: BigInt): BigInt {
 function requireEd25519PublicKey(
   operation: String,
   publicKey32: Bytes,
-): Result<Int, CryptoAsymError> {
-  let length = try requireLength(
+): Result<void, CryptoAsymError> {
+  try requireLength(
     operation: operation,
     name: "publicKey32",
     value: publicKey32,
@@ -1376,7 +1391,7 @@ function requireEd25519PublicKey(
   if (!bigint.eq(left: fieldEuler(of: product), right: bigint.one)) {
     return Err(invalid(operation: operation, detail: "publicKey32 is not a point on the curve"))
   }
-  return Ok(length)
+  return Ok(void)
 }
 
 /// The 32-byte RFC 8032 public key of a 32-byte seed.
@@ -1665,7 +1680,7 @@ function requireGcmInputs(
   key16: Bytes,
   nonce12: Bytes,
   aad: Bytes,
-): Result<Int, CryptoAsymError> {
+): Result<void, CryptoAsymError> {
   try requireLength(operation: operation, name: "key16", value: key16, length: 16)
   try requireLength(operation: operation, name: "nonce12", value: nonce12, length: 12)
   return requireBounded(operation: operation, name: "aad", value: aad)
@@ -1680,17 +1695,18 @@ export function aes128GcmSeal(
   plaintext: Bytes,
 ): Result<Bytes, CryptoAsymError> {
   let operation = "aes128GcmSeal"
-  let aadLength = try requireGcmInputs(
+  try requireGcmInputs(
     operation: operation,
     key16: key16,
     nonce12: nonce12,
     aad: aad,
   )
-  let plaintextLength = try requireBounded(
+  try requireBounded(
     operation: operation,
     name: "plaintext",
     value: plaintext,
   )
+  let plaintextLength = bytes.length(of: plaintext)
   let symbols = try openCrypto()
   return match allocate(capacity: exactAdd(left: plaintextLength, right: 16)) {
     BufferUnavailable => Err(failed(operation: operation, detail: "out of memory")),
@@ -1722,7 +1738,7 @@ export function aes128GcmSeal(
           output: nullVoid,
           written: *aadWritten,
           input: *aad,
-          length: CInt(value: aadLength),
+          length: CInt(value: bytes.length(of: aad)),
         ).value == 1
         && callCipherUpdate(
           fn: *updateFn,
@@ -1776,7 +1792,7 @@ export function aes128GcmOpen(
   ciphertextAndTag: Bytes,
 ): Result<Bytes, CryptoAsymError> {
   let operation = "aes128GcmOpen"
-  let aadLength = try requireGcmInputs(
+  try requireGcmInputs(
     operation: operation,
     key16: key16,
     nonce12: nonce12,
@@ -1832,7 +1848,7 @@ export function aes128GcmOpen(
           output: nullVoid,
           written: *aadWritten,
           input: *aad,
-          length: CInt(value: aadLength),
+          length: CInt(value: bytes.length(of: aad)),
         ).value == 1
         && callCipherUpdate(
           fn: *updateFn,
@@ -2085,8 +2101,10 @@ export function scryptDerive(
   if (length < 1 || length > maximumInputBytes) {
     return Err(invalid(operation: operation, detail: "length must be between 1 and 67108864"))
   }
-  let passwordLength = try requireBounded(operation: operation, name: "password", value: password)
-  let saltLength = try requireBounded(operation: operation, name: "salt", value: salt)
+  try requireBounded(operation: operation, name: "password", value: password)
+  try requireBounded(operation: operation, name: "salt", value: salt)
+  let passwordLength = bytes.length(of: password)
+  let saltLength = bytes.length(of: salt)
   let symbols = try openCrypto()
   return match allocate(capacity: length) {
     BufferUnavailable => Err(failed(operation: operation, detail: "out of memory")),

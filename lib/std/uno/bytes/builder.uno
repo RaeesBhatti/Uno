@@ -72,27 +72,26 @@ extern "<stdlib.h>" for posix {
 extern "<string.h>" for posix {
   type "int" as CInt(value: Int)
   type "size_t" as CopySize(value: Int)
-  type "void *" as StorageResult
   function "memcpy" as hostCopyBytes(
     destination: *Storage,
     source: *Bytes,
     count: CopySize,
-  ): StorageResult
+  ): void
   function "memcpy" as hostCopyString(
     destination: *Storage,
     source: *String,
     count: CopySize,
-  ): StorageResult
+  ): void
   function "memcpy" as hostCopyStorage(
     destination: *Storage,
     source: *Storage,
     count: CopySize,
-  ): StorageResult
+  ): void
   function "memset" as hostFill(
     destination: *Storage,
     value: CInt,
     count: CopySize,
-  ): StorageResult
+  ): void
 }
 
 export function create(

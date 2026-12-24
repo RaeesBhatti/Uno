@@ -3,6 +3,5 @@
 import { Currency } from "file:../../money.uno"
 
 export function main(): Int {
-  let _ = Currency(code: "XXX", symbol: "?")
-  return 0
+  return inspect(Currency(code: "XXX", symbol: "?")) == "" ? 1 : 0
 }

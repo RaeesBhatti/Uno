@@ -16,25 +16,32 @@ import {
 type =Opened = Opened(reactor: =Reactor, listener: Listener)
 type ProbeFailure = ProbeFailure(code: Int)
 
+function closeReactor(reactor: =Reactor): void {
+  return match net.close(reactor: reactor) {
+    Ok(_) => void,
+    Err(error) => panic("reactor close failed: " + error.message),
+  }
+}
+
 function open(reactor: =Reactor): Result<=Opened, ProbeFailure> {
   let address = match net.bindAddress(host: "127.0.0.1", port: 0) {
     Ok(found) => found,
     Err(_) => {
-      let _ = net.close(reactor: reactor)
+      closeReactor(reactor: reactor)
       return Err(ProbeFailure(code: 10))
     },
   }
   let pending = match net.backlog(maximumPending: 4) {
     Ok(found) => found,
     Err(_) => {
-      let _ = net.close(reactor: reactor)
+      closeReactor(reactor: reactor)
       return Err(ProbeFailure(code: 11))
     },
   }
   return match net.listen(reactor: reactor, address: address, backlog: pending) {
     Listening(=next, listener) => Ok(Opened(reactor: next, listener: listener)),
     ListenFailed(=next, _) => {
-      let _ = net.close(reactor: next)
+      closeReactor(reactor: next)
       produce Err(ProbeFailure(code: 12))
     },
   }
@@ -47,7 +54,7 @@ function closeListener(
   return match net.closeListener(reactor: reactor, listener: listener) {
     RegistrationClosed(=next) => Ok(next),
     RegistrationCloseFailed(=next, _) => {
-      let _ = net.close(reactor: next)
+      closeReactor(reactor: next)
       produce Err(ProbeFailure(code: 13))
     },
   }
@@ -84,11 +91,11 @@ function main(): Int {
     Listening(=next, second) => {
       return match net.closeListener(reactor: next, listener: second) {
         RegistrationClosed(=closed) => {
-          let _ = net.close(reactor: closed)
+          closeReactor(reactor: closed)
           produce 5
         },
         RegistrationCloseFailed(=closed, _) => {
-          let _ = net.close(reactor: closed)
+          closeReactor(reactor: closed)
           produce 5
         },
       }
@@ -109,7 +116,7 @@ function main(): Int {
   let =afterStale = match net.localPort(reactor: withSecond, listener: first) {
     LocalPortFailed(=next, _) => next,
     LocalPort(=next, _) => {
-      let _ = net.close(reactor: next)
+      closeReactor(reactor: next)
       return 6
     },
   }
@@ -119,7 +126,7 @@ function main(): Int {
   }
   match net.close(reactor: closed) {
     Err(_) => return 7,
-    Ok(ReactorClosed) => {},
+    Ok(ReactorClosed) => void,
   }
 
   // An old token must not validate against another reactor even when both
@@ -136,7 +143,7 @@ function main(): Int {
   let =afterForeign = match net.localPort(reactor: otherOpen, listener: first) {
     LocalPortFailed(=next, _) => next,
     LocalPort(=next, _) => {
-      let _ = net.close(reactor: next)
+      closeReactor(reactor: next)
       return 9
     },
   }

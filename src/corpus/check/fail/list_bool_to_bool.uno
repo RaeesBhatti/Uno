@@ -1,6 +1,4 @@
 export function main(): Int {
   let flags: List<Bool> = [true, Some(1)]
-  inspect(flags)
-
-  return 0
+  return inspect(flags) == "" ? 1 : 0
 }

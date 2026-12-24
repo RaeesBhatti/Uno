@@ -424,3 +424,15 @@ fail/noncanonical_pkg_import.uno fail
 fail/noncanonical_uno_import.uno fail
 pass/pkg_formats_xml.uno pass
 pass/pkg_postgres_wire.uno pass
+fail/discard_bare_value.uno E0423
+fail/discard_bare_result.uno E0423
+fail/discard_try_value.uno E0423
+fail/discard_let_wildcard.uno E0423
+fail/discard_let_wildcard_annotated.uno E0423
+fail/discard_module_let.uno E0423
+fail/discard_match_arm.uno E0423
+fail/discard_nested_match_arm.uno E0423
+fail/discard_if_branch.uno E0423
+fail/discard_value_region.uno E0423
+pass/discard_void_and_never.uno pass
+pass/discard_posix_print.uno pass

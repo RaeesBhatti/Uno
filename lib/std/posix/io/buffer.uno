@@ -40,18 +40,17 @@ extern "<stdlib.h>" for posix {
 
 extern "<string.h>" for posix {
   type "int" as FillByte(value: Int)
-  type "void *" as StorageObservation
   type "void *" as ContentPointer
   function "memset" as hostFill(
     destination: *Storage,
     value: FillByte,
     length: HostSize,
-  ): StorageObservation
+  ): void
   function "memcpy" as hostCopy(
     destination: *Storage,
     source: *Storage,
     length: HostSize,
-  ): StorageObservation
+  ): void
   // Searching the first byte of a non-empty chunk for its own value returns
   // the chunk's content address as an opaque observation. That address is
   // only placed in an iovec while the owning Bytes value is still live.

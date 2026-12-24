@@ -5,8 +5,6 @@ import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
 import "uno:int" as int
 
-export type Logged = | Logged
-
 extern "<unistd.h>" for posix {
   type "int" as Descriptor
   type "size_t" as HostSize(value: Int)
@@ -25,7 +23,7 @@ extern "<errno.h>" for posix {
   constant "EINTR" as errnoInterrupted: Int
 }
 
-function rawInfo(message: String): Logged {
+function rawInfo(message: String): void {
   return writeAll(
     descriptor: stdoutDescriptor,
     contents: bytes.fromUtf8(of: message + "\n"),
@@ -33,7 +31,7 @@ function rawInfo(message: String): Logged {
   )
 }
 
-function rawWarn(message: String): Logged {
+function rawWarn(message: String): void {
   return writeAll(
     descriptor: stderrDescriptor,
     contents: bytes.fromUtf8(of: message + "\n"),
@@ -41,7 +39,7 @@ function rawWarn(message: String): Logged {
   )
 }
 
-function rawError(message: String): Logged {
+function rawError(message: String): void {
   return writeAll(
     descriptor: stderrDescriptor,
     contents: bytes.fromUtf8(of: message + "\n"),
@@ -55,13 +53,13 @@ extern "./log_shim.mjs" for web implements {
   error as rawError
 }
 
-export function info(message: String): Logged {
+export function info(message: String): void {
   return rawInfo(message)
 }
-export function warn(message: String): Logged {
+export function warn(message: String): void {
   return rawWarn(message)
 }
-export function error(message: String): Logged {
+export function error(message: String): void {
   return rawError(message)
 }
 
@@ -69,10 +67,10 @@ function writeAll(
   descriptor: Descriptor,
   contents: Bytes,
   operation: String,
-): Logged {
+): void {
   let length = bytes.length(of: contents)
   if (length == 0) {
-    return Logged
+    return void
   }
   let result = hostWrite(
     descriptor: descriptor,
@@ -96,7 +94,7 @@ function writeAll(
   } else if (written <= 0 || written > length) {
     produce panic(operation + " returned an invalid byte count")
   } else if (written == length) {
-    produce Logged
+    produce void
   } else {
     produce writeAll(
       descriptor: descriptor,

@@ -16,7 +16,7 @@ function pick(flag: Bool, fallback: I64View): Int {
   let chosen = {
     match Some(i64Address(of: *cell)) {
       Some(found) => if (flag) { produce found },
-      None => 0,
+      None => void,
     }
     produce fallback
   }

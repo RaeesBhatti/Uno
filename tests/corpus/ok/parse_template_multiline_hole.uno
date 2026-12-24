@@ -3,13 +3,11 @@
 // surface as E0011 when the terminator is checked.
 let x = `a${match 1 + 2 {
   Ok(n) => n,
-  Err(e) => {
-    e
+  Err(_) => {
     produce 0
   },
 }}b`
 
 export function main(): Int {
-  x
-  return 0
+  return x == "a3b" ? 0 : 1
 }

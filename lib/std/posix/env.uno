@@ -33,18 +33,17 @@ extern "<stdlib.h>" for posix {
 
 extern "<string.h>" for posix {
   type "int" as CInt(value: Int)
-  type "void *" as StorageObservation
   function "strlen" as hostLength(storage: *CStringStorage): HostSize
   function "memcpy" as hostCopy(
     destination: *Storage,
     source: *CStringStorage,
     length: HostSize,
-  ): StorageObservation
+  ): void
   function "memset" as hostFill(
     destination: *Storage,
     value: CInt,
     length: HostSize,
-  ): StorageObservation
+  ): void
 }
 
 type =HostStringCopy = HostStringCopy(

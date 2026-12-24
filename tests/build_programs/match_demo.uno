@@ -4,19 +4,18 @@ export function describe(of: Option<Int>): String {
   return match of {
     None => "none",
     Some(0) => "zero",
-    Some(n) => {
-      n
+    Some(_) => {
       produce "other"
     },
   }
 }
 
 /// Match a list parameter (not a const literal) so arms stay live under R-FLOW-DEAD.
-function checkList(xs: List<Int>): Int {
+function checkList(xs: List<Int>): void {
   return match xs {
     [] => {
       log.info(message: "empty")
-      produce 0
+      produce void
     },
     [x, ...rest] => {
       if (!(x == 1)) {
@@ -25,15 +24,14 @@ function checkList(xs: List<Int>): Int {
 
       if (!match listLength(of: rest) {
         Ok(n) => n == 2,
-        Err(e) => {
-          e
+        Err(_) => {
           produce false
         },
       }) {
         panic("assertion failed")
       }
 
-      produce 0
+      produce void
     },
   }
 }
@@ -60,8 +58,7 @@ export function main(): Int {
 function listLength(of: List<Int>): Result<Int, ArithError> {
   return match of {
     [] => Ok(0),
-    [head, ...rest] => {
-      head
+    [_, ...rest] => {
       let n = try listLength(of: rest)
 
       produce 1 + n

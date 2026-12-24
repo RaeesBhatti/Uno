@@ -20,8 +20,7 @@ function maybe(useForeign: Bool, n: Int): Result<Int, ArithError> {
 export function main(): Int {
   if (!match maybe(useForeign: false, n: 21) {
     Ok(v) => v == 42,
-    Err(e) => {
-      e
+    Err(_) => {
       produce false
     },
   }) {

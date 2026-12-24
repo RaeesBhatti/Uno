@@ -7,6 +7,5 @@ let f = (
 }
 
 export function main(): Int {
-  f
-  return 0
+  return inspect(f) == "" ? 1 : 0
 }

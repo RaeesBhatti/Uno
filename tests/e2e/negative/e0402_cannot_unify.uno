@@ -1,5 +1,4 @@
-function f(unused: Int): Int {
-  unused
+function f(): Int {
   return if (1 == "x") {
     1
   } else {

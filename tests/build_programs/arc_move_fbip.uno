@@ -69,10 +69,16 @@ function text(stem: String, n: Int): String {
   return stem + "-" + inspect(n)
 }
 
-function expect(name: String, actual: String, wanted: String): Int {
+function check(name: String, actual: String, wanted: String): void {
   if (actual != wanted) {
     panic(name + ": expected " + wanted + ", found " + actual)
   }
+  return void
+}
+
+/// `check` as one counted assertion.
+function expect(name: String, actual: String, wanted: String): Int {
+  check(name: name, actual: actual, wanted: wanted)
   return 1
 }
 
@@ -141,8 +147,8 @@ function sharedTree(): Int {
   let turned = mirror(tree: original)
   let rotated = rotate(tree: original)
   let kept = inspect(original)
-  expect(name: "shared tree", actual: kept, wanted: before)
-  expect(name: "mirrored twice", actual: inspect(mirror(tree: turned)), wanted: before)
+  check(name: "shared tree", actual: kept, wanted: before)
+  check(name: "mirrored twice", actual: inspect(mirror(tree: turned)), wanted: before)
   let sums = plus(left: total(tree: rotated), right: minus(left: total(tree: grown), right: total(tree: original)))
   return expect(name: "shared totals", actual: inspect(sums), wanted: inspect(plus(left: total(tree: original), right: 62)))
 }
@@ -153,7 +159,7 @@ function sharedSubtree(): Int {
   let before = inspect(inner)
   let outer = Node(left: inner, value: 1, label: text(stem: "outer", n: 1), right: inner)
   let grown = grow(tree: outer)
-  expect(name: "subtree", actual: inspect(inner), wanted: before)
+  check(name: "subtree", actual: inspect(inner), wanted: before)
   return match grown {
     Node(left, _, label, right) => expect(
       name: "grown subtree",
@@ -234,15 +240,15 @@ function pair(a: Int, b: Int): Swapped {
 }
 
 function guards(): Int {
-  expect(name: "guard passes", actual: inspect(guarded(value: pair(a: 1, b: 2), limit: 3)), wanted: inspect(Swapped(first: "b-2", second: "a-1")))
-  expect(name: "guards fail", actual: inspect(guarded(value: pair(a: 1, b: 2), limit: 50)), wanted: inspect(Swapped(first: "a-1!", second: "b-2!")))
+  check(name: "guard passes", actual: inspect(guarded(value: pair(a: 1, b: 2), limit: 3)), wanted: inspect(Swapped(first: "b-2", second: "a-1")))
+  check(name: "guards fail", actual: inspect(guarded(value: pair(a: 1, b: 2), limit: 50)), wanted: inspect(Swapped(first: "a-1!", second: "b-2!")))
   let same = text(stem: "s", n: 1)
-  expect(
+  check(
     name: "second guard",
     actual: inspect(guarded(value: Swapped(first: same, second: same), limit: 50)) + same,
     wanted: inspect(Swapped(first: "s-1=", second: "s-1")) + "s-1",
   )
-  expect(name: "guard read", actual: guardKeepsOuter(value: pair(a: 1, b: 2), note: text(stem: "n", n: 1)), wanted: "n-1a-1")
+  check(name: "guard read", actual: guardKeepsOuter(value: pair(a: 1, b: 2), note: text(stem: "n", n: 1)), wanted: "n-1a-1")
   return expect(name: "guard fell through", actual: guardKeepsOuter(value: pair(a: 2, b: 2), note: text(stem: "n", n: 1)), wanted: "a-2b-2n-1")
 }
 
@@ -288,16 +294,16 @@ function triple(n: Int): Triple {
 }
 
 function nesting(): Int {
-  expect(name: "nested ok", actual: inspect(nested(value: Some(Ok(pair(a: 4, b: 5))))), wanted: inspect(Swapped(first: "a-4", second: "new-1")))
-  expect(name: "nested error", actual: inspect(nested(value: Some(Err(text(stem: "e", n: 1))))), wanted: inspect(Swapped(first: "e-1", second: "e-1")))
-  expect(name: "nested none", actual: inspect(nested(value: None)), wanted: inspect(pair(a: 0, b: 0)))
+  check(name: "nested ok", actual: inspect(nested(value: Some(Ok(pair(a: 4, b: 5))))), wanted: inspect(Swapped(first: "a-4", second: "new-1")))
+  check(name: "nested error", actual: inspect(nested(value: Some(Err(text(stem: "e", n: 1))))), wanted: inspect(Swapped(first: "e-1", second: "e-1")))
+  check(name: "nested none", actual: inspect(nested(value: None)), wanted: inspect(pair(a: 0, b: 0)))
   let kept = triple(n: 2)
   let before = inspect(kept)
-  expect(name: "shared partial", actual: inspect(dropMiddle(value: kept)), wanted: inspect(Triple(a: "c-2", b: "a-2c-2", c: "a-2")))
-  expect(name: "unique partial", actual: inspect(dropMiddle(value: triple(n: 3))), wanted: inspect(Triple(a: "c-3", b: "a-3c-3", c: "a-3")))
-  expect(name: "wildcards", actual: inspect(dropAll(value: triple(n: 1))) + inspect(dropAll(value: kept)), wanted: inspect(dropAll(value: triple(n: 9))) + inspect(dropAll(value: triple(n: 9))))
-  expect(name: "kept", actual: inspect(kept), wanted: before)
-  expect(name: "payload", actual: inspect(payload(value: payload(value: Boxed(text(stem: "p", n: 1))))), wanted: inspect(Boxed("p-1!!")))
+  check(name: "shared partial", actual: inspect(dropMiddle(value: kept)), wanted: inspect(Triple(a: "c-2", b: "a-2c-2", c: "a-2")))
+  check(name: "unique partial", actual: inspect(dropMiddle(value: triple(n: 3))), wanted: inspect(Triple(a: "c-3", b: "a-3c-3", c: "a-3")))
+  check(name: "wildcards", actual: inspect(dropAll(value: triple(n: 1))) + inspect(dropAll(value: kept)), wanted: inspect(dropAll(value: triple(n: 9))) + inspect(dropAll(value: triple(n: 9))))
+  check(name: "kept", actual: inspect(kept), wanted: before)
+  check(name: "payload", actual: inspect(payload(value: payload(value: Boxed(text(stem: "p", n: 1))))), wanted: inspect(Boxed("p-1!!")))
   return expect(name: "alias", actual: aliased(value: Second(left: text(stem: "a", n: 1), right: text(stem: "b", n: 2))) + aliased(value: First(pair(a: 1, b: 2))), wanted: inspect(Second(left: "a-1", right: "b-2")) + inspect(Second(left: "b-2", right: "a-1")) + inspect(First(pair(a: 1, b: 2))))
 }
 
@@ -368,22 +374,22 @@ function shortCircuit(value: String, fallback: Option<String>): String {
 }
 
 function control(): Int {
-  expect(name: "early return", actual: inspect(earlyReturn(value: pair(a: 1, b: 2), mode: 0)), wanted: inspect(Swapped(first: "a-1", second: "a-1")))
-  expect(name: "rebuilt", actual: inspect(earlyReturn(value: pair(a: 1, b: 2), mode: 1)), wanted: inspect(Swapped(first: "b-2", second: "a-1")))
-  expect(name: "after branches", actual: inspect(earlyReturn(value: pair(a: 1, b: 2), mode: 2)), wanted: inspect(Swapped(first: "a-1", second: "b-2a-1")))
-  expect(name: "inner return", actual: inspect(earlyReturn(value: pair(a: 1, b: 2), mode: 3)), wanted: inspect(Swapped(first: "b-2", second: "none")))
+  check(name: "early return", actual: inspect(earlyReturn(value: pair(a: 1, b: 2), mode: 0)), wanted: inspect(Swapped(first: "a-1", second: "a-1")))
+  check(name: "rebuilt", actual: inspect(earlyReturn(value: pair(a: 1, b: 2), mode: 1)), wanted: inspect(Swapped(first: "b-2", second: "a-1")))
+  check(name: "after branches", actual: inspect(earlyReturn(value: pair(a: 1, b: 2), mode: 2)), wanted: inspect(Swapped(first: "a-1", second: "b-2a-1")))
+  check(name: "inner return", actual: inspect(earlyReturn(value: pair(a: 1, b: 2), mode: 3)), wanted: inspect(Swapped(first: "b-2", second: "none")))
   let shared = pair(a: 7, b: 8)
-  expect(
+  check(
     name: "shared control",
     actual: inspect(earlyReturn(value: shared, mode: 1)) + inspect(earlyReturn(value: shared, mode: 2)) + inspect(shared),
     wanted: inspect(Swapped(first: "b-8", second: "a-7")) + inspect(Swapped(first: "a-7", second: "b-8a-7")) + inspect(pair(a: 7, b: 8)),
   )
-  expect(name: "try succeeds", actual: inspect(failing(value: pair(a: 1, b: 2), fails: false)), wanted: inspect(Ok(pair(a: 1, b: 2))))
-  expect(name: "try fails", actual: inspect(failing(value: pair(a: 1, b: 2), fails: true)), wanted: "Err(Rejected(reason: \"failed a-1\"))")
-  expect(name: "branch taken", actual: branches(value: text(stem: "v", n: 1), other: text(stem: "o", n: 1), flag: true), wanted: "v-1o-1o-1v-1")
-  expect(name: "branch skipped", actual: branches(value: text(stem: "v", n: 1), other: text(stem: "o", n: 1), flag: false), wanted: "o-1v-1o-1")
-  expect(name: "repeated reads", actual: repeated(value: text(stem: "r", n: 1)), wanted: repeated(value: "r-1"))
-  expect(name: "coalesce", actual: shortCircuit(value: text(stem: "v", n: 1), fallback: None), wanted: "v-1")
+  check(name: "try succeeds", actual: inspect(failing(value: pair(a: 1, b: 2), fails: false)), wanted: inspect(Ok(pair(a: 1, b: 2))))
+  check(name: "try fails", actual: inspect(failing(value: pair(a: 1, b: 2), fails: true)), wanted: "Err(Rejected(reason: \"failed a-1\"))")
+  check(name: "branch taken", actual: branches(value: text(stem: "v", n: 1), other: text(stem: "o", n: 1), flag: true), wanted: "v-1o-1o-1v-1")
+  check(name: "branch skipped", actual: branches(value: text(stem: "v", n: 1), other: text(stem: "o", n: 1), flag: false), wanted: "o-1v-1o-1")
+  check(name: "repeated reads", actual: repeated(value: text(stem: "r", n: 1)), wanted: repeated(value: "r-1"))
+  check(name: "coalesce", actual: shortCircuit(value: text(stem: "v", n: 1), fallback: None), wanted: "v-1")
   return expect(name: "coalesce some", actual: shortCircuit(value: text(stem: "v", n: 1), fallback: Some(text(stem: "f", n: 1))), wanted: "f-1v-1")
 }
 
@@ -492,7 +498,7 @@ function linear(): Int {
     remaining: 100000,
   )
   let contents = byteBuilder.finish(builder: filled)
-  expect(name: "byte builder", actual: inspect(bytes.length(of: contents)), wanted: "100000")
+  check(name: "byte builder", actual: inspect(bytes.length(of: contents)), wanted: "100000")
   let Cursor(text, steps, seen) = advance(cursor: Cursor(text: text(stem: "t", n: 1), steps: 0, seen: []), times: 50000)
   return expect(name: "cursor", actual: text + inspect(steps) + inspect(seen), wanted: "t-150000[50000, 49999, 49998]")
 }
@@ -520,7 +526,7 @@ function threads(): Int {
     Ok(results) => results,
     Err(_) => panic("grow batch failed"),
   }
-  expect(name: "thread inputs", actual: inspect(grown), wanted: before)
+  check(name: "thread inputs", actual: inspect(grown), wanted: before)
   let expected = list.map(over: [1, 2, 3, 4, 5, 6, 7, 8], transform: (seed: Int) =>
     grow(tree: grow(tree: grow(tree: build(depth: 4, seed: seed)))))
   return expect(name: "thread results", actual: inspect(again), wanted: inspect(expected))

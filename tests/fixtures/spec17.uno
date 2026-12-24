@@ -48,8 +48,7 @@ export function main(): Result<Int, DemoError> {
     many => {
       let n = match list.length(of: many) {
         Ok(v) => v,
-        Err(err) => {
-          err
+        Err(_) => {
           produce 0
         },
       }

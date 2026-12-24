@@ -1,5 +1,4 @@
 // E0410: function must not return Bool (R-NO-PROP).
-function f(unused: Int): Bool {
-  unused
+function f(): Bool {
   return true
 }

@@ -3,11 +3,12 @@ type =File = File(fd: Int)
 
 extern "posix:test" {
   function open(seed: Int): =File
-  function close(file: =File): Int
+  function close(file: =File): void
 }
 
 function main(): Int {
   let =file = open(seed: 1)
   close(file: file)
-  return close(file: file)
+  close(file: file)
+  return 0
 }

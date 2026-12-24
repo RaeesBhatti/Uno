@@ -3,9 +3,9 @@ import "posix:io/fd" as stream
 import { type =ReadStream } from "posix:io/fd"
 
 function invalid(streamValue: =ReadStream): Int {
-  let _ = stream.close(stream: streamValue)
-  let _ = stream.close(stream: streamValue)
-  return 0
+  let first = stream.close(stream: streamValue)
+  let second = stream.close(stream: streamValue)
+  return first == second ? 0 : 1
 }
 
 export function main(): Int {

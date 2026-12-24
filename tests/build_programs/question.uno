@@ -16,8 +16,7 @@ function pipeline(flag: Bool): Result<Int, Fail> {
   let x = try mayFail(flag)
   return match x + 1 {
     Ok(v) => Ok(v),
-    Err(e) => {
-      e
+    Err(_) => {
       produce Err(ArithFail)
     },
   }

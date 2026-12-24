@@ -28,6 +28,7 @@ import {
   StreamCloseFailed,
 } from "posix:io/fd"
 import "posix:io/fd" as streamModule
+import "posix:internal/cleanup" as failures
 import "posix:internal/spawn_kernel" as spawnKernel
 import {
   type =KernelChild,
@@ -2442,18 +2443,16 @@ export function runInherited(
   }
 }
 
-function closeChildInputPipe(pipe: =ChildInputPipe): Int {
+function closeChildInputPipe(pipe: =ChildInputPipe, error: SystemError): SystemError {
   let ChildInputPipe(parent: =parent, child: =child) = pipe
-  let _ = streamModule.close(stream: parent)
-  let _ = streamModule.closeChildRead(stream: child)
-  return 0
+  let parentClosed = failures.withCloseStep(error: error, step: streamModule.close(stream: parent))
+  return failures.withCloseStep(error: parentClosed, step: streamModule.closeChildRead(stream: child))
 }
 
-function closeChildOutputPipe(pipe: =ChildOutputPipe): Int {
+function closeChildOutputPipe(pipe: =ChildOutputPipe, error: SystemError): SystemError {
   let ChildOutputPipe(parent: =parent, child: =child) = pipe
-  let _ = streamModule.close(stream: parent)
-  let _ = streamModule.closeChildWrite(stream: child)
-  return 0
+  let parentClosed = failures.withCloseStep(error: error, step: streamModule.close(stream: parent))
+  return failures.withCloseStep(error: parentClosed, step: streamModule.closeChildWrite(stream: child))
 }
 
 /// Create the conventional three-pipe interactive shape. More specialized
@@ -2468,15 +2467,11 @@ export function spawnInteractive(
   return match streamModule.childInputPipe(unused: 0) {
     Err(error) => InteractiveSpawnRejected(error: error),
     Ok(=stdinPipe) => match streamModule.childOutputPipe(unused: 0) {
-      Err(error) => {
-        let _ = closeChildInputPipe(pipe: stdinPipe)
-        produce InteractiveSpawnRejected(error: error)
-      },
+      Err(error) => InteractiveSpawnRejected(error: closeChildInputPipe(pipe: stdinPipe, error: error)),
       Ok(=stdoutPipe) => match streamModule.childOutputPipe(unused: 0) {
         Err(error) => {
-          let _ = closeChildInputPipe(pipe: stdinPipe)
-          let _ = closeChildOutputPipe(pipe: stdoutPipe)
-          produce InteractiveSpawnRejected(error: error)
+          let inputClosed = closeChildInputPipe(pipe: stdinPipe, error: error)
+          produce InteractiveSpawnRejected(error: closeChildOutputPipe(pipe: stdoutPipe, error: inputClosed))
         },
         Ok(=stderrPipe) => {
           let ChildInputPipe(parent: =parentStdin, child: =childStdin) = stdinPipe
@@ -2495,10 +2490,11 @@ export function spawnInteractive(
           )
           produce match spawn(request: request) {
             SpawnRejected(error) => {
-              let _ = streamModule.close(stream: parentStdin)
-              let _ = streamModule.close(stream: parentStdout)
-              let _ = streamModule.close(stream: parentStderr)
-              produce InteractiveSpawnRejected(error: error)
+              let stdinClosed = failures.withCloseStep(error: error, step: streamModule.close(stream: parentStdin))
+              let stdoutClosed = failures.withCloseStep(error: stdinClosed, step: streamModule.close(stream: parentStdout))
+              produce InteractiveSpawnRejected(
+                error: failures.withCloseStep(error: stdoutClosed, step: streamModule.close(stream: parentStderr)),
+              )
             },
             SpawnSucceeded(=spawned) => {
               let Spawned(process: =child, id: id) = spawned

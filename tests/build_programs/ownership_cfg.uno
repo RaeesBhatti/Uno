@@ -6,15 +6,11 @@ function nested(value: Option<Result<Int, String>>): Int {
     Some(Ok(number)) if number > 0 => {
       if (number == 42) {
         let label = "selected"
-        label
-
-        produce number
+        produce label == "selected" ? number : 0
       }
 
       let label = "other"
-      label
-
-      produce number
+      produce label == "other" ? number : 0
     },
     Some(Err(_)) => 2,
     _ => 3,

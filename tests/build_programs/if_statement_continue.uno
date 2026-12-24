@@ -1,15 +1,18 @@
-// A non-tail if is a statement context: its branch value is discarded and
+// A non-tail if is a statement context: its branches run for effect and
 // execution must continue with the following expression.
 
-function identity(value: Int): Int {
-  return value
+function check(value: Int): void {
+  if (value < 0) {
+    return panic("negative branch value")
+  }
+  return void
 }
 
 function afterBranch(condition: Bool): Int {
   if (condition) {
-    identity(value: 1)
+    check(value: 1)
   } else {
-    identity(value: 2)
+    check(value: 2)
   }
   return 7
 }

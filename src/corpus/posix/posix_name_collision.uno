@@ -13,6 +13,8 @@ function write(message: String): Int {
 export function main(): Int {
   let localPrint = print(message: "local")
   let localWrite = write(message: "local")
-  let _ = io.write(message: "")
-  if (localPrint == 42 && localWrite == 0) { return 0 } else { return 2 }
+  return match io.write(message: "") {
+    Ok(_) => localPrint == 42 && localWrite == 0 ? 0 : 2,
+    Err(_) => 3,
+  }
 }

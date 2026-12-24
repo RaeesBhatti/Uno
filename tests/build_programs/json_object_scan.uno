@@ -11,7 +11,8 @@ export function main(): Int {
   requireAll(cases: matches())
   requireAll(cases: layoutMisses())
   requireAll(cases: invalidValues())
-  return requireAll(cases: depthLimits())
+  requireAll(cases: depthLimits())
+  return 0
 }
 
 test "scanObjectOrdered returns the text of each value in order" {
@@ -30,22 +31,22 @@ test "scanObjectOrdered applies the depth limit of parse" {
   requireAll(cases: depthLimits())
 }
 
-function requireAll(cases: List<Case>): Int {
-  return list.fold(
-    over: cases,
-    from: 0,
-    with: (count: Int, case: Case) => {
+function requireAll(cases: List<Case>): void {
+  return match cases {
+    [] => void,
+    [case, ...rest] => {
       let found = json.scanObjectOrdered(source: case.source, expectedKeys: case.keys)
       let start = string.slice(of: case.source, from: 0, to: 80)
       if (found != case.expected) {
         panic("scan of " + start + " found " + string.slice(of: inspect(found), from: 0, to: 200))
       }
-      produce match json.parse(source: case.source) {
-        Err(_) => found == None ? count : panic("scan accepted invalid JSON " + start),
-        Ok(_) => count,
+      match json.parse(source: case.source) {
+        Err(_) => found == None ? void : panic("scan accepted invalid JSON " + start),
+        Ok(_) => void,
       }
+      produce requireAll(cases: rest)
     },
-  )
+  }
 }
 
 function one(value: String, expected: Option<List<String>>): Case {

@@ -2,7 +2,6 @@ function greet(name: String): String {
   return name
 }
 
-function f(unused: Int): String {
-  unused
+function f(): String {
   return greet("hi")
 }

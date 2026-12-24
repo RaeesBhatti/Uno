@@ -88,12 +88,11 @@ extern "<stdlib.h>" for posix {
 
 extern "<string.h>" for posix {
   type "int" as FillByte(value: Int)
-  type "void *" as StorageObservation
   function "memset" as hostFill(
     destination: *Storage,
     value: FillByte,
     length: HostSize,
-  ): StorageObservation
+  ): void
 }
 
 extern "<unistd.h>" for posix {
@@ -2483,7 +2482,7 @@ function verifyBindingMetadata(
   kind: BindingKind,
   operation: String,
   subject: String,
-): Result<Int, SystemError> {
+): Result<void, SystemError> {
   let held = try inspectBoundDescriptor(descriptor: descriptor, operation: operation, subject: subject)
   let named = try inspectNamedBinding(
     directory: directory, name: name, kind: kind, operation: operation, subject: subject,
@@ -2500,7 +2499,7 @@ function verifyBindingMetadata(
   if (held.mode != binding.mode || named.mode != binding.mode) {
     return Err(bindingChanged(kind: kind, operation: operation, subject: subject, what: "permissions changed"))
   }
-  return Ok(0)
+  return Ok(void)
 }
 
 function verifyFileBinding(
@@ -2511,8 +2510,8 @@ function verifyFileBinding(
   kind: BindingKind,
   operation: String,
   subject: String,
-): Result<Int, SystemError> {
-  let _ = try verifyBindingMetadata(
+): Result<void, SystemError> {
+  try verifyBindingMetadata(
     directory: directory, descriptor: descriptor, name: name, binding: binding,
     kind: kind, operation: operation, subject: subject,
   )

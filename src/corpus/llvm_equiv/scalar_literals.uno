@@ -5,8 +5,8 @@ export function main(): Int {
   let enabled = true
   let fraction = 1e-6
   let finished = void
-  inspect(enabled)
-  inspect(finished)
+  finished
+  let shown = inspect(enabled) + " " + inspect(finished)
 
-  return float.toString(of: fraction) == "0.000001" ? answer : 0
+  return float.toString(of: fraction) == "0.000001" && shown == "true void" ? answer : 0
 }

@@ -14,12 +14,11 @@ extern "<stdlib.h>" for posix {
 extern "<string.h>" for posix {
   type "int" as CompareResult(value: Int)
   type "size_t" as CopySize(value: Int)
-  type "void *" as CopyResult
   function "memcpy" as copy(
     destination: *Storage,
     source: *String,
     count: CopySize,
-  ): CopyResult
+  ): void
   function "memcmp" as compare(
     left: *Storage,
     right: *String,

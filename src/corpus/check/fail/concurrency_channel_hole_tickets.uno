@@ -2,13 +2,13 @@ import "posix:channel" as channel
 import { type SendTicket, type ReceiveTicket, ChannelPair, Received, Sent } from "posix:channel"
 import { type SystemError } from "posix:system"
 
-function sendStr(ticket: SendTicket<String>): Result<Int, SystemError> {
+function sendStr(ticket: SendTicket<String>): Result<void, SystemError> {
   let =tx = try channel.claimSender(ticket: ticket)
   let =tx1 = match channel.trySend(sender: tx, value: "a string") {
     Sent(sender: =open) | SendFull(sender: =open) | SendTimedOut(sender: =open) | SendClosed(sender: =open) => open,
   }
   channel.closeSender(sender: tx1)
-  return Ok(0)
+  return Ok(void)
 }
 
 function recvInt(ticket: ReceiveTicket<Int>): Result<Int, SystemError> {
@@ -29,6 +29,6 @@ export function main(): Result<Int, SystemError> {
   let ChannelPair(sender: =tx, receiver: =rx) = try channel.create(capacity: 2)
   let st = channel.detachSender(sender: tx)
   let rt = channel.detachReceiver(receiver: rx)
-  let _ = try sendStr(ticket: st)
+  try sendStr(ticket: st)
   return recvInt(ticket: rt)
 }

@@ -121,7 +121,7 @@ function envFlag(name: String): Pred {
   }
 }
 
-function printHelp(unused: Int): Int {
+function printHelp(unused: Int): void {
   if (unused != 0) {
     io.eprint(message: "printHelp expects the explicit unit sentinel 0")
   }
@@ -134,7 +134,7 @@ function printHelp(unused: Int): Int {
   io.print(message: "  --skip-install    do not install Uno (UNO_SKIP_INSTALL=1)")
   io.print(message: "  --prefix PATH     install under PATH/bin (default ~/.local)")
   io.print(message: "  -h, --help        show this help")
-  return 0
+  return void
 }
 
 function buildAll(options: BuildOptions): Int {

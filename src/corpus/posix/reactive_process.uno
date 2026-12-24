@@ -43,6 +43,13 @@ import {
   Exited,
 } from "posix:process"
 
+function closeReactor(reactor: =Reactor): void {
+  return match net.close(reactor: reactor) {
+    Ok(_) => void,
+    Err(error) => panic("reactor close failed: " + error.message),
+  }
+}
+
 function closeRead(reactor: =Reactor, channel: ReadChannel): =Reactor {
   return match net.closeReadChannel(reactor: reactor, channel: channel) {
     RegistrationClosed(=next) => next,
@@ -95,7 +102,7 @@ function fail(
   let =afterInput = closeWrite(reactor: reactor, channel: stdin)
   let =afterOutput = closeRead(reactor: afterInput, channel: stdout)
   let =afterError = closeRead(reactor: afterOutput, channel: stderr)
-  let _ = net.close(reactor: afterError)
+  closeReactor(reactor: afterError)
   let cleanupCode = terminateAndConsume(child: child)
   return if (cleanupCode == 0) { produce code } else { produce code }
 }
@@ -199,7 +206,7 @@ function failAfterInput(
 ): Int {
   let =afterOutput = closeRead(reactor: reactor, channel: stdout)
   let =afterError = closeRead(reactor: afterOutput, channel: stderr)
-  let _ = net.close(reactor: afterError)
+  closeReactor(reactor: afterError)
   let cleanupCode = terminateAndConsume(child: child)
   return if (cleanupCode == 0) { produce code } else { produce code }
 }
@@ -359,11 +366,11 @@ export function main(): Int {
             family: NewProcessGroup,
           ) {
             ReactiveSpawnFailed(=next, _) => {
-              let _ = net.close(reactor: next)
+              closeReactor(reactor: next)
               produce 5
             },
             ReactiveSpawnCleanupFailed(=next, =child, errors) => {
-              let _ = net.close(reactor: next)
+              closeReactor(reactor: next)
               produce process.abortAfterCleanupFailure(
                 process: child,
                 errors: errors,

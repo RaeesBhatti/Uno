@@ -3,6 +3,5 @@
 import { Uuid } from "file:../../cart_store.uno"
 
 export function main(): Int {
-  let _ = Uuid(value: "not-a-uuid")
-  return 0
+  return inspect(Uuid(value: "not-a-uuid")) == "" ? 1 : 0
 }

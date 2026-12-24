@@ -50,6 +50,7 @@ extern "./browser_host.mjs" {
   function stateText(id: String): Option<String>
   function swapDocument(html: String): void
   function report(message: String): void
+  function background(task: AsyncResult<void, HttpClientError>, failed: (error: HttpClientError) => void): void
   function blurActive(): void
 }
 
@@ -312,7 +313,10 @@ function navigate(model: Model, url: String, entry: Entry): Model {
   let target = locationOf(url: url, fallbackPath: "/")
   let here = currentLocation(fallbackPath: "/")
   showLoading(model: model, target: target, entering: searchRoute(pathname: target.pathname) == InSearch && target.pathname != here.pathname)
-  loadDocument(url: url, sequence: sequence, entry: entry)
+  background(
+    task: loadDocument(url: url, sequence: sequence, entry: entry),
+    failed: (error: HttpClientError) => report(message: "navigation to " + url + " failed: " + error.message),
+  )
   return withNavigation(model: model, navigation: sequence)
 }
 
@@ -486,10 +490,10 @@ function closeCart(model: Model): Model {
 function ensureCart(shop: CartState): void {
   return match shop.server {
     Some(_) => void,
-    None => {
-      createCart(reason: "the visitor has no cart")
-      produce void
-    },
+    None => background(
+      task: createCart(reason: "the visitor has no cart"),
+      failed: (error: HttpClientError) => report(message: "creating a cart failed: " + error.message),
+    ),
   }
 }
 
@@ -512,7 +516,7 @@ function addToCart(model: Model, variantId: String): Model {
         let id = model.shop.nextId
         let pending = list.append(item: Optimistic(id: id, change: AddLine(variant: variant, owner: item)), onto: model.shop.pending)
         let next = withShop(model: model, shop: shopWithPending(shop: model.shop, pending: pending, nextId: increment(value: id)))
-        runAction(path: "/api/cart/add", body: "{\"merchandiseId\":" + jsonString(value: variantId) + "}", optimistic: id, target: AddForm)
+        startAction(path: "/api/cart/add", body: "{\"merchandiseId\":" + jsonString(value: variantId) + "}", optimistic: id, target: AddForm)
         produce refreshCart(model: next)
       },
     },
@@ -530,7 +534,7 @@ function changeLine(model: Model, variantId: String, update: Update): Model {
       let pending = list.append(item: Optimistic(id: id, change: UpdateLine(variantId: variantId, update: update)), onto: model.shop.pending)
       let next = withShop(model: model, shop: shopWithPending(shop: model.shop, pending: pending, nextId: increment(value: id)))
       let request = actionRequest(variantId: variantId, update: update, quantity: line.quantity)
-      runAction(path: request.path, body: request.body, optimistic: id, target: LineForm(variantId: variantId, update: update))
+      startAction(path: request.path, body: request.body, optimistic: id, target: LineForm(variantId: variantId, update: update))
       produce refreshCart(model: next)
     },
   }
@@ -545,6 +549,13 @@ function actionRequest(variantId: String, update: Update, quantity: Int): Action
     Plus => ActionRequest(path: "/api/cart/update", body: "{\"merchandiseId\":" + id + ",\"quantity\":" + int.toString(of: increment(value: quantity)) + "}"),
     Minus => ActionRequest(path: "/api/cart/update", body: "{\"merchandiseId\":" + id + ",\"quantity\":" + int.toString(of: match quantity - 1 | Ok(value) => value | Err(_) => 0) + "}"),
   }
+}
+
+function startAction(path: String, body: String, optimistic: Int, target: Target): void {
+  return background(
+    task: runAction(path: path, body: body, optimistic: optimistic, target: target),
+    failed: (error: HttpClientError) => report(message: "cart action " + path + " failed: " + error.message),
+  )
 }
 
 async function runAction(path: String, body: String, optimistic: Int, target: Target): AsyncResult<void, HttpClientError> {
@@ -614,7 +625,10 @@ function decodeResult(body: String, context: String): Option<ActionResult> {
 function checkout(model: Model): Model {
   let next = withShop(model: model, shop: shopWithCheckout(shop: model.shop, checkout: Busy))
   renderCartPanel(model: next)
-  submitCheckout(from: location())
+  background(
+    task: submitCheckout(from: location()),
+    failed: (error: HttpClientError) => report(message: "checkout failed: " + error.message),
+  )
   return next
 }
 

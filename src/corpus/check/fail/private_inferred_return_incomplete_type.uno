@@ -1,8 +1,8 @@
 // E0311: an omitted private return type must synthesize a complete interface.
-function absent(seed: Int) {
-  seed
+function absent() {
   return None
 }
-export function wrong(seed: Int): Option<String> {
-  return absent(seed: seed)
+
+export function wrong(): Option<String> {
+  return absent()
 }

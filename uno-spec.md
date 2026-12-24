@@ -34,7 +34,7 @@ platform concern (e.g. `onDataUntil`), not app-side cells.*
 *Changes from 0.9, in brief: **`Nil` is removed.** There is no unit type or
 value. **R-NO-DONE:** no ambient empty-success type (`Done` / `done()` / `std/done`).
 `main` / `test` return any success payload `T` | `Result<T, E>` | `AsyncResult<T, E>`.
-Domain nullary ADTs (`Logged`, `Written`, `Handled`, module-local tokens) stay
+Domain nullary ADTs (`Written`, `ReactorClosed`, `Handled`, module-local tokens) stay
 where a named proof of progress is needed. **`if` always requires `else`.**
 Language carriers add **`UInt`** and **`Bytes`**; fixed widths live in
 `std/u8`…`std/i32`. **R-NO-PROP:** functions
@@ -169,7 +169,7 @@ true  false                               // Bool
 sql`select * from ${table}`               // tagged template — tag named at the site
 [1, 2, 3]                                 // List
 { x: 1.0, y: 2.0 }                        // record
-// no unit value — empty success is a domain nullary ADT (Logged, …) or a real payload
+void                                      // the only value of `void`: nothing to report
 ```
 
 `1` is always `Int`; `1.0` is always `Float`. There are no polymorphic numeric
@@ -298,7 +298,8 @@ let { x, y } = moved                    // destructuring — irrefutable in let 
 
 **Value positions** (legal): record literals, punning, and spread; local and
 **private module-level** `let` bindings that *hold* record values; destructuring
-patterns (`let { x, y } = r`, empty `let {} = r`); fold accumulators built as
+patterns (`let { x, y } = r`; an empty `let {} = r` binds nothing and is
+**E0423**, §4.2); fold accumulators built as
 values (`from: { sum: 0, count: 0 }`); nested record values. Parameter *lists*
 still *denote* an anonymous record for labeling (§5.1) — that is call-site sugar,
 not a written `{ x: Int }` type.
@@ -586,16 +587,41 @@ restriction on local or private value inference (§3.6). A private unannotated
 module `let` is inferred from its initializer and must infer completely:
 `let limit = 3` is fine, `let items = []` is **E0311**.
 
+`let _ = e` binds nothing. It does not count as a use of the names in `e`
+(**E0414**), and it does not make a discard legal (**E0423**, §4.2).
+
 ### 4.2 Blocks and `if`
 
-Blocks are expressions evaluating to their final expression (there is no unit
-type — a block that ends in `let` alone is ill-typed). `if` is an expression;
+A block used as a value yields it with `produce`. `if` is an expression;
 **`else` is always required** (both branches must unify to the same type):
 
 ```ts
 let label = if (n > 0) { "positive" } else { "non-positive" }
-if (verbose) { log.info(message: "starting") } else { log.debug(message: "quiet") }
+if (verbose) { log.info(message: "starting") } else { log.warn(message: "quiet") }
 ```
+
+**A dropped value is an error (R-NO-DISCARD).** An expression evaluated only for
+its effects must have type `void` or `Never`. Dropping any other value is
+**E0423**, in every place that would drop one:
+
+- a statement in a block, including one inside a branch of a statement-position `if`;
+- an arm of a statement-position `match`;
+- `let _ = e`, in a block or at module level.
+
+```ts
+save(user)                      // E0423: value of type `Result<UserId, DbError>` is discarded
+let _ = save(user)              // E0423: `let _` is not an escape hatch
+match save(user) {              // handled: each outcome says what happens
+  Ok(_) => void,
+  Err(error) => log.warn(message: error.message),
+}
+try flush(of: buffer)           // fine: the success payload is `void`
+log.info(message: "saved")      // fine: returns `void`
+```
+
+A `_` inside a pattern (`Some(_)`, `let Point(x, _) = p`, `[_, ...rest]`) ignores
+part of a value the program is handling and stays legal. A dropped linear value
+is **E0419**, not E0423.
 
 Evaluation is strict, left-to-right, everywhere: function arguments (in their
 *written* order, even when labels are reordered — see §5.1), record fields, list
@@ -1738,9 +1764,9 @@ generation, runtime shims, or external systems.
   - **single-constructor shape types → tag-free frozen objects**, representationally
     identical to records (nothing to discriminate);
   - `List` → frozen arrays; `Int`/`UInt`/`Float` → numbers; `String` → strings;
-    `Bytes` → `Uint8Array`; nullary ADT tokens (e.g. `Logged`, `Written`) → `{ tag }`;
+    `Bytes` → `Uint8Array`; nullary ADT tokens (e.g. `Written`) → `{ tag }`;
     There is **no** Uno `Nil` → `undefined` mapping;
-    JS `undefined` appears only at raw FFI boundaries.
+    JS `undefined` appears only at raw FFI boundaries. `void` → `null`.
 - **Self-tail calls** → `while` loops (§5.4). **`try`** → early return. **`match`** →
   chained conditionals on `tag` (multi-constructor ADTs) or on length/value (list
   and literal patterns), with destructuring.
@@ -1906,8 +1932,7 @@ export function main(): Result<Int, DemoError> {
     many => {
       let n = match list.length(of: many) {
         Ok(v) => v,
-        Err(err) => {
-          err
+        Err(_) => {
           produce 0
         },
       }

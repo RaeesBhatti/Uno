@@ -5,6 +5,5 @@ export function main(): Int {
     Err(error) => panic(error.message),
     Ok(found) => found,
   }
-  let _ = process.executable(path: program)
-  return 0
+  return inspect(process.executable(path: program)) == "" ? 1 : 0
 }

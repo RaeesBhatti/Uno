@@ -170,24 +170,33 @@ function defaultStackSize(): HostSize {
   return HostSize(value: 67108864)
 }
 
+/// Every caller terminates the process with its failure code next, so a report
+/// that cannot be written has nowhere left to go.
+function attemptReport(written: CInt): void {
+  return match written.value >= 0 {
+    true => void,
+    false => void,
+  }
+}
+
 function invalidStackSize(configured: String): Never {
   let format = "uno startup: invalid UNO_STACK_SIZE `%s` (expected positive integer)\n"
-  reportInvalidStack(
+  attemptReport(written: reportInvalidStack(
     descriptor: standardError,
     format: *format,
     configured: *configured,
-  )
+  ))
   return terminateProcess(code: HostExitCode(value: 70))
 }
 
 function fatalStatus(operation: String, code: CInt): Never {
   let format = "uno startup: %s failed with code %d\n"
-  reportStatus(
+  attemptReport(written: reportStatus(
     descriptor: standardError,
     format: *format,
     operation: *operation,
     code: code,
-  )
+  ))
   return terminateProcess(code: HostExitCode(value: 70))
 }
 
@@ -198,18 +207,18 @@ function fatalTwoStatuses(
   secondCode: CInt,
 ): Never {
   let format = "uno startup: %s failed with code %d\n"
-  reportStatus(
+  attemptReport(written: reportStatus(
     descriptor: standardError,
     format: *format,
     operation: *firstOperation,
     code: firstCode,
-  )
-  reportStatus(
+  ))
+  attemptReport(written: reportStatus(
     descriptor: standardError,
     format: *format,
     operation: *secondOperation,
     code: secondCode,
-  )
+  ))
   return terminateProcess(code: HostExitCode(value: 70))
 }
 
@@ -331,12 +340,12 @@ function fatalJoinWithLiveOwners(
   // linear authorities because _Exit terminates the process, not a scope.
   let format = "uno startup: %s failed with code %d\n"
   let operation = "pthread_join"
-  reportStatus(
+  attemptReport(written: reportStatus(
     descriptor: standardError,
     format: *format,
     operation: *operation,
     code: code,
-  )
+  ))
   return terminateProcess(code: HostExitCode(value: 70))
 }
 

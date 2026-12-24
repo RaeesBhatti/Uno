@@ -1,6 +1,4 @@
-function main(unused: Int): Int {
+function main(): Int {
   let xs = [{ name: "ana" }]
-  unused
-  xs
-  return 0
+  return inspect(xs) == "" ? 1 : 0
 }

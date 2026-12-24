@@ -158,10 +158,11 @@ extern "<stdlib.h>" for posix {
 
 extern "<string.h>" for posix {
   function "memcpy" as copyBytes(destination: *Storage, source: *Bytes, count: HostSize): Pointer
-  function "memcpy" as copyStorage(destination: *Storage, source: *Storage, count: HostSize): Pointer
-  function "memcpy" as copyErrorName(destination: *Storage, source: ErrorName, count: HostSize): Pointer
+  function "memcpy" as copyStorage(destination: *Storage, source: *Storage, count: HostSize): void
+  function "memcpy" as copyErrorName(destination: *Storage, source: ErrorName, count: HostSize): void
   function "strlen" as errorNameLength(name: ErrorName): HostSize
-  function "memset" as fill(destination: *Storage, value: CInt, count: HostSize): Pointer
+  function "memset" as fill(destination: *Storage, value: CInt, count: HostSize): void
+  function "memset" as filledPointer(destination: *Storage, value: CInt, count: HostSize): Pointer
 }
 
 type EncoderSymbols = EncoderSymbols(
@@ -275,6 +276,15 @@ function withErrorDetail(primary: BrotliError, extra: String): BrotliError {
   return BrotliError(message: primary.message + "; " + extra)
 }
 
+/// `dlerror` forgets the failure it reports, so one read leaves only the next
+/// loader call's own failure pending.
+function clearLoaderError(): void {
+  return match loaderError() == noLoaderError {
+    true => void,
+    false => void,
+  }
+}
+
 function openLibraryCandidates(
   candidates: List<String>,
   prefix: String,
@@ -283,7 +293,7 @@ function openLibraryCandidates(
   return match candidates {
     [] => Err(BrotliError(message: prefix + ": system " + libraryLabel + " is unavailable")),
     [candidate, ...rest] => {
-      loaderError()
+      clearLoaderError()
       let mode = match loadImmediately.value + keepLocal.value {
         Ok(value) => CInt(value: value),
         Err(_) => panic("brotli loader flags overflow"),
@@ -314,7 +324,7 @@ function loadSymbol(
   prefix: String,
   libraryLabel: String,
 ): Result<Symbol, BrotliError> {
-  loaderError()
+  clearLoaderError()
   let found = findSymbol(library: library, name: *name)
   let error = loaderError()
   return if (found != noSymbol && error == noLoaderError) {
@@ -391,8 +401,8 @@ function readErrorName(name: ErrorName, code: Int): String {
     Err(_) => "brotli error code " + int.toString(of: code),
     Ok(=buffer) => {
       let Buffer(=storage, =reservation, _) = buffer
-      let _ = copyErrorName(destination: *storage, source: name, count: HostSize(value: length))
-      let _ = fill(destination: *storage atBytes length, value: CInt(value: 0), count: HostSize(value: 1))
+      copyErrorName(destination: *storage, source: name, count: HostSize(value: length))
+      fill(destination: *storage atBytes length, value: CInt(value: 0), count: HostSize(value: 1))
       let copied = byteModule.adoptStorage(storage: storage, initializedBytes: length, reservation: reservation)
       produce match byteModule.toUtf8(of: copied) {
         Some(text) => text,
@@ -627,7 +637,7 @@ function drainCompressPush(
     return DrainCompressOk(compressor: done, chunks: chunks)
   }
   let Buffer(=scratchStorage, =scratchReservation, scratchCapacity) = scratch
-  let outputPointer = fill(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
+  let outputPointer = filledPointer(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
   setSizeSlot(of: *availOut, to: HostSize(value: scratchCapacity))
   setBytePtr(of: *nextOut, to: byteView(of: outputPointer))
   let ok = callEncoderCompress(
@@ -669,8 +679,8 @@ function drainCompressPush(
       Err(error) => Err(error),
       Ok(=destination) => {
         let Buffer(=destStorage, =destReservation, _) = destination
-        let _ = copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
-        let _ = fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
+        copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
+        fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
         produce Ok(byteModule.adoptStorage(storage: destStorage, initializedBytes: produced, reservation: destReservation))
       },
     }
@@ -870,7 +880,7 @@ function drainCompressFinish(
   let Buffer(=scratchStorage, =scratchReservation, scratchCapacity) = scratch
   setSizeSlot(of: *availIn, to: HostSize(value: 0))
   setConstBytePtr(of: *nextIn, to: noConstByteView)
-  let outputPointer = fill(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
+  let outputPointer = filledPointer(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
   setSizeSlot(of: *availOut, to: HostSize(value: scratchCapacity))
   setBytePtr(of: *nextOut, to: byteView(of: outputPointer))
   let ok = callEncoderCompress(
@@ -913,8 +923,8 @@ function drainCompressFinish(
       Err(error) => Err(error),
       Ok(=destination) => {
         let Buffer(=destStorage, =destReservation, _) = destination
-        let _ = copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
-        let _ = fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
+        copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
+        fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
         produce Ok(byteModule.adoptStorage(storage: destStorage, initializedBytes: produced, reservation: destReservation))
       },
     }
@@ -1142,7 +1152,7 @@ function drainDecompressPush(
   } else {
     produce exactAdd(left: remainingBudget, right: 1, message: "brotli decompress step capacity overflow")
   }
-  let outputPointer = fill(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
+  let outputPointer = filledPointer(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
   setSizeSlot(of: *availOut, to: HostSize(value: stepCapacity))
   setBytePtr(of: *nextOut, to: byteView(of: outputPointer))
   let result = callDecoderDecompress(
@@ -1243,8 +1253,8 @@ function drainDecompressPush(
       Err(error) => Err(error),
       Ok(=destination) => {
         let Buffer(=destStorage, =destReservation, _) = destination
-        let _ = copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
-        let _ = fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
+        copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
+        fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
         produce Ok(byteModule.adoptStorage(storage: destStorage, initializedBytes: produced, reservation: destReservation))
       },
     }

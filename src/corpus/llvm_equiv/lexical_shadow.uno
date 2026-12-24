@@ -1,6 +1,5 @@
 function choose(seed: Int): Option<Int> {
-  seed
-  return Some(0)
+  return Some(seed)
 }
 
 export function main(): Int {
@@ -9,6 +8,5 @@ export function main(): Int {
     Some(value) => value,
     None => 1,
   }
-  inner
-  return value
+  return inner == 0 ? value : inner
 }

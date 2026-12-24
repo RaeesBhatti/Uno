@@ -609,7 +609,7 @@ function listenWith(
       family: family,
     ) {
       RegistrationFailed(=next, code) => {
-        let _ = hostClose(descriptor: descriptor)
+        closeUnregistered(descriptor: descriptor)
         produce KernelListenFailed(reactor: next, code: code)
       },
       RegistrationAdded(=next, slot, generation, _) => KernelListening(
@@ -664,7 +664,7 @@ export function connect(
         family: family,
       ) {
         RegistrationFailed(=next, code) => {
-          let _ = hostClose(descriptor: descriptor)
+          closeUnregistered(descriptor: descriptor)
           produce KernelConnectFailed(reactor: next, code: code)
         },
         RegistrationAdded(=next, slot, generation, _) => if (connected) {
@@ -1149,7 +1149,7 @@ export function accept(reactor: =Kernel, listener: KernelListener): =KernelAccep
             HostConfigured => invalidArgument.value,
             HostConfigurationFailed(found) => found,
           }
-          let _ = hostClose(descriptor: accepted)
+          closeUnregistered(descriptor: accepted)
           produce KernelAcceptFailed(reactor: next, code: configurationCode)
         } else {
           let DescriptorFamily(=withFamily, family) = descriptorFamily(
@@ -1164,7 +1164,7 @@ export function accept(reactor: =Kernel, listener: KernelListener): =KernelAccep
             family: family,
           ) {
             RegistrationFailed(=after, registrationCode) => {
-              let _ = hostClose(descriptor: accepted)
+              closeUnregistered(descriptor: accepted)
               produce KernelAcceptFailed(reactor: after, code: registrationCode)
             },
             RegistrationAdded(=after, acceptedSlot, acceptedGeneration, identityValue) =>
@@ -2468,6 +2468,15 @@ function openListener(
   }
 }
 
+/// Close a socket the reactor never registered. The failure that made it
+/// unusable is already being reported, or the next address is being tried.
+function closeUnregistered(descriptor: RawDescriptor): void {
+  return match hostClose(descriptor: descriptor).value {
+    0 => void,
+    _ => void,
+  }
+}
+
 function openListenerCandidate(
   addresses: =ResolvedAddresses,
   candidate: AddressInfoView,
@@ -2501,7 +2510,7 @@ function openListenerCandidate(
       HostConfigured => invalidArgument.value,
       HostConfigurationFailed(found) => found,
     }
-    let _ = hostClose(descriptor: descriptor)
+    closeUnregistered(descriptor: descriptor)
     return openListenerCandidate(
       addresses: addresses,
       candidate: nextAddress(of: candidate),
@@ -2526,7 +2535,7 @@ function openListenerCandidate(
     releaseResolved(addresses: addresses)
     return ListenerOpened(descriptor: descriptor, family: family)
   }
-  let _ = hostClose(descriptor: descriptor)
+  closeUnregistered(descriptor: descriptor)
   return openListenerCandidate(
     addresses: addresses,
     candidate: nextAddress(of: candidate),
@@ -2579,7 +2588,7 @@ function openConnectionCandidate(
       HostConfigured => invalidArgument.value,
       HostConfigurationFailed(found) => found,
     }
-    let _ = hostClose(descriptor: descriptor)
+    closeUnregistered(descriptor: descriptor)
     return openConnectionCandidate(
       addresses: addresses,
       candidate: nextAddress(of: candidate),
@@ -2600,7 +2609,7 @@ function openConnectionCandidate(
       connected: status == 0,
     )
   }
-  let _ = hostClose(descriptor: descriptor)
+  closeUnregistered(descriptor: descriptor)
   return openConnectionCandidate(
     addresses: addresses,
     candidate: nextAddress(of: candidate),

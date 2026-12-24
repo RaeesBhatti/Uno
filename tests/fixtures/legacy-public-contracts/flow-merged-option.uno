@@ -1,4 +1,4 @@
 export function payload(value: Option<Int>): Int {
-  if (value) { inspect(value) }
+  if (value) { return value }
   return value
 }

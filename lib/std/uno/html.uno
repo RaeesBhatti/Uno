@@ -25,7 +25,30 @@ export type Node =
 export function el(tag: String, props: List<Prop>, children: List<Node>): Node {
   requireSafeName(value: tag, kind: "tag")
   validateProps(props: props)
-  match classifyElement(name: tag) {
+  requireChildren(tag: tag, children: children)
+  return El(name: tag, props: props, children: children)
+}
+
+/// Panic unless `el` accepts this element. Adapters with their own node type
+/// apply the same HTML grammar without building a `Node`.
+export function validateElement(tag: String, attributes: List<String>, children: List<Node>): void {
+  requireSafeName(value: tag, kind: "tag")
+  validateAttributes(names: attributes)
+  return requireChildren(tag: tag, children: children)
+}
+
+function validateAttributes(names: List<String>): void {
+  return match names {
+    [] => void,
+    [name, ...rest] => {
+      requireSafeName(value: name, kind: "attribute")
+      produce validateAttributes(names: rest)
+    },
+  }
+}
+
+function requireChildren(tag: String, children: List<Node>): void {
+  return match classifyElement(name: tag) {
     VoidElement => match children {
       [] => void,
       [_, ..._] => panic("uno:html void elements must not have children: " + tag),
@@ -33,7 +56,6 @@ export function el(tag: String, props: List<Prop>, children: List<Node>): Node {
     RawTextElement => validateRawChildren(children: children),
     NormalElement => void,
   }
-  return El(name: tag, props: props, children: children)
 }
 
 /// Construct a validated attribute for portable or browser HTML adapters.

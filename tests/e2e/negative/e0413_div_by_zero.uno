@@ -1,6 +1,5 @@
 // E0413: proven-zero divisor (R-FLOW-REFINE).
 
-function f(unused: Int): Result<Int, ArithError> {
-  unused
+function f(): Result<Int, ArithError> {
   return 12 / 0
 }

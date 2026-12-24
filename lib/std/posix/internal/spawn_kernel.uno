@@ -1709,11 +1709,14 @@ function prepareCStringTable(
   if (maximumBytes < 1) {
     return Err(SpawnArgumentLimitExceeded)
   }
-  let _ = try cStringBytes(
-    values: values,
-    total: 0,
-    maximum: maximumBytes,
-  )
+  return match cStringBytes(values: values, total: 0, maximum: maximumBytes) {
+    Err(error) => Err(error),
+    Ok(_) => buildCStringTable(values: values),
+  }
+}
+
+/// `prepareCStringTable` has already checked every value and the total size.
+function buildCStringTable(values: List<String>): Result<=PreparedCStringTable, SpawnPreparationError> {
   let count = try list.length(of: values) |> resultLib.mapErr(to: toArgumentLimitError)
   let capacity = try count + 1 |> resultLib.mapErr(to: toArgumentLimitError)
   let =storage = makeCStringArray(capacity: capacity)

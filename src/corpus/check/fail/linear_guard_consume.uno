@@ -12,6 +12,5 @@ function main(seed: Int): Int {
     n if close(file: file) == n => n,
     _ => 0,
   }
-  close(file: file)
-  return answer
+  return answer == close(file: file) ? 1 : 0
 }

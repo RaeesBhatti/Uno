@@ -7,16 +7,14 @@ function doubleHead(of: List<Int>): Option<Int> {
     None => None,
     Some(n) => match n * 2 {
       Ok(m) => Some(m),
-      Err(e) => {
-        e
+      Err(_) => {
         produce None
       },
     },
   }
 }
 
-function wrapper(unused: Int): Option<Int> {
-  unused
+function wrapper(): Option<Int> {
   let users = [1, 2, 3]
     |> list.map(transform: (n) => n + 1)
     |> list.map(
@@ -24,8 +22,7 @@ function wrapper(unused: Int): Option<Int> {
         r,
       ) => match r {
         Ok(m) => m,
-        Err(e) => {
-          e
+        Err(_) => {
           produce 0
         },
       },

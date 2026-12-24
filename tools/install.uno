@@ -64,7 +64,7 @@ function installDistribution(from: String, prefix: String): Result<Installed, In
   }
   try match path.fromString(value: prefix) {
     Err(error) => Err(InstallError(message: "invalid install prefix: " + error.message, failure: PreparationFailure)),
-    Ok(_) => Ok(0),
+    Ok(_) => Ok(void),
   }
   if (lib.mkdirp(path: prefix + "/bin") != 0 || lib.mkdirp(path: prefix + "/lib/uno") != 0) {
     return Err(InstallError(message: "cannot prepare install prefix " + prefix, failure: PreparationFailure))
@@ -77,7 +77,7 @@ function installDistribution(from: String, prefix: String): Result<Installed, In
   }
   try match command(cmd: "cp", args: ["-R", "lib", "packages", bundle]) {
     Err(error) => Err(InstallError(message: error.message + "; retained " + bundle, failure: error.failure)),
-    Ok(_) => Ok(0),
+    Ok(_) => Ok(void),
   }
   // `packages/dev` is Node tooling with its own installed dependencies, not an
   // importable package.
@@ -86,7 +86,7 @@ function installDistribution(from: String, prefix: String): Result<Installed, In
   }
   try match hostFs.writeText(file: bundle + "/lib/.uno-distribution-version", contents: version.release + "\n") {
     Err(error) => Err(InstallError(message: "cannot stamp bundle " + bundle + ": " + error.message, failure: PreparationFailure)),
-    Ok(_) => Ok(0),
+    Ok(_) => Ok(void),
   }
   let scratch = try match command(cmd: "mktemp", args: ["-d", "-t", "uno-install.XXXXXX"]) {
     Err(error) => Err(InstallError(message: error.message + "; retained " + bundle, failure: error.failure)),
@@ -100,7 +100,7 @@ function installDistribution(from: String, prefix: String): Result<Installed, In
       message: "cannot write install probe: " + error.message + "; retained bundle " + bundle + " and external project " + scratch,
       failure: PreparationFailure,
     )),
-    Ok(_) => Ok(0),
+    Ok(_) => Ok(void),
   }
   // The fixed shell script only supplies cwd and removes the development
   // override. Paths are separate argv elements; none is shell source.
@@ -115,7 +115,7 @@ function installDistribution(from: String, prefix: String): Result<Installed, In
       message: "distribution validation failed: " + error.message + "\nretained bundle " + bundle + " and external project " + scratch,
       failure: ValidationFailure,
     )),
-    Ok(_) => Ok(0),
+    Ok(_) => Ok(void),
   }
   if (lib.rmrf(path: scratch) != 0) {
     return Err(InstallError(message: "cannot remove successful validation project " + scratch + "; retained " + bundle, failure: PreparationFailure))
@@ -126,7 +126,7 @@ function installDistribution(from: String, prefix: String): Result<Installed, In
   let link = absolutePrefix + "/bin/.uno-" + name
   try match command(cmd: "ln", args: ["-s", "../lib/uno/" + name + "/bin/uno", link]) {
     Err(error) => Err(InstallError(message: error.message + "; retained " + bundle, failure: error.failure)),
-    Ok(_) => Ok(0),
+    Ok(_) => Ok(void),
   }
   let destination = absolutePrefix + "/bin/uno"
   if (renamePath(from: *link, to: *destination) != 0) {

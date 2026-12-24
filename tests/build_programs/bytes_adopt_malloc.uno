@@ -11,14 +11,13 @@ import {
 extern "./bytes_adopt_malloc.h" for posix {
   type "int" as HostByte(value: Int)
   type "size_t" as HostSize(value: Int)
-  type "void *" as StorageObservation
   function malloc as allocateStorage(capacity: HostSize): =Storage
   function free as releaseStorage(storage: =Storage): void
   function memset as fillStorage(
     destination: *Storage,
     byte: HostByte,
     count: HostSize,
-  ): StorageObservation
+  ): void
 }
 
 type =Buffer = Buffer(

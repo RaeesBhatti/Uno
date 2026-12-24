@@ -218,13 +218,13 @@ function appendFragment(previous: Bytes, next: Bytes): Result<Bytes, WebSocketEr
   }
 }
 
-function validateClosePayload(payload: Bytes): Result<Bool, WebSocketError> {
+function validateClosePayload(payload: Bytes): Result<void, WebSocketError> {
   let length = bytes.length(of: payload)
   if (length == 1) {
     return Err(WebSocketError(message: "WebSocket close payload cannot contain one byte"))
   }
   if (length == 0) {
-    return Ok(true)
+    return Ok(void)
   }
   let code = try unsigned16(buffer: payload, at: 0)
   if (!(code >= 1000 && code < 5000 && code != 1004 && code != 1005 &&
@@ -233,7 +233,7 @@ function validateClosePayload(payload: Bytes): Result<Bool, WebSocketError> {
   }
   return match bytes.toUtf8(of: bytes.slice(of: payload, from: 2, to: length)) {
     None => Err(WebSocketError(message: "WebSocket close reason is not valid UTF-8")),
-    Some(_) => Ok(true),
+    Some(_) => Ok(void),
   }
 }
 
