@@ -343,9 +343,9 @@ function trimSpaces(text: String): String {
 }
 
 function next(index: Int): Int {
-  return match index + 1 { Ok(value) => value, Err(_) => panic("formatter trivia index overflow") }
+  return match index + 1 { Ok(value) => value, Err(_) => index }
 }
 
 function previous(index: Int): Int {
-  return match index - 1 { Ok(value) => value, Err(_) => panic("formatter trivia index underflow") }
+  return match index - 1 { Ok(value) => value, Err(_) => index }
 }

@@ -22,27 +22,42 @@ const program = `import "posix:io"
 import "posix:env"
 import "posix:fs" as fs
 import "posix:path" as path
+import { type Path } from "posix:path"
+import { type SystemError } from "posix:system"
 import "uno:bytes" as bytes
 
 export function main(): Int {
   let argv = env.args(unused: 0)
   return match argv {
-    [_, directory, name] => replace(directory: directory, name: name),
-    [_, directory, name, "create"] => {
-      let root = match path.fromString(value: directory) { Ok(value) => value, Err(error) => panic(error.message) }
-      let relative = match path.fromString(value: name) { Ok(value) => value, Err(error) => panic(error.message) }
-      produce match fs.writeBytesBeneath(root: root, relative: relative, contents: bytes.fromUtf8(of: "NEW\\n")) {
-        Ok(_) => 0,
-        Err(error) => { io.eprint(message: error.message) produce 3 },
-      }
-    },
+    [_, directory, name] => at(directory: directory, name: name, run: replace),
+    [_, directory, name, "create"] => at(directory: directory, name: name, run: create),
     _ => 64,
   }
 }
 
-function replace(directory: String, name: String): Int {
-  let root = match path.fromString(value: directory) { Ok(value) => value, Err(error) => panic(error.message) }
-  let relative = match path.fromString(value: name) { Ok(value) => value, Err(error) => panic(error.message) }
+function at(directory: String, name: String, run: (root: Path, relative: Path) => Int): Int {
+  return match path.fromString(value: directory) {
+    Err(error) => invalid(error: error),
+    Ok(root) => match path.fromString(value: name) {
+      Err(error) => invalid(error: error),
+      Ok(relative) => run(root: root, relative: relative),
+    },
+  }
+}
+
+function invalid(error: SystemError): Int {
+  io.eprint(message: error.message)
+  return 65
+}
+
+function create(root: Path, relative: Path): Int {
+  return match fs.writeBytesBeneath(root: root, relative: relative, contents: bytes.fromUtf8(of: "NEW\\n")) {
+    Ok(_) => 0,
+    Err(error) => { io.eprint(message: error.message) produce 3 },
+  }
+}
+
+function replace(root: Path, relative: Path): Int {
   return match fs.readReplaceableBeneath(root: root, relative: relative, maximumBytes: 1024) {
     Err(error) => {
       io.eprint(message: "load: " + error.message)
@@ -52,7 +67,7 @@ function replace(directory: String, name: String): Int {
       io.print(message: "READY")
       match io.readStdin(maximumBytes: 1) {
         Ok(_) => void,
-        Err(error) => panic("stdin barrier: " + error.message),
+        Err(error) => io.eprint(message: "stdin barrier: " + error.message),
       }
       produce match fs.replaceBeneath(loaded: loaded, contents: bytes.fromUtf8(of: "NEW\\n")) {
         Err(error) => {

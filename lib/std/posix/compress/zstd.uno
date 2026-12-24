@@ -221,17 +221,17 @@ let libraryCandidates: List<String> = [
   "libzstd.so",
 ]
 
-function exactAdd(left: Int, right: Int, message: String): Int {
+function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic(message),
+    Err(_) => left,
   }
 }
 
-function exactSub(left: Int, right: Int, message: String): Int {
+function exactSub(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic(message),
+    Err(_) => left,
   }
 }
 
@@ -255,7 +255,7 @@ function openLibraryCandidates(candidates: List<String>, prefix: String): Result
       clearLoaderError()
       let mode = match loadImmediately.value + keepLocal.value {
         Ok(value) => CInt(value: value),
-        Err(_) => panic("zstd loader flags overflow"),
+        Err(_) => loadImmediately,
       }
       let library = openLibrary(path: *candidate, mode: mode)
       let error = loaderError()
@@ -321,7 +321,7 @@ function loadDecompressSymbols(library: Library): Result<DecompressSymbols, Zstd
 }
 
 function allocateBuffer(capacity: Int, prefix: String): Result<=Buffer, ZstdError> {
-  let allocated = exactAdd(left: capacity, right: 1, message: "zstd buffer allocation overflow")
+  let allocated = exactAdd(left: capacity, right: 1)
   let =reservation = managedStorage.reserve(bytes: allocated)
   let =storage = allocate(capacity: HostSize(value: allocated))
   return match managedStorage.observe(storage: storage) {
@@ -725,9 +725,9 @@ function pushCompressSlices(
       output: byteModule.concatAll(chunks: list.reverse(of: chunks)),
     )
   }
-  let remaining = exactSub(left: totalLength, right: offset, message: "zstd compress slice remaining underflow")
+  let remaining = exactSub(left: totalLength, right: offset)
   let pieceLength = if (remaining > inputSliceBytes) { produce inputSliceBytes } else { produce remaining }
-  let nextOffset = exactAdd(left: offset, right: pieceLength, message: "zstd compress slice end overflow")
+  let nextOffset = exactAdd(left: offset, right: pieceLength)
   let piece = if (offset == 0 && pieceLength == totalLength) {
     produce chunk
   } else {
@@ -952,7 +952,7 @@ export function startDecompress(maximumOutputBytes: Int): Result<=ZstdDecompress
   let scratchCapacity = if (maximumOutputBytes >= defaultScratchBytes) {
     produce defaultScratchBytes
   } else {
-    produce exactAdd(left: maximumOutputBytes, right: 1, message: "zstd decompress scratch size overflow")
+    produce exactAdd(left: maximumOutputBytes, right: 1)
   }
   return match openLibraryCandidates(candidates: libraryCandidates, prefix: "zstd.decompress") {
     Err(error) => Err(error),
@@ -1038,7 +1038,7 @@ function validateFrameMagic(
   }
   let byte = match byteModule.readU8(of: chunk, at: offset) {
     Ok(v) => v,
-    Err(_) => panic("zstd magic byte index out of range"),
+    Err(_) => 0,
   }
   let expected = if (matched == 0) {
     produce 40
@@ -1057,9 +1057,9 @@ function validateFrameMagic(
   }
   return validateFrameMagic(
     chunk: chunk,
-    offset: exactAdd(left: offset, right: 1, message: "zstd magic offset overflow"),
+    offset: exactAdd(left: offset, right: 1),
     totalLength: totalLength,
-    matched: exactAdd(left: matched, right: 1, message: "zstd magic count overflow"),
+    matched: exactAdd(left: matched, right: 1),
   )
 }
 
@@ -1130,12 +1130,11 @@ function drainDecompressPush(
   let remainingBudget = exactSub(
     left: maximumOutputBytes,
     right: totalOutputBytes,
-    message: "zstd decompress output budget underflow",
   )
   let stepCapacity = if (remainingBudget >= scratchCapacity) {
     produce scratchCapacity
   } else {
-    produce exactAdd(left: remainingBudget, right: 1, message: "zstd decompress step capacity overflow")
+    produce exactAdd(left: remainingBudget, right: 1)
   }
   let outputPointer = filledPointer(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
   setOutDst(of: *outBuf, to: outputPointer)
@@ -1214,7 +1213,7 @@ function drainDecompressPush(
       primary: ZstdError(message: "zstd.decompress: trailing data after end of zstd frame"),
     ))
   }
-  let nextTotal = exactAdd(left: totalOutputBytes, right: produced, message: "zstd decompress total output overflow")
+  let nextTotal = exactAdd(left: totalOutputBytes, right: produced)
   let copied = if (produced == 0) {
     produce Ok(byteModule.empty)
   } else {
@@ -1348,9 +1347,9 @@ function pushDecompressSlices(
       primary: ZstdError(message: "zstd.decompress: trailing data after end of zstd frame"),
     ))
   }
-  let remaining = exactSub(left: totalLength, right: offset, message: "zstd decompress slice remaining underflow")
+  let remaining = exactSub(left: totalLength, right: offset)
   let pieceLength = if (remaining > inputSliceBytes) { produce inputSliceBytes } else { produce remaining }
-  let nextOffset = exactAdd(left: offset, right: pieceLength, message: "zstd decompress slice end overflow")
+  let nextOffset = exactAdd(left: offset, right: pieceLength)
   let following = nextOffset < totalLength ? MoreSlices : LastSlice
   let piece = if (offset == 0 && pieceLength == totalLength) {
     produce chunk

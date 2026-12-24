@@ -10,12 +10,15 @@ import { type CloseStep, StreamClosed, StreamCloseFailed } from "posix:io/fd"
 import "posix:clock"
 import "posix:crypto/random"
 import "posix:system"
+import "uno:log"
 
-function requireClosed(step: CloseStep): void {
-  return match step {
+type TestFailure = TestFailure(message: String)
+
+function requireClosed(step: CloseStep): Result<void, TestFailure> {
+  return Ok(match step {
     StreamClosed => void,
-    StreamCloseFailed(error) => panic("stream close failed: " + error.message),
-  }
+    StreamCloseFailed(error) => try Err(TestFailure(message: "stream close failed: " + error.message)),
+  })
 }
 
 function writeFixture(pathValue: Path, contents: Bytes): Int {
@@ -49,15 +52,15 @@ function invalidTextProbe(filePath: Path): Int {
   }
 }
 
-function fileStreamProbe(filePath: Path): Int {
-  return match fs.openRead(path: filePath) {
+function fileStreamProbe(filePath: Path): Result<Int, TestFailure> {
+  return Ok(match fs.openRead(path: filePath) {
     Err(_) => 80,
     Ok(=file) => {
       let =readStream = fs.intoReadStream(file: file)
       let =step = stream.read(stream: readStream, maximumBytes: 4)
       produce match step {
         StreamData(=next, contents) => {
-          requireClosed(step: stream.close(stream: next))
+          try requireClosed(step: stream.close(stream: next))
           if (bytes.toIntList(of: contents) == [65, 0, 66, 255]) {
             produce 0
           } else {
@@ -65,33 +68,33 @@ function fileStreamProbe(filePath: Path): Int {
           }
         },
         StreamEnd(=next) => {
-          requireClosed(step: stream.close(stream: next))
+          try requireClosed(step: stream.close(stream: next))
           produce 82
         },
         StreamReadWouldBlock(=next) => {
-          requireClosed(step: stream.close(stream: next))
+          try requireClosed(step: stream.close(stream: next))
           produce 83
         },
         StreamReadFailed(=next, _) => {
-          requireClosed(step: stream.close(stream: next))
+          try requireClosed(step: stream.close(stream: next))
           produce 84
         },
       }
     },
-  }
+  })
 }
 
-export function main(): Int {
-  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => panic("fixture requires TMPDIR") }
-  let fixture = bytes.fromIntList(of: [65, 0, 66, 255])
-  return match path.fromString(value: tempRoot + "/uno-posix-stdlib-fixture.bin") {
+function checks(): Result<Int, TestFailure> {
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => try Err(TestFailure(message: "fixture requires TMPDIR")) }
+  let fixture = bytes.u8List(of: [65, 0, 66, 255])
+  return Ok(match path.fromString(value: tempRoot + "/uno-posix-stdlib-fixture.bin") {
     Err(_) => 1,
     Ok(filePath) => {
       let wrote = writeFixture(pathValue: filePath, contents: fixture)
       if (wrote != 0) {
         produce wrote
       } else {
-        let streamCode = fileStreamProbe(filePath: filePath)
+        let streamCode = try fileStreamProbe(filePath: filePath)
         if (streamCode != 0) {
           produce streamCode
         } else {
@@ -120,6 +123,16 @@ export function main(): Int {
           }
         }
       }
+    },
+  })
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
     },
   }
 }

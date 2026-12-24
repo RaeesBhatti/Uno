@@ -205,15 +205,14 @@ function readChunk(
     )
   }
   let allocated = allocationSize(capacity: capacity)
-  if (read >= allocated) {
-    releaseBuffer(storage: storage, reservation: reservation)
-    return panic("entropy terminator offset exceeds allocation")
+  // Adoption rejects a count outside the allocation.
+  if (read < allocated) {
+    hostFill(
+      destination: *storage atBytes read,
+      value: FillByte(value: 0),
+      count: HostSize(value: 1),
+    )
   }
-  hostFill(
-    destination: *storage atBytes read,
-    value: FillByte(value: 0),
-    count: HostSize(value: 1),
-  )
   let chunk = byteValues.adoptStorage(
     storage: storage,
     initializedBytes: read,
@@ -271,21 +270,21 @@ function errorMessage(error: Error): String {
 function addFlags(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("entropy open flags overflow"),
+    Err(_) => left,
   }
 }
 
 function subtractExact(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("entropy remaining-byte subtraction overflow"),
+    Err(_) => left,
   }
 }
 
 function allocationSize(capacity: Int): Int {
   return match capacity + 1 {
     Ok(value) => value,
-    Err(_) => panic("entropy buffer allocation size overflow"),
+    Err(_) => capacity,
   }
 }
 

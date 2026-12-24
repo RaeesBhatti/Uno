@@ -189,10 +189,12 @@ export function packagePath(relative: String): String {
   return dirOf(path: validatedLibraryRoot()) + "/packages/" + relative
 }
 
+/// Every command checks `libraryRoot` before it reads a module. If the root is
+/// lost after that check, reads fail and their diagnostics name this path.
 function validatedLibraryRoot(): String {
   return match libraryRoot() {
     Ok(root) => root,
-    Err(error) => panic("compiler library access before successful invocation validation: " + error.message),
+    Err(error) => "<compiler library unavailable: " + error.message + ">",
   }
 }
 
@@ -379,13 +381,14 @@ function webPortablePath(encoded: Bytes, at: Int, component: String, acc: String
   if (at == bytes.length(of: encoded)) {
     return acc + component
   }
+  // `at` is inside `encoded`; the other arms below are unreachable.
   let byte = match bytes.readU8(of: encoded, at: at) {
     Ok(value) => value,
-    Err(_) => panic("web module UTF-8 index invariant"),
+    Err(_) => 0,
   }
   let next = match at + 1 {
     Ok(value) => value,
-    Err(_) => panic("web module path length overflow"),
+    Err(_) => at,
   }
   if (byte == 47) {
     return webPortablePath(encoded: encoded, at: next, component: "p-", acc: acc + component + "/")
@@ -394,11 +397,11 @@ function webPortablePath(encoded: Bytes, at: Int, component: String, acc: String
     || byte == 45 || byte == 95) {
     produce match bytes.toUtf8(of: bytes.slice(of: encoded, from: at, to: next)) {
       Some(value) => value,
-      None => panic("web module ASCII encoding invariant"),
+      None => "",
     }
   } else {
-    let high = match byte / 16 { Ok(value) => value, Err(_) => panic("web module hex division invariant") }
-    let low = match byte % 16 { Ok(value) => value, Err(_) => panic("web module hex remainder invariant") }
+    let high = match byte / 16 { Ok(value) => value, Err(_) => byte }
+    let low = match byte % 16 { Ok(value) => value, Err(_) => byte }
     let digits = "0123456789abcdef"
     produce "~" + util.charAt(s: digits, i: high) + util.charAt(s: digits, i: low)
   }
@@ -578,7 +581,7 @@ function checkLoadedGraph(entryPath: String, loaded: LoadResult): LoadResult {
     Ok(jobsReversed) => {
       let count = match list.length(of: jobsReversed) {
         Ok(value) => value,
-        Err(_) => panic("module check job count overflow"),
+        Err(_) => 0,
       }
       if (count == 0) {
         produce loaded
@@ -695,7 +698,7 @@ function checkModuleJob(job: ModuleCheckJob): ModuleCheckOutcome {
   )
   return if (match list.length(of: checked.diagnostics) {
     Ok(value) => value > 0,
-    Err(_) => panic("module check diagnostic count overflow"),
+    Err(_) => true,
   }) {
     produce ModuleRejected(report: diag.renderAll(
       path: loaded.path,
@@ -767,9 +770,9 @@ function otherPrivateModuleRoot(path: String, from: Int): Option<String> {
   return match textIndexOf(s: path, needle: marker, from: from) {
     None => None,
     Some(at) => {
-      let end = match at + string.length(of: marker) { Ok(v) => v, Err(_) => panic("module path length overflow") }
+      let end = match at + string.length(of: marker) { Ok(v) => v, Err(_) => at }
       let root = string.slice(of: path, from: 0, to: end)
-      let next = match at + 1 { Ok(v) => v, Err(_) => panic("module path length overflow") }
+      let next = match at + 1 { Ok(v) => v, Err(_) => at }
       produce match moduleNameUnder(path: path, root: root) {
         Some(name) => isPrivateModuleName(name: name) == Yes ? Some(root) : otherPrivateModuleRoot(path: path, from: next),
         None => None,
@@ -950,7 +953,7 @@ function checkNamedImportExports(items: List<ImportItem>, exported: List<NamedVa
       produce match order {
         Greater => match exported {
           [_, ...remaining] => checkNamedImportExports(items: items, exported: remaining, path: path, span: span, diags: diags),
-          [] => panic("empty named import export list compared greater"),
+          [] => diags,
         },
         _ => {
           let checked = if (util.isUpperIdent(name: item.name) == No) {
@@ -958,7 +961,7 @@ function checkNamedImportExports(items: List<ImportItem>, exported: List<NamedVa
           } else if (order == Equal) {
             produce match exported {
               [head, ..._] => head.value == Yes ? list.prepend(item: check.privateConstructorError(name: item.name, span: span), onto: diags) : diags,
-              [] => panic("empty named import export list compared equal"),
+              [] => diags,
             }
           } else if (builtinNamedImport(path: path, item: item) == Yes) {
             produce diags
@@ -1051,7 +1054,7 @@ function finishPreparedOutcomes(
         let checked = check.finishPreparedModuleCheck(prepared: prepared, results: mine)
         let finished = if (match list.length(of: checked.diagnostics) {
           Ok(value) => value > 0,
-          Err(_) => panic("module check diagnostic count overflow"),
+          Err(_) => true,
         }) {
           produce ModuleRejected(report: diag.renderAll(
             path: loaded.path,
@@ -1087,7 +1090,7 @@ function appendModuleCheckDiagnostics(
       diagnostics: match outcome {
         ModuleChecked => diagnostics,
         ModuleRejected(report) => list.append(item: report, onto: diagnostics),
-        ModulePrepared(loaded: _, prepared: _) => panic("unresolved prepared module outcome"),
+        ModulePrepared(loaded: loaded, prepared: _) => list.append(item: "error: internal compiler error: the check of " + loaded.path + " did not finish", onto: diagnostics),
       },
     ),
   }

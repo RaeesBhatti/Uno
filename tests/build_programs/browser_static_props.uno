@@ -8,7 +8,7 @@ function checkbox(value: String): VNode {
 }
 
 export function snapshot(value: String): String {
-  return ui.renderHtml(node: checkbox(value: value))
+  return match ui.renderHtml(node: checkbox(value: value)) | Ok(markup) => markup | Err(error) => error.message
 }
 
 export function mountFresh(value: String): void {

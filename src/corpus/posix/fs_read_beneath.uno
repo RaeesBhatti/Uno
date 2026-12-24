@@ -2,12 +2,15 @@ import "uno:bytes"
 import "posix:fs"
 import "posix:path"
 import { type Path } from "posix:path"
+import "uno:log"
 
-export function main(): Int {
-  let root = requiredPath(value: ".")
-  let regular = requiredPath(value: "README.md")
-  let parentEscape = requiredPath(value: "../README.md")
-  let symlink = requiredPath(value: "CLAUDE.md")
+type TestFailure = TestFailure(message: String)
+
+function checks(): Result<Int, TestFailure> {
+  let root = try requiredPath(value: ".")
+  let regular = try requiredPath(value: "README.md")
+  let parentEscape = try requiredPath(value: "../README.md")
+  let symlink = try requiredPath(value: "CLAUDE.md")
   let valid = match fs.readBytesBeneath(
     root: root,
     relative: regular,
@@ -33,15 +36,25 @@ export function main(): Int {
     Ok(_) => 1,
   }
   if (valid > 0 && escaped == 1 && followed == 0) {
-    return 0
+    return Ok(0)
   } else {
-    return 5
+    return Ok(5)
   }
 }
 
-function requiredPath(value: String): Path {
-  return match path.fromString(value: value) {
-    Err(error) => panic(error.message),
-    Ok(result) => result,
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
   }
+}
+
+function requiredPath(value: String): Result<Path, TestFailure> {
+  return Ok(match path.fromString(value: value) {
+    Err(error) => try Err(TestFailure(message: error.message)),
+    Ok(result) => result,
+  })
 }

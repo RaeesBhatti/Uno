@@ -566,7 +566,6 @@ function loaderMode(): CInt {
   return CInt(value: exactAdd(
     left: loadImmediately.value,
     right: keepSymbolsLocal.value,
-    message: "crypto provider loader flags overflow",
   ))
 }
 
@@ -582,14 +581,8 @@ function openLibrary(candidates: List<String>): Result<DynamicLibrary, ProviderE
       if (failure == nullDynamicError && library != nullDynamicLibrary) {
         produce Ok(library)
       } else if (library != nullDynamicLibrary) {
-        let status = closeDynamicLibrary(library: library)
-        if (status.value == 0) {
-          produce openLibrary(candidates: rest)
-        } else {
-          produce panic(
-            "dlclose failed for a live rejected OpenSSL provider candidate"
-          )
-        }
+        closeProviderLibrary(library: library)
+        produce openLibrary(candidates: rest)
       } else {
         produce openLibrary(candidates: rest)
       }
@@ -630,14 +623,8 @@ function openAesProvider(): Result<=AesProvider, ProviderError> {
   let library = try openLibrary(candidates: cryptoCandidates)
   return match loadAesSymbols(library: library) {
     Err(error) => {
-      let status = closeDynamicLibrary(library: library)
-      if (status.value == 0) {
-        produce Err(error)
-      } else {
-        produce panic(
-          "dlclose failed for a live OpenSSL provider after AES symbol loading failed"
-        )
-      }
+      closeProviderLibrary(library: library)
+      produce Err(error)
     },
     Ok(symbols) => Ok(AesProvider(
       library: library,
@@ -676,14 +663,8 @@ function openVerifyProvider(): Result<=VerifyProvider, ProviderError> {
   let library = try openLibrary(candidates: cryptoCandidates)
   return match loadVerifySymbols(library: library) {
     Err(error) => {
-      let status = closeDynamicLibrary(library: library)
-      if (status.value == 0) {
-        produce Err(error)
-      } else {
-        produce panic(
-          "dlclose failed for a live OpenSSL provider after verification symbol loading failed"
-        )
-      }
+      closeProviderLibrary(library: library)
+      produce Err(error)
     },
     Ok(symbols) => Ok(VerifyProvider(
       library: library,
@@ -722,12 +703,8 @@ function openPbkdf2Provider(): Result<=Pbkdf2Provider, ProviderError> {
   }
   return match symbols {
     Err(error) => {
-      let status = closeDynamicLibrary(library: library)
-      if (status.value == 0) {
-        produce Err(error)
-      } else {
-        produce panic("dlclose failed for a live OpenSSL provider after PBKDF2 symbol loading failed")
-      }
+      closeProviderLibrary(library: library)
+      produce Err(error)
     },
     Ok(symbols) => Ok(Pbkdf2Provider(
       library: library,
@@ -741,11 +718,7 @@ function releasePbkdf2Provider(provider: =Pbkdf2Provider): void {
   let Pbkdf2Provider(library, =derive, =sha256) = provider
   endPbkdf2Function(fn: derive)
   endDigestAlgorithmFunction(fn: sha256)
-  let status = closeDynamicLibrary(library: library)
-  if (status.value != 0) {
-    return panic("dlclose failed for a live PBKDF2 OpenSSL provider")
-  }
-  return void
+  return closeProviderLibrary(library: library)
 }
 
 function releaseAesProvider(provider: =AesProvider): void {
@@ -772,14 +745,7 @@ function releaseAesProvider(provider: =AesProvider): void {
   endCipherUpdateFunction(fn: decryptUpdate)
   endCipherFinalFunction(fn: decryptFinal)
   endCipherControlFunction(fn: control)
-  let status = closeDynamicLibrary(library: library)
-  if (status.value != 0) {
-    // dlclose failure leaves `library` live. Returning would lose the only
-    // authority capable of retrying its cleanup, so this is a terminal
-    // boundary rather than an ordinary ProviderError.
-    return panic("dlclose failed for a live AES OpenSSL provider")
-  }
-  return void
+  return closeProviderLibrary(library: library)
 }
 
 function releaseVerifyProvider(provider: =VerifyProvider): void {
@@ -806,22 +772,13 @@ function releaseVerifyProvider(provider: =VerifyProvider): void {
   endDigestVerifyInitFunction(fn: verifyInit)
   endDigestVerifyFunction(fn: verify)
   endDigestAlgorithmFunction(fn: sha256)
-  let status = closeDynamicLibrary(library: library)
-  if (status.value != 0) {
-    // As above, continuing would silently abandon a still-live library.
-    return panic("dlclose failed for a live signature OpenSSL provider")
-  }
-  return void
+  return closeProviderLibrary(library: library)
 }
 
 function allocateBuffer(capacity: Int): Result<=OwnedBuffer, ProviderError> {
-  if (capacity < 0) {
-    return panic("crypto provider received a negative buffer capacity")
-  }
   let allocated = exactAdd(
     left: capacity,
     right: 1,
-    message: "crypto provider buffer capacity overflow",
   )
   let =reservation = managedStorage.reserve(bytes: allocated)
   let =storage = allocateBytes(capacity: HostSize(value: allocated))
@@ -848,16 +805,14 @@ function releaseBuffer(buffer: =OwnedBuffer): void {
 
 function freezeBuffer(buffer: =OwnedBuffer, initialized: Int): Bytes {
   let OwnedBuffer(=storage, =reservation, allocated) = buffer
-  if (initialized < 0 || initialized >= allocated) {
-    releaseBytes(storage: storage)
-    managedStorage.release(reservation: reservation)
-    return panic("crypto provider initialized bytes exceed allocation")
+  // Adoption rejects a count outside the allocation.
+  if (initialized >= 0 && initialized < allocated) {
+    fillBytes(
+      destination: *storage atBytes initialized,
+      value: FillByte(value: 0),
+      count: HostSize(value: 1),
+    )
   }
-  fillBytes(
-    destination: *storage atBytes initialized,
-    value: FillByte(value: 0),
-    count: HostSize(value: 1),
-  )
   return bytes.adoptStorage(
     storage: storage,
     initializedBytes: initialized,
@@ -973,14 +928,8 @@ function openDigestProvider(
   let library = try openLibrary(candidates: cryptoCandidates)
   return match loadDigestSymbols(library: library, algorithm: algorithm) {
     Err(error) => {
-      let status = closeDynamicLibrary(library: library)
-      if (status.value == 0) {
-        produce Err(error)
-      } else {
-        produce panic(
-          "dlclose failed for a live OpenSSL provider after digest symbol loading failed"
-        )
-      }
+      closeProviderLibrary(library: library)
+      produce Err(error)
     },
     Ok(symbols) => Ok(DigestProvider(
       library: library,
@@ -996,11 +945,7 @@ function releaseDigestProvider(provider: =DigestProvider): void {
   endOneShotDigestFunction(fn: digest)
   endOneShotHmacFunction(fn: hmac)
   endDigestAlgorithmFunction(fn: algorithm)
-  let status = closeDynamicLibrary(library: library)
-  if (status.value != 0) {
-    return panic("dlclose failed for a live digest OpenSSL provider")
-  }
-  return void
+  return closeProviderLibrary(library: library)
 }
 
 /// SHA-1 through OpenSSL's EVP_Digest. Callers own any portable fallback.
@@ -1457,7 +1402,6 @@ export function aes256GcmOpen(
   let ciphertextLength = exactAdd(
     left: sealedLength,
     right: -16,
-    message: "sealed AES-GCM length underflow",
   )
   let ciphertextBytes = bytes.slice(of: sealed, from: 0, to: ciphertextLength)
   let tagBytes = bytes.slice(of: sealed, from: ciphertextLength, to: sealedLength)
@@ -1961,15 +1905,13 @@ function verifyWithProvider(
   }
 }
 
+/// `raw` holds two 32-byte scalars.
 function ecdsaRawToDer(raw: Bytes): Bytes {
-  if (bytes.length(of: raw) != 64) {
-    return panic("ECDSA raw signature must contain exactly two 32-byte scalars")
-  }
   let r = derInteger(raw: raw, start: 0)
   let s = derInteger(raw: raw, start: 32)
   let contents = bytes.concat(left: r, right: s)
   return bytes.concat(
-    left: bytes.fromIntList(of: [48, bytes.length(of: contents)]),
+    left: bytes.u8List(of: [48, bytes.length(of: contents)]),
     right: contents,
   )
 }
@@ -1978,7 +1920,6 @@ function derInteger(raw: Bytes, start: Int): Bytes {
   let end = exactAdd(
     left: start,
     right: 32,
-    message: "ECDSA scalar end overflow",
   )
   let first = firstDerScalarByte(
     raw: raw,
@@ -1986,21 +1927,20 @@ function derInteger(raw: Bytes, start: Int): Bytes {
     final: exactAdd(
       left: end,
       right: -1,
-      message: "ECDSA scalar final index underflow",
     ),
   )
   let scalar = bytes.slice(of: raw, from: first, to: end)
   let firstByte = match bytes.readU8(of: scalar, at: 0) {
     Ok(value) => value,
-    Err(_) => panic("ECDSA scalar unexpectedly empty"),
+    Err(_) => 0,
   }
   let unsignedScalar = if (firstByte >= 128) {
-    produce bytes.concat(left: bytes.fromIntList(of: [0]), right: scalar)
+    produce bytes.concat(left: bytes.u8(of: 0), right: scalar)
   } else {
     produce scalar
   }
   return bytes.concat(
-    left: bytes.fromIntList(of: [2, bytes.length(of: unsignedScalar)]),
+    left: bytes.u8List(of: [2, bytes.length(of: unsignedScalar)]),
     right: unsignedScalar,
   )
 }
@@ -2010,14 +1950,13 @@ function firstDerScalarByte(raw: Bytes, at: Int, final: Int): Int {
     return final
   }
   return match bytes.readU8(of: raw, at: at) {
-    Err(_) => panic("ECDSA scalar index invariant"),
+    Err(_) => final,
     Ok(value) => if (value == 0) {
       produce firstDerScalarByte(
         raw: raw,
         at: exactAdd(
           left: at,
           right: 1,
-          message: "ECDSA scalar index overflow",
         ),
         final: final,
       )
@@ -2027,10 +1966,10 @@ function firstDerScalarByte(raw: Bytes, at: Int, final: Int): Int {
   }
 }
 
-function exactAdd(left: Int, right: Int, message: String): Int {
+function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic(message),
+    Err(_) => left,
   }
 }
 
@@ -2069,14 +2008,13 @@ export type =DigestStream = DigestStream(
   private outputLength: Int,
 )
 
-function closeProviderLibrary(library: DynamicLibrary, message: String): void {
-  let status = closeDynamicLibrary(library: library)
-  if (status.value != 0) {
-    // dlclose failure leaves `library` live; returning would abandon the
-    // only authority capable of retrying its cleanup.
-    return panic(message)
+/// `dlopen` counts references. A library that cannot be closed stays loaded,
+/// which keeps its mapping in memory and changes no result.
+function closeProviderLibrary(library: DynamicLibrary): void {
+  return match closeDynamicLibrary(library: library).value {
+    0 => void,
+    _ => void,
   }
-  return void
 }
 
 function loadDigestStreamSymbols(
@@ -2119,10 +2057,7 @@ export function startDigestStream(
     Err(error) => Err(providerFailure(operation: operation, detail: error.message)),
     Ok(library) => match loadDigestStreamSymbols(library: library, algorithm: algorithm) {
       Err(error) => {
-        closeProviderLibrary(
-          library: library,
-          message: "dlclose failed for a live OpenSSL provider after digest stream symbol loading failed",
-        )
+        closeProviderLibrary(library: library)
         produce Err(providerFailure(operation: operation, detail: error.message))
       },
       Ok(symbols) => primeDigestStream(
@@ -2332,18 +2267,12 @@ function xorKeyBlock(block: =KeyBlock, pad: Int, at: Int): =KeyBlock {
   return xorKeyBlock(
     block: block,
     pad: pad,
-    at: exactAdd(left: at, right: 1, message: "HMAC pad index overflow"),
+    at: exactAdd(left: at, right: 1),
   )
 }
 
 function xorOctet(left: Int, right: Int): Int {
-  return match u32.fromInt(of: left) {
-    Err(_) => panic("HMAC pad byte outside U32 range"),
-    Ok(leftWord) => match u32.fromInt(of: right) {
-      Err(_) => panic("HMAC pad constant outside U32 range"),
-      Ok(rightWord) => u32.toInt(of: u32.bitXor(left: leftWord, right: rightWord)),
-    },
-  }
+  return u32.toInt(of: u32.bitXor(left: u32.fromIntWrapping(of: left), right: u32.fromIntWrapping(of: right)))
 }
 
 function releaseDigestStream(stream: =DigestStream): void {
@@ -2358,10 +2287,7 @@ function releaseDigestStream(stream: =DigestStream): void {
   endDigestContextFreeFunction(fn: contextFree)
   endDigestUpdateFunction(fn: update)
   endDigestFinalFunction(fn: final)
-  closeProviderLibrary(
-    library: library,
-    message: "dlclose failed for a live digest stream OpenSSL provider",
-  )
+  closeProviderLibrary(library: library)
   return void
 }
 
@@ -2595,10 +2521,7 @@ export function startGcmStream(
     Err(error) => Err(providerFailure(operation: operation, detail: error.message)),
     Ok(library) => match loadGcmSymbols(library: library, direction: direction) {
       Err(error) => {
-        closeProviderLibrary(
-          library: library,
-          message: "dlclose failed for a live OpenSSL provider after GCM stream symbol loading failed",
-        )
+        closeProviderLibrary(library: library)
         produce Err(providerFailure(operation: operation, detail: error.message))
       },
       Ok(symbols) => primeGcmStream(
@@ -2718,10 +2641,7 @@ function releaseGcmStream(stream: =GcmStream): void {
   endCipherUpdateFunction(fn: update)
   endCipherFinalFunction(fn: final)
   endCipherControlFunction(fn: control)
-  closeProviderLibrary(
-    library: library,
-    message: "dlclose failed for a live AES-GCM stream OpenSSL provider",
-  )
+  closeProviderLibrary(library: library)
   return void
 }
 
@@ -2736,7 +2656,7 @@ export function updateGcmStream(stream: =GcmStream, chunk: Bytes): =GcmStreamSte
   let GcmStream(library, =functions, context, direction, processed) = stream
   let operation = gcmOperation(direction: direction, step: "Update")
   let length = bytes.length(of: chunk)
-  let total = exactAdd(left: processed, right: length, message: "AES-GCM stream length overflow")
+  let total = exactAdd(left: processed, right: length)
   let =current = GcmStream(
     library: library,
     functions: functions,

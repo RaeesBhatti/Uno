@@ -22,7 +22,7 @@ function doubled(of: Bytes, remaining: Int): Bytes {
     return of
   }
 
-  let next = match remaining - 1 | Ok(value) => value | Err(_) => panic("short-write fixture count invariant")
+  let next = match remaining - 1 | Ok(value) => value | Err(_) => remaining
   return doubled(of: bytes.concat(left: of, right: of), remaining: next)
 }
 
@@ -42,7 +42,7 @@ function writeAll(contents: Bytes, total: Int): Result<Int, TestError> {
 }
 
 export function main(): Int {
-  let contents = doubled(of: bytes.fromIntList(of: [0, 1, 2, 3]), remaining: 12)
+  let contents = doubled(of: bytes.u8List(of: [0, 1, 2, 3]), remaining: 12)
   let expected = bytes.length(of: contents)
 
   return match writeAll(contents, total: 0) {

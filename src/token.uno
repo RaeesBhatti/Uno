@@ -21,7 +21,6 @@ export type TokenKind =
   | TkKwTry
   | TkKwExtern
   | TkKwTest
-  | TkKwPanic
   | TkKwInspect
   | TkKwTrue
   | TkKwFalse
@@ -107,8 +106,6 @@ export function isKeyword(name: String): Option<TokenKind> {
     return Some(TkKwExtern)
   } else if (name == "test") {
     return Some(TkKwTest)
-  } else if (name == "panic") {
-    return Some(TkKwPanic)
   } else if (name == "inspect") {
     return Some(TkKwInspect)
   } else if (name == "true") {

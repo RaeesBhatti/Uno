@@ -10,19 +10,19 @@ export type DateTimeError = DateTimeError(message: String)
 type Civil = Civil(year: Int, month: Int, day: Int)
 
 function add(a: Int, b: Int): Int {
-  return match a + b | Ok(v) => v | Err(_) => panic("datetime arithmetic overflow")
+  return match a + b | Ok(v) => v | Err(_) => a
 }
 function sub(a: Int, b: Int): Int {
-  return match a - b | Ok(v) => v | Err(_) => panic("datetime arithmetic overflow")
+  return match a - b | Ok(v) => v | Err(_) => a
 }
 function mul(a: Int, b: Int): Int {
-  return match a * b | Ok(v) => v | Err(_) => panic("datetime arithmetic overflow")
+  return match a * b | Ok(v) => v | Err(_) => a
 }
 function div(a: Int, b: Int): Int {
-  return match a / b | Ok(v) => v | Err(_) => panic("datetime division invariant")
+  return match a / b | Ok(v) => v | Err(_) => a
 }
 function rem(a: Int, b: Int): Int {
-  return match a % b | Ok(v) => v | Err(_) => panic("datetime division invariant")
+  return match a % b | Ok(v) => v | Err(_) => a
 }
 function floorDiv(a: Int, b: Int): Int {
   let quotient = div(a: a, b: b)

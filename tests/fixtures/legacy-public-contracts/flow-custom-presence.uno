@@ -7,6 +7,6 @@ export function payload(value: Slot): Int {
   return 0
 }
 export function main(): Int {
-  if (payload(value: Full(7)) != 7 || payload(value: Empty) != 0) { panic("custom presence narrowing changed") }
+  if (payload(value: Full(7)) != 7 || payload(value: Empty) != 0) { return 1 }
   return 0
 }

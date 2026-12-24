@@ -4,41 +4,53 @@
 
 import "uno:bytes" as bytes
 import "uno:list" as list
+import "uno:log" as log
 import "uno:string" as string
 
 export function main(): Int {
-  requireAscii()
-  requireValid()
-  requireInvalid()
-  return 0
+  return match requireAll() {
+    Ok(_) => 0,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
+}
+
+function requireAll(): Result<void, Failure> {
+  try requireAscii()
+  try requireValid()
+  return requireInvalid()
 }
 
 test "toUtf8 accepts ASCII of every length around a word" {
-  requireAscii()
+  return requireAscii()
 }
 
 test "toUtf8 accepts well-formed sequences at every offset" {
-  requireValid()
+  return requireValid()
 }
 
 test "toUtf8 rejects ill-formed sequences at every offset" {
-  requireInvalid()
+  return requireInvalid()
 }
 
-function requireAscii(): void {
+type Failure = Failure(message: String)
+
+function requireAscii(): Result<void, Failure> {
   return list.fold(
     over: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 63, 64, 65],
-    from: void,
-    with: (done: void, length: Int) => {
+    from: Ok(void),
+    with: (done: Result<void, Failure>, length: Int) => {
       let text = ascii(length: length)
-      produce bytes.toUtf8(of: bytes.fromUtf8(of: text)) == Some(text)
+      produce string.length(of: text) == length && bytes.toUtf8(of: bytes.fromUtf8(of: text)) == Some(text)
         ? done
-        : panic("rejected ASCII of length " + inspect(length))
+        : Err(Failure(message: "rejected ASCII of length " + inspect(length)))
     },
   )
 }
 
-function requireValid(): void {
+function requireValid(): Result<void, Failure> {
   // The first and last code point of each width, and those beside surrogates.
   return requireEach(sequences: [
     [0], [127],
@@ -49,7 +61,7 @@ function requireValid(): void {
   ], valid: ValidUtf8)
 }
 
-function requireInvalid(): void {
+function requireInvalid(): Result<void, Failure> {
   return requireEach(sequences: [
     // Stray continuations and bytes that begin no sequence.
     [128], [191], [195, 169, 128], [245, 128, 128, 128], [248, 136, 128, 128, 128], [254], [255],
@@ -70,20 +82,20 @@ type Encoding =
   | ValidUtf8
   | InvalidUtf8
 
-function requireEach(sequences: List<List<Int>>, valid: Encoding): void {
+function requireEach(sequences: List<List<Int>>, valid: Encoding): Result<void, Failure> {
   return list.fold(
     over: sequences,
-    from: void,
-    with: (done: void, sequence: List<Int>) => list.fold(
+    from: Ok(void),
+    with: (done: Result<void, Failure>, sequence: List<Int>) => list.fold(
       over: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
       from: done,
-      with: (done: void, before: Int) => list.fold(
+      with: (done: Result<void, Failure>, before: Int) => list.fold(
         over: [0, 1, 7, 8, 17],
         from: done,
-        with: (done: void, after: Int) => {
+        with: (done: Result<void, Failure>, after: Int) => {
           let input = bytes.concatAll(chunks: [
             bytes.fromUtf8(of: ascii(length: before)),
-            bytes.fromIntList(of: sequence),
+            bytes.u8List(of: sequence),
             bytes.fromUtf8(of: ascii(length: after)),
           ])
           let output = match bytes.toUtf8(of: input) {
@@ -92,7 +104,7 @@ function requireEach(sequences: List<List<Int>>, valid: Encoding): void {
           }
           produce output == (valid == ValidUtf8 ? Some(bytes.toIntList(of: input)) : None)
             ? done
-            : panic("wrong answer for " + inspect(sequence) + " after " + inspect(before) + " and before " + inspect(after))
+            : Err(Failure(message: "wrong answer for " + inspect(sequence) + " after " + inspect(before) + " and before " + inspect(after)))
         },
       ),
     ),
@@ -102,6 +114,6 @@ function requireEach(sequences: List<List<Int>>, valid: Encoding): void {
 function ascii(length: Int): String {
   return match string.repeat(of: "~", count: length) {
     Ok(text) => text,
-    Err(_) => panic("UTF-8 test text is too long"),
+    Err(_) => "",
   }
 }

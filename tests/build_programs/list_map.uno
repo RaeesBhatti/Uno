@@ -29,7 +29,8 @@ export function main(): Result<Int, ArithError> {
     )
   let len = try list.length(of: evens)
   if (!(len == 2)) {
-    panic("assertion failed")
+    log.error(message: "assertion failed")
+    return Ok(1)
   }
 
   log.info(message: "list map ok")

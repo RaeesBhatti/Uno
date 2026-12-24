@@ -10,19 +10,32 @@ import {
   NotFound,
   SystemError,
 } from "posix:system"
+import "uno:log"
+
+type TestFailure = TestFailure(message: String)
+
+function checks(): Result<Int, TestFailure> {
+  return Ok(match crypto.randomHex(byteCount: 12) {
+    Err(_) => 1,
+    Ok(random) => try probe(
+      root: try requiredRoot(),
+      child: try requiredPath(value: "uno-fs-directory-" + random),
+    ),
+  })
+}
 
 export function main(): Int {
-  return match crypto.randomHex(byteCount: 12) {
-    Err(_) => 1,
-    Ok(random) => probe(
-      root: requiredRoot(),
-      child: requiredPath(value: "uno-fs-directory-" + random),
-    ),
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
   }
 }
 
-function probe(root: Path, child: Path): Int {
-  return match fs.createDirectoryBeneath(root: root, relative: child) {
+function probe(root: Path, child: Path): Result<Int, TestFailure> {
+  return Ok(match fs.createDirectoryBeneath(root: root, relative: child) {
     Err(error) => {
       io.eprint(message: "createDirectoryBeneath failed: " + inspect(error))
       produce 2
@@ -31,21 +44,21 @@ function probe(root: Path, child: Path): Int {
       let duplicate = fs.createDirectoryBeneath(root: root, relative: child)
       let traversal = fs.createDirectoryBeneath(
         root: root,
-        relative: requiredPath(value: "../escaped"),
+        relative: try requiredPath(value: "../escaped"),
       )
       let nested = fs.createDirectoryBeneath(
         root: root,
-        relative: requiredPath(value: "nested/child"),
+        relative: try requiredPath(value: "nested/child"),
       )
       let dot = fs.createDirectoryBeneath(
         root: root,
-        relative: requiredPath(value: "."),
+        relative: try requiredPath(value: "."),
       )
       let sixteen = "aaaaaaaaaaaaaaaa"
       let sixtyFour = sixteen + sixteen + sixteen + sixteen
       let tooLong = fs.createDirectoryBeneath(
         root: root,
-        relative: requiredPath(
+        relative: try requiredPath(
           value: sixtyFour + sixtyFour + sixtyFour + sixtyFour,
         ),
       )
@@ -64,20 +77,20 @@ function probe(root: Path, child: Path): Int {
         _ => 3,
       }
     },
-  }
+  })
 }
 
-function requiredPath(value: String): Path {
-  return match path.fromString(value: value) {
-    Err(error) => panic(inspect(error)),
+function requiredPath(value: String): Result<Path, TestFailure> {
+  return Ok(match path.fromString(value: value) {
+    Err(error) => try Err(TestFailure(message: inspect(error))),
     Ok(found) => found,
-  }
+  })
 }
 
-function requiredRoot(): Path {
-  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => panic("fixture requires TMPDIR") }
-  return match path.canonicalize(path: requiredPath(value: tempRoot)) {
-    Err(error) => panic(inspect(error)),
+function requiredRoot(): Result<Path, TestFailure> {
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => try Err(TestFailure(message: "fixture requires TMPDIR")) }
+  return Ok(match path.canonicalize(path: try requiredPath(value: tempRoot)) {
+    Err(error) => try Err(TestFailure(message: inspect(error))),
     Ok(found) => found,
-  }
+  })
 }

@@ -326,27 +326,23 @@ type =ReadBuffer = ReadBuffer(
 function freezeReadBuffer(
   buffer: =ReadBuffer,
   initializedBytes: Int,
-): Bytes {
+): Result<Bytes, OutOfRange> {
   let ReadBuffer(=storage, =reservation, capacity) = buffer
-  let allocatedBytes = match capacity + 1 {
-    Ok(value) => value,
-    Err(_) => panic("buffer allocation size overflow"),
-  }
-  if (initializedBytes < 0 || initializedBytes >= allocatedBytes) {
+  if (initializedBytes < 0 || initializedBytes > capacity) {
     hostRelease(storage: storage)
     managedStorage.release(reservation: reservation)
-    return panic("initialized bytes exceed buffer capacity")
+    return Err(OutOfRange)
   }
   hostFill(
     destination: *storage atBytes initializedBytes,
     value: CInt(value: 0),
     count: HostSize(value: 1),
   )
-  return bytes.adoptStorage(
+  return Ok(bytes.adoptStorage(
     storage: storage,
     initializedBytes: initializedBytes,
     reservation: reservation,
-  )
+  ))
 }
 ```
 
@@ -477,7 +473,7 @@ The direct C ABI currently accepts:
   private, non-generic, capture-free top-level Uno functions whose ABI contains
   only non-managed scalars or imported host observations, plus compiler-verified
   foreign-thread callbacks (`thread callback`) whose transitive call graph is
-  restricted to host-only operations with no managed allocation or panics
+  restricted to host-only operations with no managed allocation
 - Typed `view` / `mutable view` pointers with declared `get`/`set`/`offset`/`interpret`
   operations and non-owning storage `address` views
 - Fixed-signature and `variadic` C functions, with Clang prototype assertions

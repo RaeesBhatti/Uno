@@ -11,6 +11,7 @@ import "file:./diag.uno" as diag
 import { type Span, type Diagnostic, Diagnostic } from "file:./diag.uno"
 import "file:./ast.uno" as ast
 import "file:./names.uno" as nameRoles
+import "file:./defect.uno" as defect
 import "file:./lexer.uno" as lexer
 import { Token, TkLower, TkUpper, TkEof } from "file:./token.uno"
 import { CallCallee, CallSubject, CallArgument, SchemaInput, SchemaDepth, SchemaMembers, SchemaEntries, SchemaField } from "file:./names.uno"
@@ -155,7 +156,6 @@ import {
   EAwait,
   EReturn,
   EProduce,
-  EPanic,
   EInspect,
   TENamed,
   TERecord,
@@ -321,7 +321,7 @@ type Ty =
   | TNever
   /// User-defined nominal applications retain their arguments. Erasing
   /// `Step<Workspace>` to `Step` made unrelated constructor patterns appear
-  /// compatible and deferred a type error to a runtime match panic.
+  /// compatible and deferred a type error to a runtime match trap.
   | TApplied(name: String, args: List<Ty>)
   | TOption(item: Ty)
   | TResult(ok: Ty, err: Ty)
@@ -529,7 +529,7 @@ export function prepareModuleCheckIn(
 export function preparedModuleDeclCount(prepared: PreparedModuleCheck): Int {
   return match list.length(of: prepared.decls) {
     Ok(v) => v,
-    Err(_) => panic("prepared module declaration count overflow"),
+    Err(_) => 0,
   }
 }
 
@@ -896,7 +896,7 @@ export function lowerModuleForCodegenWithImports(
   let tenv = moduleTypeEnv(module: module, functions: functions, subsets: [], externTypes: [])
   let count = match list.length(of: module.decls) {
     Ok(value) => value,
-    Err(_) => panic("codegen lowering declaration count overflow"),
+    Err(_) => 0,
   }
   // Thread setup is larger than the work in tiny modules. Large modules use
   // one immutable environment across independent declaration jobs and receive
@@ -985,7 +985,7 @@ function webCodegenCatalog(decls: List<Decl>, at: Int): List<NamedValue<Decl>> {
   return match decls {
     [] => [],
     [decl, ...rest] => list.prepend(item: NamedValue(name: util.intToString(n: at), value: decl),
-      onto: webCodegenCatalog(decls: rest, at: match at + 1 { Ok(value) => value, Err(_) => panic("web declaration identity overflow") })),
+      onto: webCodegenCatalog(decls: rest, at: match at + 1 { Ok(value) => value, Err(_) => at })),
   }
 }
 
@@ -1035,7 +1035,7 @@ function webCodegenReachPass(pending: List<NamedValue<Decl>>, reached: List<Name
       let target = match entry.value {
         DFunction(name: name, generics: _, params: params, ret: _, body: _, exported: _, isAsync: _, span: _) =>
           match operatorDeclTarget(name: name, params: params, tenv: tenv) { None => name, Some(target) => target },
-        _ => panic("web reachability pending declaration is not a function"),
+        _ => entry.name,
       }
       let used = runtimeUsesName(decls: list.map(over: reached, transform: (entry: NamedValue<Decl>) => entry.value), name: target)
       let later = webCodegenReachPass(pending: rest, reached: if (used == Yes) {
@@ -1804,7 +1804,7 @@ function inferredBindingTypeInMatch(
 
 function patternBindsName(pat: Pattern, bindingName: String): Pred {
   return match pat {
-    PResolvedCtor(resolved) => patternBindsName(pat: resolvedPatternSource(resolved: resolved), bindingName: bindingName),
+    PResolvedCtor(resolved) => patternBindsName(pat: ast.resolvedPatternSource(resolved: resolved), bindingName: bindingName),
     PAlias(pattern: pattern, name: name) => name == bindingName ? Yes : patternBindsName(pat: pattern, bindingName: bindingName),
     PBind(name: name, linear: _) => if (name == bindingName) { produce Yes } else { produce No },
     PCtor(name: _, args: args) => patternsBindName(pats: patternArgumentValues(arguments: args), bindingName: bindingName),
@@ -2226,9 +2226,6 @@ function lowerCodegenExpr(e: Expr, tenv: TypeEnv): Expr {
     EProduce(inner: inner, span: span) => EProduce(
       inner: lowerCodegenExpr(e: inner, tenv: tenv), span: span,
     ),
-    EPanic(inner: inner, span: span) => EPanic(
-      inner: lowerCodegenExpr(e: inner, tenv: tenv), span: span,
-    ),
     EInspect(inner: inner, span: span) => EInspect(
       inner: lowerCodegenExpr(e: inner, tenv: tenv), span: span,
     ),
@@ -2247,8 +2244,8 @@ function lowerBindingView(state: BindingState, source: Expr, span: Span): Expr {
         constructor: NamedValue(name: constructor.name, value: [constructor.value]),
         fields: [ConstructorPatternField(index: 0, pattern: PBind(name: name, linear: Unrestricted))],
       ) {
-        Ok(pattern) => pattern,
-        Err(error) => panic("checked payload projection layout: " + error.message),
+        Ok(resolved) => PResolvedCtor(resolved: resolved),
+        Err(error) => PCtor(name: defect.mark(reason: "payload projection layout: " + error.message), args: []),
       }
       produce EMatch(scrut: lowerBindingView(state: previous, source: source, span: span), arms: [MatchArm(
         pattern: pattern,
@@ -2333,11 +2330,17 @@ function callArgumentsBorrow(values: List<LabeledValue<Expr>>): Pred {
   }
 }
 
+/// No declaration binds this name, so emission writes it out and rejects its own output.
+function defectExpr(reason: String, span: Span): Expr {
+  return EVar(name: defect.mark(reason: reason), span: span)
+}
+
 function callArgumentsReordered(params: List<LabeledValue<Ty>>, values: List<LabeledValue<Expr>>, used: List<Int>, index: Int): Pred {
   return match params {
     [] => No,
     [parameter, ...rest] => match findCallArg(expected: parameter.label, vals: values, used: used, index: 0) {
-      None => panic("checked call parameter has no argument during lowering"),
+      // `canonicalCallArguments` reports the missing argument.
+      None => Yes,
       Some(found) => found.index != index ? Yes : callArgumentsReordered(params: rest, values: values, used: list.prepend(item: found.index, onto: used), index: advanceCallIndex(index: index)),
     },
   }
@@ -2347,7 +2350,7 @@ function canonicalCallArguments(params: List<LabeledValue<Ty>>, values: List<Lab
   return match params {
     [] => [],
     [parameter, ...rest] => match findCallArg(expected: parameter.label, vals: values, used: used, index: 0) {
-      None => panic("checked call parameter has no argument during lowering"),
+      None => [LabeledValue(label: parameter.label, value: defectExpr(reason: "a checked call has no argument for a parameter", span: span))],
       Some(found) => list.prepend(item: LabeledValue(label: parameter.label, value: EVar(name: nameRoles.callName(role: CallArgument(index: found.index), at: span.start), span: span)), onto: canonicalCallArguments(params: rest, values: values, used: list.prepend(item: found.index, onto: used), span: span)),
     },
   }
@@ -2365,7 +2368,7 @@ function lowerCodegenPipe(op: PipeOp, subject: Expr, stage: Expr, span: Span, te
   let subjectName = nameRoles.callName(role: CallSubject, at: span.start)
   let inputType = match op {
     PipeNormal => subjectType,
-    PipeOptional => match subjectType { TOption(item) => item, _ => panic("checked optional pipe must have an Option subject") },
+    PipeOptional => match subjectType { TOption(item) => item, _ => THole },
   }
   let environment = bindTy(tenv: tenv, name: subjectName, ty: inputType)
   let callee = match stage { ECall(callee: value, args: _, span: _) => value, _ => stage }
@@ -2373,7 +2376,7 @@ function lowerCodegenPipe(op: PipeOp, subject: Expr, stage: Expr, span: Span, te
   let signature = synthPipeCallee(callee: callee, subjectTy: inputType, vals: written, tenv: tenv)
   let label = match signature {
     TFun(params: [first, ..._], ret: _) => first.label,
-    _ => panic("checked pipe stage must have a callable input protocol"),
+    _ => None,
   }
   let arguments = list.prepend(item: LabeledValue(label: label, value: EVar(name: subjectName, span: span)), onto: written)
   let invocation = lowerCodegenExpr(e: ECall(callee: callee, args: arguments, span: span), tenv: environment)
@@ -2382,9 +2385,9 @@ function lowerCodegenPipe(op: PipeOp, subject: Expr, stage: Expr, span: Span, te
     PipeOptional => {
       let result = match signature {
         TFun(params: _, ret: TOption(_)) => invocation,
-        TFun(params: _, ret: THole) => panic("checked optional pipe must have a resolved return type"),
+        TFun(params: _, ret: THole) => defectExpr(reason: "a checked optional pipe has no resolved return type", span: span),
         TFun(params: _, ret: _) => ECall(callee: EVar(name: "Some", span: span), args: [LabeledValue(label: None, value: invocation)], span: span),
-        _ => panic("checked optional pipe stage lost its callable protocol"),
+        _ => defectExpr(reason: "a checked optional pipe stage is not callable", span: span),
       }
       let pattern = PCtor(name: "Some", args: [LabeledValue(label: None, value: PBind(name: subjectName, linear: Unrestricted))])
       produce EMatch(scrut: lowerCodegenExpr(e: subject, tenv: tenv), arms: [
@@ -2422,7 +2425,7 @@ function lowerSchemaShapeForType(e: Expr, annotation: TypeExpr, tenv: TypeEnv): 
         TRecord(fields: wanted) => match firstValue(values: arguments) {
           Some(ERecord(fields: actual, span: _)) => {
             let fields = lowerSchemaFieldsInOrder(wanted: wanted, actual: actual, tenv: tenv, span: span, index: 0)
-            let constructorName = match constructor { Some(name) => name, None => panic("checked schema target has no local constructor") }
+            let constructorName = match constructor { Some(name) => name, None => defect.mark(reason: "a checked schema target has no local constructor") }
             produce EBlock(items: schemaFieldLets(fields: fields, span: span, onto: [schemaModuleCall(base: base, name: "compilerShapeTextSchema", values: [LabeledValue(label: Some("decoder"), value: schemaShapeDecoder(base: base, constructorName: constructorName, fields: fields, span: span)), LabeledValue(label: Some("encoder"), value: schemaShapeEncoder(base: base, targetType: schemaItemTypeExpr(schema: annotation), fields: fields, span: span)), LabeledValue(label: Some("writer"), value: schemaShapeWriter(targetType: schemaItemTypeExpr(schema: annotation), fields: fields, span: span))], span: fieldSpan)]), span: span)
           },
           _ => lowerCodegenExpr(e: e, tenv: tenv),
@@ -2440,7 +2443,7 @@ function lowerSchemaFieldsInOrder(wanted: List<NamedValue<Ty>>, actual: List<Nam
   return match wanted {
     [] => [],
     [field, ...rest] => {
-      let value = match findRecordValue(wanted: field.name, fields: actual) { Some(found) => found, None => panic("checked schema field is missing during lowering: " + field.name) }
+      let value = match findRecordValue(wanted: field.name, fields: actual) { Some(found) => found, None => defectExpr(reason: "checked schema field `" + field.name + "` has no value", span: span) }
       let name = nameRoles.schemaName(role: SchemaField(index: index), at: span.start)
       produce list.prepend(item: SchemaFieldBinding(name: field.name, binding: NamedValue(name: name, value: lowerCodegenExpr(e: value, tenv: tenv))), onto: lowerSchemaFieldsInOrder(wanted: rest, actual: actual, tenv: tenv, span: span, index: advanceCallIndex(index: index)))
     },
@@ -3185,7 +3188,7 @@ function bindDeclTypesInOrder(decls: List<Decl>, tenv: TypeEnv, ahead: TypeEnv, 
       } else {
         produce match cutoffs {
           [end, ...remaining] => bindDeclTypesInOrder(decls: rest, tenv: next, ahead: ahead, cutoff: end, cutoffs: remaining, completeEnd: completeEnd),
-          [] => panic("missing complete interface cutoff"),
+          [] => bindDeclTypesInOrder(decls: rest, tenv: next, ahead: ahead, cutoff: completeEnd, cutoffs: [], completeEnd: completeEnd),
         }
       }
     },
@@ -5294,13 +5297,13 @@ function nominalSourceName(name: String): String {
 function nominalSuffix(encoded: Bytes, at: Int): String {
   let after = match at + 2 {
     Ok(offset) => offset,
-    Err(_) => panic("nominal separator offset overflow"),
+    Err(_) => at,
   }
   return match bytes.indexOf(in: encoded, needle: nominalSeparator, from: after) {
     Some(next) => nominalSuffix(encoded: encoded, at: next),
     None => match bytes.toUtf8(of: bytes.slice(of: encoded, from: after, to: bytes.length(of: encoded))) {
       Some(suffix) => suffix,
-      None => panic("nominal suffix is not valid UTF-8"),
+      None => "",
     },
   }
 }
@@ -6230,7 +6233,7 @@ function moduleLetInitializers(decls: List<Decl>, position: Int): List<ModuleLet
   return match decls {
     [] => [],
     [DLet(name: name, linear: _, ty: _, value: value, exported: _, span: span), ...rest] => {
-      let next = match position + 1 { Ok(n) => n, Err(_) => panic("module let position overflow") }
+      let next = match position + 1 { Ok(n) => n, Err(_) => position }
       // `let _ = …` runs at load too, but no other value can read it.
       let key = if (name == "_") { produce "_#" + util.intToString(n: position) } else { produce name }
       produce list.prepend(item: ModuleLetInit(name: name, key: key, value: value, position: position, span: span), onto: moduleLetInitializers(decls: rest, position: next))
@@ -6393,7 +6396,7 @@ function initExec(e: Expr, scope: InitScope, graph: InitGraph, acc: InitEffects)
     EField(base: base, name: _, span: _) | EOptionalField(base: base, name: _, span: _) => initExec(e: base, scope: scope, graph: graph, acc: acc),
     EIndex(base: base, index: index, span: _) => initExecAll(items: [base, index], scope: scope, graph: graph, acc: acc),
     ETry(inner: inner, span: _) | EAwait(inner: inner, span: _) | EReturn(inner: inner, span: _)
-    | EProduce(inner: inner, span: _) | EPanic(inner: inner, span: _) | EInspect(inner: inner, span: _) =>
+    | EProduce(inner: inner, span: _) | EInspect(inner: inner, span: _) =>
       initExec(e: inner, scope: scope, graph: graph, acc: acc),
   }
 }
@@ -6716,7 +6719,7 @@ function initLatent(e: Expr, scope: InitScope, graph: InitGraph, acc: InitEffect
     EField(base: base, name: _, span: _) | EOptionalField(base: base, name: _, span: _) => initLatent(e: base, scope: scope, graph: graph, acc: acc),
     EIndex(base: base, index: _, span: _) => initLatent(e: base, scope: scope, graph: graph, acc: acc),
     ETry(inner: inner, span: _) | EAwait(inner: inner, span: _) | EReturn(inner: inner, span: _)
-    | EProduce(inner: inner, span: _) | EPanic(inner: inner, span: _) | EInspect(inner: inner, span: _) =>
+    | EProduce(inner: inner, span: _) | EInspect(inner: inner, span: _) =>
       initLatent(e: inner, scope: scope, graph: graph, acc: acc),
   }
 }
@@ -7222,7 +7225,7 @@ function checkExternCallbackImplementationList(
                 code: "E0504",
                 span: callback.span,
                 message: "foreign-thread callback `" + callback.implementation
-                  + "` must use only immediate host scalars/views and direct extern operations; managed values, allocation, panic, checked arithmetic, async, and unwinding are forbidden throughout its call graph",
+                  + "` must use only immediate host scalars/views and direct extern operations; managed values, allocation, checked arithmetic, async, and unwinding are forbidden throughout its call graph",
               ),
               onto: diags,
             )
@@ -7253,7 +7256,7 @@ function checkExternCallbackImplementationList(
 /// reachable helper is proved to transport only immediate values and to call
 /// only raw extern adapters that cannot construct managed Uno data. This is
 /// the condition under which the normal immediate-value ABI may enter on a
-/// foreign pthread without registering a Uno allocator/panic/unwind context.
+/// foreign pthread without registering a Uno allocator/trap/unwind context.
 function threadHostFunctionSafe(
   name: String,
   decls: List<Decl>,
@@ -8917,7 +8920,7 @@ function checkFunctionShape(
       item: diag.errorHint(
         code: "E0841",
         span: span,
-        message: "function body must `return` (or `panic`) on every path",
+        message: "function body must `return` on every path",
         hint: "add an explicit return for every control-flow path",
       ),
       onto: d3,
@@ -8978,7 +8981,7 @@ function checkControlPosition(e: Expr, position: ControlPosition, diags: List<Di
     EField(base: base, name: _, span: _) | EOptionalField(base: base, name: _, span: _) => checkControlPosition(e: base, position: OperandPosition, diags: diags),
     EIndex(base: base, index: index, span: _) => checkControlOperands(items: [base, index], diags: diags),
     EPipe(op: _, subject: subject, stage: stage, span: _) => checkControlOperands(items: [subject, stage], diags: diags),
-    ETry(inner: inner, span: _) | EAwait(inner: inner, span: _) | EPanic(inner: inner, span: _) | EInspect(inner: inner, span: _) => checkControlPosition(e: inner, position: OperandPosition, diags: diags),
+    ETry(inner: inner, span: _) | EAwait(inner: inner, span: _) | EInspect(inner: inner, span: _) => checkControlPosition(e: inner, position: OperandPosition, diags: diags),
   }
 }
 
@@ -9062,7 +9065,6 @@ function blockAlwaysReturns(items: List<Expr>): Pred {
 function exprAlwaysReturns(e: Expr): Pred {
   return match e {
     EReturn(inner: _, span: _) => Yes,
-    EPanic(inner: _, span: _) => Yes,
     EIf(cond: _, thenItems: thenItems, elseItems: elseItems, span: _) => if (
       blockAlwaysReturns(items: thenItems) == Yes
         && blockAlwaysReturns(items: elseItems) == Yes
@@ -13249,7 +13251,7 @@ function nominalShapeSchema(ty: Ty, tenv: TypeEnv): Ty {
     _ => THole,
   }
   return match schema {
-    TFun(params: parameters, ret: nominal) => TRecord(fields: list.map(over: specializeConstructorParameters(parameters: parameters, nominal: nominal, actual: ty), transform: (parameter: LabeledValue<Ty>) => NamedValue(name: match parameter.label { Some(name) => name, None => panic("nominal shape constructor field must have a name") }, value: parameter.value))),
+    TFun(params: parameters, ret: nominal) => TRecord(fields: list.map(over: specializeConstructorParameters(parameters: parameters, nominal: nominal, actual: ty), transform: (parameter: LabeledValue<Ty>) => NamedValue(name: match parameter.label { Some(name) => name, None => "" }, value: parameter.value))),
     _ => schema,
   }
 }
@@ -13310,8 +13312,8 @@ function firstValue(values: List<LabeledValue<Expr>>): Option<Expr> {
 
 
 function checkExtraCallLabels(expectedParams: List<LabeledValue<Ty>>, vals: List<LabeledValue<Expr>>, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
-  let expectedCount = match list.length(of: expectedParams) { Ok(count) => count, Err(_) => panic("call protocol arity overflow") }
-  let actualCount = match list.length(of: vals) { Ok(count) => count, Err(_) => panic("call arguments count overflow") }
+  let expectedCount = match list.length(of: expectedParams) { Ok(count) => count, Err(_) => 0 }
+  let actualCount = match list.length(of: vals) { Ok(count) => count, Err(_) => 0 }
   let arityChecked = actualCount > expectedCount ? list.append(item: diag.error(code: "E0713", span: span, message: "too many arguments in call"), onto: diags) : diags
   return checkWrittenCallLabels(expectedParams: expectedParams, vals: vals, positional: parameterHasPositional(params: expectedParams), span: span, diags: arityChecked)
 }
@@ -14108,7 +14110,7 @@ function privatePatternDiagnostics(
   span: Span,
 ): List<Diagnostic> {
   return match pat {
-    PResolvedCtor(resolved) => privatePatternDiagnostics(pat: resolvedPatternSource(resolved: resolved), ty: ty, tenv: tenv, diags: diags, span: span),
+    PResolvedCtor(resolved) => privatePatternDiagnostics(pat: ast.resolvedPatternSource(resolved: resolved), ty: ty, tenv: tenv, diags: diags, span: span),
     PAlias(pattern: pattern, name: _) => privatePatternDiagnostics(pat: pattern, ty: ty, tenv: tenv, diags: diags, span: span),
     PCtor(name: name, args: args) => {
       let hidden = match constructorFamilyType(name: name, ty: ty, tenv: tenv) {
@@ -14129,9 +14131,9 @@ function privatePatternDiagnostics(
         [] => own,
         _ => match constructorPatternSignature(name: name, ty: ty, tenv: tenv) {
           Ok(constructor) => match resolveConstructorPatternArguments(constructor: constructor, arguments: args) {
-            Ok(PResolvedCtor(resolved)) => list.fold(over: ast.resolvedConstructorFields(resolved: resolved), from: own, with: (checked: List<Diagnostic>, field: ConstructorPatternField) =>
+            Ok(resolved) => list.fold(over: ast.resolvedConstructorFields(resolved: resolved), from: own, with: (checked: List<Diagnostic>, field: ConstructorPatternField) =>
               privatePatternDiagnostics(pat: field.pattern, ty: constructorPatternParameter(parameters: constructor.value, index: field.index), tenv: tenv, diags: checked, span: span)),
-            _ => privatePatternListDiagnostics(pats: patternArgumentValues(arguments: args), ty: THole, tenv: tenv, diags: own, span: span),
+            Err(_) => privatePatternListDiagnostics(pats: patternArgumentValues(arguments: args), ty: THole, tenv: tenv, diags: own, span: span),
           },
           Err(_) => privatePatternListDiagnostics(pats: patternArgumentValues(arguments: args), ty: THole, tenv: tenv, diags: own, span: span),
         },
@@ -15701,7 +15703,7 @@ function blockProduces(items: List<Expr>, tenv: TypeEnv, tail: Pred): Pred {
 
 function itemProduces(e: Expr, tenv: TypeEnv, tail: Pred): Pred {
   return match e {
-    EProduce(inner: _, span: _) | EReturn(inner: _, span: _) | EPanic(inner: _, span: _) => Yes,
+    EProduce(inner: _, span: _) | EReturn(inner: _, span: _) => Yes,
     EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
       if (blockProduces(items: thenItems, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv), tail: tail) == Yes
         && blockProduces(items: elseItems, tenv: refineCondition(e: cond, truthy: No, tenv: tenv), tail: tail) == Yes) {
@@ -15965,7 +15967,6 @@ function exprSpan(e: Expr): Span {
     EAwait(inner: _, span: s) => s,
     EReturn(inner: _, span: s) => s,
     EProduce(inner: _, span: s) => s,
-    EPanic(inner: _, span: s) => s,
     EInspect(inner: _, span: s) => s,
   }
 }
@@ -16100,7 +16101,6 @@ function synthExpr(e: Expr, tenv: TypeEnv): Ty {
       TAsyncResult(ok: ok, err: err) => TResult(ok: ok, err: err),
       _ => THole,
     },
-    EPanic(inner: _, span: _) => TNever,
     EInspect(inner: _, span: _) => TStr,
     ELet(name: _, linear: _, ty: _, value: value, span: _) => synthExpr(e: value, tenv: tenv),
     ELetPattern(pat: _, value: value, span: _) => synthExpr(e: value, tenv: tenv),
@@ -17065,13 +17065,6 @@ function checkExprStruct(
       env: env,
       tenv: tenv,
       expected: expected,
-      diags: diags,
-    ),
-    EPanic(inner: inner, span: _) => checkExpr(
-      e: inner,
-      env: env,
-      tenv: tenv,
-      expected: TStr,
       diags: diags,
     ),
     EInspect(inner: inner, span: _) => checkExprStruct(
@@ -18234,22 +18227,24 @@ type ExhaustSwap<T> = ExhaustSwap(selected: T, tail: List<T>)
 function exhaustSwapColumn<T>(items: List<T>, index: Int): List<T> {
   if (index == 0) { return items }
   return match items {
-    [] => panic("cannot swap a column in an empty row"),
-    [first, ...tail] => {
-      let swapped = exhaustSwapTail(items: tail, index: index, first: first)
-      produce list.prepend(item: swapped.selected, onto: swapped.tail)
+    [] => [],
+    [first, ...tail] => match exhaustSwapTail(items: tail, index: index, first: first) {
+      None => items,
+      Some(swapped) => list.prepend(item: swapped.selected, onto: swapped.tail),
     },
   }
 }
 
-function exhaustSwapTail<T>(items: List<T>, index: Int, first: T): ExhaustSwap<T> {
+function exhaustSwapTail<T>(items: List<T>, index: Int, first: T): Option<ExhaustSwap<T>> {
   return match items {
-    [] => panic("column index outside pattern matrix"),
+    [] => None,
     [item, ...rest] => if (index == 1) {
-      produce ExhaustSwap(selected: item, tail: list.prepend(item: first, onto: rest))
+      produce Some(ExhaustSwap(selected: item, tail: list.prepend(item: first, onto: rest)))
     } else {
-      let swapped = exhaustSwapTail(items: rest, index: match index - 1 { Ok(next) => next, Err(_) => panic("column index underflow") }, first: first)
-      produce ExhaustSwap(selected: swapped.selected, tail: list.prepend(item: item, onto: swapped.tail))
+      produce match exhaustSwapTail(items: rest, index: match index - 1 { Ok(next) => next, Err(_) => index }, first: first) {
+        None => None,
+        Some(swapped) => Some(ExhaustSwap(selected: swapped.selected, tail: list.prepend(item: item, onto: swapped.tail))),
+      }
     },
   }
 }
@@ -18268,7 +18263,8 @@ function exhaustMissing(rows: List<List<Pattern>>, tys: List<Ty>, tenv: TypeEnv)
         }
         let selectedRows = index == 0 ? rows : list.map(over: rows, transform: (row: List<Pattern>) => exhaustSwapColumn(items: row, index: index))
         produce match exhaustSwapColumn(items: tys, index: index) {
-          [] => panic("cannot split an empty pattern matrix"),
+          // Unreachable: a swap keeps every column. `Some` reports a gap.
+          [] => Some([]),
           [ty, ...restTys] => match exhaustMissingFirst(rows: selectedRows, ty: ty, restTys: restTys, ctors: exhaustSignature(ty: ty, tenv: tenv), tenv: tenv) {
             None => None,
             Some(witnesses) => Some(exhaustSwapColumn(items: witnesses, index: index)),
@@ -18502,7 +18498,7 @@ function patternListsPrefixCover(earlier: List<Pattern>, later: List<Pattern>): 
 
 function isCatchAll(pat: Pattern): Pred {
   return match pat {
-    PResolvedCtor(resolved) => isCatchAll(pat: resolvedPatternSource(resolved: resolved)),
+    PResolvedCtor(resolved) => isCatchAll(pat: ast.resolvedPatternSource(resolved: resolved)),
     PAlias(pattern: pattern, name: _) => isCatchAll(pat: pattern),
     PWild => Yes,
     PBind(name: _, linear: _) => Yes,
@@ -18614,7 +18610,7 @@ function checkMatchArms(
 /// A constructor pattern must belong to the scrutinee's nominal ADT. Earlier
 /// checking only used constructor names to bind payloads, which allowed
 /// `Result` to be matched with `Some`/`None` and deferred the failure to a
-/// non-exhaustive runtime panic.
+/// non-exhaustive runtime trap.
 function checkPatternAgainstType(
   pat: Pattern,
   ty: Ty,
@@ -18623,7 +18619,7 @@ function checkPatternAgainstType(
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
   return match pat {
-    PResolvedCtor(resolved) => checkPatternAgainstType(pat: resolvedPatternSource(resolved: resolved), ty: ty, tenv: tenv, span: span, diags: diags),
+    PResolvedCtor(resolved) => checkPatternAgainstType(pat: ast.resolvedPatternSource(resolved: resolved), ty: ty, tenv: tenv, span: span, diags: diags),
     PAlias(pattern: pattern, name: _) => checkPatternAgainstType(pat: pattern, ty: ty, tenv: tenv, span: span, diags: diags),
     PCtor(name: name, args: args) => if (name == "Some" || name == "None") {
       produce match ty {
@@ -18849,7 +18845,7 @@ function patternLiteralType(
 
 function bindPatternKnown(pat: Pattern, known: Known, tenv: TypeEnv): TypeEnv {
   return match pat {
-    PResolvedCtor(resolved) => bindPatternKnown(pat: resolvedPatternSource(resolved: resolved), known: known, tenv: tenv),
+    PResolvedCtor(resolved) => bindPatternKnown(pat: ast.resolvedPatternSource(resolved: resolved), known: known, tenv: tenv),
     PAlias(pattern: pattern, name: name) => bindPatternKnown(pat: pattern, known: known, tenv: bindKnownFact(tenv: tenv, name: name, expression: EVar(name: name, span: diag.span(start: 0, end: 0)), known: known)),
     PBind(name: name, linear: _) => bindKnownFact(
       tenv: tenv,
@@ -18931,15 +18927,14 @@ function unguardedPatterns(
 
 function bindPatternTy(pat: Pattern, ty: Ty, tenv: TypeEnv): TypeEnv {
   return match pat {
-    PResolvedCtor(resolved) => bindPatternTy(pat: resolvedPatternSource(resolved: resolved), ty: ty, tenv: tenv),
+    PResolvedCtor(resolved) => bindPatternTy(pat: ast.resolvedPatternSource(resolved: resolved), ty: ty, tenv: tenv),
     PAlias(pattern: pattern, name: name) => bindPatternTy(pat: pattern, ty: ty, tenv: bindTy(tenv: tenv, name: name, ty: ty)),
     PBind(name: name, linear: _) => bindTy(tenv: tenv, name: name, ty: ty),
     PCtor(name: name, args: args) => match constructorPatternSignature(name: name, ty: ty, tenv: tenv) {
       Err(_) => bindPatternArgsUnknown(pats: patternArgumentValues(arguments: args), tenv: tenv),
       Ok(constructor) => match resolveConstructorPatternArguments(constructor: constructor, arguments: args) {
         Err(_) => bindPatternArgsUnknown(pats: patternArgumentValues(arguments: args), tenv: tenv),
-        Ok(PResolvedCtor(resolved)) => bindConstructorPatternFields(fields: ast.resolvedConstructorFields(resolved: resolved), parameters: constructor.value, tenv: tenv),
-        Ok(_) => panic("constructor-pattern resolver must return a resolved constructor pattern"),
+        Ok(resolved) => bindConstructorPatternFields(fields: ast.resolvedConstructorFields(resolved: resolved), parameters: constructor.value, tenv: tenv),
       },
     },
     PList(items: items, rest: rest) => match ty {
@@ -18986,7 +18981,7 @@ function bindPatternItems(pats: List<Pattern>, itemTy: Ty, tenv: TypeEnv): TypeE
 
 function bindPattern(pat: Pattern, env: Env): Env {
   return match pat {
-    PResolvedCtor(resolved) => bindPattern(pat: resolvedPatternSource(resolved: resolved), env: env),
+    PResolvedCtor(resolved) => bindPattern(pat: ast.resolvedPatternSource(resolved: resolved), env: env),
     PAlias(pattern: pattern, name: name) => bindPattern(pat: pattern, env: bind(name: name, env: env)),
     PWild => env,
     PBind(name: name, linear: _) => bind(name: name, env: env),
@@ -19407,7 +19402,6 @@ function useExpr(e: Expr, st: Stack): Stack {
     EAwait(inner: inner, span: _) => useExpr(e: inner, st: st),
     EReturn(inner: inner, span: _) => useExpr(e: inner, st: st),
     EProduce(inner: inner, span: _) => useExpr(e: inner, st: st),
-    EPanic(inner: inner, span: _) => useExpr(e: inner, st: st),
     EInspect(inner: inner, span: _) => useExpr(e: inner, st: st),
     EInt(value: _, span: _) => st,
     EFloat(value: _, span: _) => st,
@@ -19559,8 +19553,6 @@ function checkExprNested(
       checkExprNested(e: inner, st: st, diags: diags, lin: lin),
     EProduce(inner: inner, span: _) =>
       checkExprNested(e: inner, st: st, diags: diags, lin: lin),
-    EPanic(inner: inner, span: _) =>
-      checkExprNested(e: inner, st: st, diags: diags, lin: lin),
     EInspect(inner: inner, span: _) =>
       checkExprNested(e: inner, st: st, diags: diags, lin: lin),
     ELet(name: _, linear: _, ty: _, value: value, span: _) =>
@@ -19628,7 +19620,7 @@ function checkRelevantMatchArms(
 
 function bindRelevantPat(pat: Pattern, st: Stack): Stack {
   return match pat {
-    PResolvedCtor(resolved) => bindRelevantPat(pat: resolvedPatternSource(resolved: resolved), st: st),
+    PResolvedCtor(resolved) => bindRelevantPat(pat: ast.resolvedPatternSource(resolved: resolved), st: st),
     PAlias(pattern: pattern, name: name) => bindRelevantPat(pat: pattern, st: stackBind(st: st, name: name, span: diag.span(start: 0, end: 0), alreadyUsed: No, linear: Unrestricted)),
     PWild => st,
     PBind(name: name, linear: binderLin) =>
@@ -19680,7 +19672,7 @@ type LBind = LBind(name: String, span: Span, live: Pred)
 
 /// Ownership state for the current continuation. `reachable: No` means the
 /// Ownership state for the current continuation. `reachable: No` means the
-/// path ended in return/panic/Never; its live set must not participate in a
+/// path ended in return/Never; its live set must not participate in a
 /// subsequent branch join. `exits` holds the state at each early `produce` of the
 /// innermost open value region.
 type LEnv = LEnv(binds: List<LBind>, reachable: Pred, exits: List<List<LBind>>)
@@ -19978,7 +19970,7 @@ function rejectDiscardedLinearResult(
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
   return match e {
-    EReturn(inner: _, span: _) | EProduce(inner: _, span: _) | EPanic(inner: _, span: _)
+    EReturn(inner: _, span: _) | EProduce(inner: _, span: _)
     | EIf(cond: _, thenItems: _, elseItems: _, span: _) | EBlock(items: _, span: _)
     | EMatch(scrut: _, arms: _, span: _) => diags,
     _ => rejectDroppedLinear(e: e, tenv: ctx.tenv, names: ctx.linearNames, diags: diags),
@@ -21409,21 +21401,6 @@ function checkLinearExprOpen(e: Expr, ctx: LCtx, discardTail: Pred, diags: List<
         diags: r0.diags,
       )
     },
-    EPanic(inner: inner, span: _) => {
-      // panic diverges (§7.4): the operand is evaluated (so a linear operand
-      // is consumed), then the process aborts — no path continues with a
-      // live obligation. Leave as consuming + killAllLive (sound).
-      let r0 = checkLinearExpr(e: inner, ctx: ctx, diags: diags)
-      produce LR(
-        ctx: LCtx(
-          linearNames: r0.ctx.linearNames,
-          tenv: r0.ctx.tenv,
-          env: killAllLive(env: r0.ctx.env),
-          borrows: r0.ctx.borrows,
-        ),
-        diags: r0.diags,
-      )
-    },
     // inspect is a universal debug printer, not a consumer. With no borrows
     // in v1, a linear value cannot be observed without consuming it — reject
     // (E0421). Do not treat inspect as discharging the obligation.
@@ -21705,7 +21682,7 @@ function captureBoundParams(params: List<Param>, bound: List<String>): List<Stri
 
 function captureBoundPattern(pat: Pattern, bound: List<String>): List<String> {
   return match pat {
-    PResolvedCtor(resolved) => captureBoundPattern(pat: resolvedPatternSource(resolved: resolved), bound: bound),
+    PResolvedCtor(resolved) => captureBoundPattern(pat: ast.resolvedPatternSource(resolved: resolved), bound: bound),
     PAlias(pattern: pattern, name: name) => captureBoundPattern(pat: pattern, bound: list.append(item: name, onto: bound)),
     PBind(name: name, linear: _) => list.append(item: name, onto: bound),
     PCtor(name: _, args: args) => captureBoundPatterns(pats: patternArgumentValues(arguments: args), bound: bound),
@@ -21778,7 +21755,7 @@ function exprCaptures(e: Expr, query: CaptureQuery, bound: List<String>): Pred {
     EPipe(op: _, subject: subject, stage: stage, span: _) =>
       exprCaptures(e: subject, query: query, bound: bound) == Yes ? Yes : exprCaptures(e: stage, query: query, bound: bound),
     ETry(inner: inner, span: _) | EAwait(inner: inner, span: _) | EReturn(inner: inner, span: _)
-    | EProduce(inner: inner, span: _) | EPanic(inner: inner, span: _) | EInspect(inner: inner, span: _) =>
+    | EProduce(inner: inner, span: _) | EInspect(inner: inner, span: _) =>
       exprCaptures(e: inner, query: query, bound: bound),
   }
 }
@@ -23103,7 +23080,7 @@ function bindLinearPattern(
   diags: List<Diagnostic>,
 ): LR {
   return match pat {
-    PResolvedCtor(resolved) => bindLinearPattern(pat: resolvedPatternSource(resolved: resolved), ty: ty, span: span, ctx: ctx, diags: diags),
+    PResolvedCtor(resolved) => bindLinearPattern(pat: ast.resolvedPatternSource(resolved: resolved), ty: ty, span: span, ctx: ctx, diags: diags),
     PAlias(pattern: pattern, name: name) => if (tyIsLinear(ty: ty, names: ctx.linearNames) == Yes) {
       produce LR(ctx: ctx, diags: list.append(item: diag.error(code: "E0418", span: span, message: "whole-value alias `" + name + "` of a linear value is unsupported; bind the owner once"), onto: diags))
     } else {
@@ -23239,12 +23216,11 @@ function bindLinearCtorArgs(cname: String, args: List<LabeledValue<Pattern>>, ty
     Err(error) => LR(ctx: ctx, diags: list.append(item: diag.error(code: "E0401", span: span, message: error.message), onto: diags)),
     Ok(constructor) => match resolveConstructorPatternArguments(constructor: constructor, arguments: args) {
       Err(error) => LR(ctx: ctx, diags: list.append(item: diag.error(code: "E0401", span: span, message: error.message), onto: diags)),
-      Ok(PResolvedCtor(resolved)) => {
+      Ok(resolved) => {
         let fields = ast.resolvedConstructorFields(resolved: resolved)
         let checked = checkOmittedLinearPatternFields(parameters: constructor.value, fields: fields, index: 0, span: span, ctx: ctx, diags: diags)
         produce bindLinearConstructorPatternFields(fields: fields, parameters: constructor.value, span: span, ctx: ctx, diags: checked)
       },
-      Ok(_) => panic("constructor-pattern resolver must return a resolved constructor pattern"),
     },
   }
 }
@@ -23342,7 +23318,7 @@ function parameterHasLabel(params: List<LabeledValue<Ty>>, label: String): Pred 
   return match params { [] => No, [parameter, ...rest] => parameter.label == Some(label) ? Yes : parameterHasLabel(params: rest, label: label) }
 }
 function advanceCallIndex(index: Int): Int {
-  return match index + 1 { Ok(next) => next, Err(_) => panic("call argument index overflow") }
+  return match index + 1 { Ok(next) => next, Err(_) => index }
 }
 
 function lowerCodegenMatchArms(arms: List<MatchArm>, scrut: Expr, scrutTy: Ty, tenv: TypeEnv): List<MatchArm> {
@@ -23385,14 +23361,14 @@ type PatternArgumentsError = PatternArgumentsError(message: String)
 
 /// Resolve source labels through one canonical declaration signature. Pure
 /// omitted fields remain absent indexed entries; positional payloads are required.
-export function resolveConstructorPatternArguments<T>(constructor: NamedValue<List<LabeledValue<T>>>, arguments: List<LabeledValue<Pattern>>): Result<Pattern, PatternArgumentsError> {
+export function resolveConstructorPatternArguments<T>(constructor: NamedValue<List<LabeledValue<T>>>, arguments: List<LabeledValue<Pattern>>): Result<ResolvedConstructorPattern, PatternArgumentsError> {
   let reserved = try reserveExplicitPatternFields(constructor: constructor, arguments: arguments, reserved: [])
   let fields = try assignConstructorPatternFields(constructor: constructor, arguments: arguments, occupied: reserved, fields: [])
   try requirePositionalPatternFields(parameters: constructor.value, fields: fields, index: 0, constructorName: constructor.name)
   let ordered = list.sort(over: fields, by: (left: ConstructorPatternField, right: ConstructorPatternField) => left.index < right.index ? Less : (left.index == right.index ? Equal : Greater))
   return match ast.resolveConstructorPattern(constructor: constructor, fields: ordered) {
     Err(error) => Err(PatternArgumentsError(message: error.message)),
-    Ok(pattern) => Ok(pattern),
+    Ok(resolved) => Ok(resolved),
   }
 }
 function declaredPatternLabel<T>(parameters: List<LabeledValue<T>>, label: String, index: Int): Option<Int> {
@@ -23470,19 +23446,9 @@ function constructorPatternSignature(name: String, ty: Ty, tenv: TypeEnv): Resul
 }
 function constructorPatternParameter(parameters: List<LabeledValue<Ty>>, index: Int): Ty {
   return match parameters {
-    [] => panic("validated constructor pattern index is absent from canonical declaration"),
-    [parameter, ...rest] => index == 0 ? parameter.value : constructorPatternParameter(parameters: rest, index: match index - 1 { Ok(next) => next, Err(_) => panic("constructor pattern index underflow") }),
+    [] => THole,
+    [parameter, ...rest] => index == 0 ? parameter.value : constructorPatternParameter(parameters: rest, index: match index - 1 { Ok(next) => next, Err(_) => index }),
   }
-}
-function constructorPatternLabel(parameters: List<Option<String>>, index: Int): Option<String> {
-  return match parameters {
-    [] => panic("validated constructor pattern index is absent from stored layout"),
-    [label, ...rest] => index == 0 ? label : constructorPatternLabel(parameters: rest, index: match index - 1 { Ok(next) => next, Err(_) => panic("constructor pattern index underflow") }),
-  }
-}
-function resolvedPatternSource(resolved: ResolvedConstructorPattern): Pattern {
-  let layout = ast.resolvedConstructorLayout(resolved: resolved)
-  return PCtor(name: layout.name, args: list.map(over: ast.resolvedConstructorFields(resolved: resolved), transform: (field: ConstructorPatternField) => LabeledValue(label: constructorPatternLabel(parameters: layout.value, index: field.index), value: field.pattern)))
 }
 
 let builtinConstructorTypes: List<NamedValue<Ty>> = [
@@ -23501,8 +23467,7 @@ function checkConstructorPatternArguments(name: String, arguments: List<LabeledV
     Err(error) => list.append(item: diag.error(code: "E0401", span: span, message: error.message), onto: diags),
     Ok(constructor) => match resolveConstructorPatternArguments(constructor: constructor, arguments: arguments) {
       Err(error) => list.append(item: diag.error(code: "E0401", span: span, message: error.message), onto: diags),
-      Ok(PResolvedCtor(resolved)) => checkConstructorPatternFields(fields: ast.resolvedConstructorFields(resolved: resolved), parameters: constructor.value, tenv: tenv, span: span, diags: diags),
-      Ok(_) => panic("constructor-pattern resolver must return a resolved constructor pattern"),
+      Ok(resolved) => checkConstructorPatternFields(fields: ast.resolvedConstructorFields(resolved: resolved), parameters: constructor.value, tenv: tenv, span: span, diags: diags),
     },
   }
 }
@@ -23536,7 +23501,7 @@ function bindLinearConstructorPatternFields(fields: List<ConstructorPatternField
   }
 }
 function lowerCodegenPattern(pat: Pattern, ty: Ty, tenv: TypeEnv): Pattern {
-  return match resolvePattern(pat: pat, ty: ty, tenv: tenv) { Err(error) => panic("checked pattern could not be lowered: " + error.message), Ok(pattern) => pattern }
+  return match resolvePattern(pat: pat, ty: ty, tenv: tenv) { Err(error) => PCtor(name: defect.mark(reason: "checked pattern could not be lowered: " + error.message), args: []), Ok(pattern) => pattern }
 }
 
 
@@ -23545,10 +23510,7 @@ function resolvePattern(pat: Pattern, ty: Ty, tenv: TypeEnv): Result<Pattern, Pa
     PCtor(name: name, args: args) => {
       let constructor = try constructorPatternSignature(name: name, ty: ty, tenv: tenv)
       let resolved = try resolveConstructorPatternArguments(constructor: constructor, arguments: args)
-      produce match resolved {
-        PResolvedCtor(owner) => resolveConstructorPatternChildren(constructor: constructor, resolved: owner, tenv: tenv),
-        _ => panic("constructor-pattern resolver returned an unresolved pattern"),
-      }
+      produce resolveConstructorPatternChildren(constructor: constructor, resolved: resolved, tenv: tenv)
     },
     PResolvedCtor(resolved) => {
       let layout = ast.resolvedConstructorLayout(resolved: resolved)
@@ -23566,7 +23528,7 @@ function resolvePattern(pat: Pattern, ty: Ty, tenv: TypeEnv): Result<Pattern, Pa
 }
 function resolveConstructorPatternChildren(constructor: NamedValue<List<LabeledValue<Ty>>>, resolved: ResolvedConstructorPattern, tenv: TypeEnv): Result<Pattern, PatternArgumentsError> {
   let fields = try resolveConstructorPatternChildrenFields(fields: ast.resolvedConstructorFields(resolved: resolved), parameters: constructor.value, tenv: tenv)
-  return match ast.resolveConstructorPattern(constructor: constructor, fields: fields) { Err(error) => Err(PatternArgumentsError(message: error.message)), Ok(pattern) => Ok(pattern) }
+  return match ast.resolveConstructorPattern(constructor: constructor, fields: fields) { Err(error) => Err(PatternArgumentsError(message: error.message)), Ok(checked) => Ok(PResolvedCtor(resolved: checked)) }
 }
 function resolveConstructorPatternChildrenFields(fields: List<ConstructorPatternField>, parameters: List<LabeledValue<Ty>>, tenv: TypeEnv): Result<List<ConstructorPatternField>, PatternArgumentsError> {
   return match fields {
@@ -23634,13 +23596,13 @@ function sourceConstructorArgumentsRebuiltBy(patterns: List<LabeledValue<Pattern
 function resolvedConstructorRebuiltBy(resolved: ResolvedConstructorPattern, body: Expr): Pred {
   let layout = ast.resolvedConstructorLayout(resolved: resolved)
   let fields = ast.resolvedConstructorFields(resolved: resolved)
-  let arity = match list.length(of: layout.value) { Ok(value) => value, Err(_) => panic("constructor layout length overflow") }
-  let selected = match list.length(of: fields) { Ok(value) => value, Err(_) => panic("constructor pattern field count overflow") }
+  let arity = match list.length(of: layout.value) { Ok(value) => value, Err(_) => 0 }
+  let selected = match list.length(of: fields) { Ok(value) => value, Err(_) => 0 }
   if (selected != arity) { return No }
   return match body {
     EVar(name: name, span: _) => arity == 0 && name == layout.name ? Yes : No,
     ECall(callee: EVar(name: name, span: _), args: args, span: _) => if (name == layout.name) {
-      let count = match list.length(of: args) { Ok(value) => value, Err(_) => panic("constructor reconstruction argument count overflow") }
+      let count = match list.length(of: args) { Ok(value) => value, Err(_) => 0 }
       produce count == arity ? resolvedConstructorFieldsRebuiltBy(fields: fields, labels: layout.value, arguments: args, used: []) : No
     } else { produce No },
     _ => No,
@@ -23649,7 +23611,7 @@ function resolvedConstructorRebuiltBy(resolved: ResolvedConstructorPattern, body
 function resolvedConstructorFieldsRebuiltBy(fields: List<ConstructorPatternField>, labels: List<Option<String>>, arguments: List<LabeledValue<Expr>>, used: List<Int>): Pred {
   return match fields {
     [] => Yes,
-    [field, ...rest] => match findCallArg(expected: constructorPatternLabel(parameters: labels, index: field.index), vals: arguments, used: used, index: 0) {
+    [field, ...rest] => match findCallArg(expected: ast.constructorFieldLabel(labels: labels, index: field.index), vals: arguments, used: used, index: 0) {
       None => No,
       Some(found) => patternRebuiltBy(pat: field.pattern, body: found.value) == Yes ? resolvedConstructorFieldsRebuiltBy(fields: rest, labels: labels, arguments: arguments, used: list.prepend(item: found.index, onto: used)) : No,
     },
@@ -23659,7 +23621,7 @@ function resolvedConstructorFieldsRebuiltBy(fields: List<ConstructorPatternField
 function patternForMatching(pat: Pattern): Pattern {
   return match pat {
     PAlias(pattern: pattern, name: _) => patternForMatching(pat: pattern),
-    PResolvedCtor(resolved) => resolvedPatternSource(resolved: resolved),
+    PResolvedCtor(resolved) => ast.resolvedPatternSource(resolved: resolved),
     _ => pat,
   }
 }

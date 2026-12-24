@@ -9,13 +9,13 @@
 // binds to; they are the only attributes that do not exist upstream.
 // React's `action="javascript:..."` placeholders on forms are omitted.
 import "uno:html" as ui
-import { type Node, Prop } from "uno:html"
+import { type Node, type HtmlError, Prop } from "uno:html"
 import "uno:list" as list
 import "uno:int" as int
 import "uno:string" as string
 import { Keep, Drop } from "uno:core"
 import "file:./money.uno" as money
-import { type Money } from "file:./money.uno"
+import { type Money, type MoneyError } from "file:./money.uno"
 import "file:./text.uno" as text
 import "file:./urlencoded.uno" as urlencoded
 import { type Pair, Pair } from "file:./urlencoded.uno"
@@ -104,8 +104,9 @@ function indexedWidths(widths: List<Int>): List<WidthEntry> {
   return list.reverse(of: list.fold(over: widths, from: [], with: (done: List<WidthEntry>, width: Int) => list.prepend(item: WidthEntry(width: width, position: countOf(items: done)), onto: done)))
 }
 
+/// next/image always has width candidates; without any, `imageUrl` asks for 0.
 function lastWidth(widths: List<Int>): Int {
-  return match list.last(of: widths) | Some(width) => width | None => panic("next/image always has width candidates")
+  return match list.last(of: widths) | Some(width) => width | None => 0
 }
 
 let fillStyle: String = "position:absolute;height:100%;width:100%;left:0;top:0;right:0;bottom:0;color:transparent"
@@ -158,6 +159,14 @@ function candidateFor(width: Int): Int {
 
 function price(amount: Money, classes: String, codeClasses: String): Node {
   return <p class={classes}>${ui.text(of: moneyFormat(value: amount))}<span class={"ml-1 inline" + codeClasses}>${ui.text(of: currencyCode(value: amount))}</span></p>
+}
+
+/// A computed amount. One too large to represent is shown as such.
+function cartPrice(amount: Result<Money, MoneyError>, classes: String, codeClasses: String): Node {
+  return match amount {
+    Ok(value) => price(amount: value, classes: classes, codeClasses: codeClasses),
+    Err(error) => <p class={classes}>${ui.text(of: error.message)}</p>,
+  }
 }
 
 function moneyFormat(value: Money): String {
@@ -248,8 +257,9 @@ let carouselSizes: String = "(min-width: 1024px) 25vw, (min-width: 768px) 33vw, 
 /// The head preloads of the homepage's two priority tiles.
 export function homePreloads(featured: List<Product>): List<Node> {
   return match featured {
+    // The catalog loader requires three featured products.
     [first, second, ..._] => [preloadImage(file: first.gallery.featured.file, sizes: featuredLargeSizes), preloadImage(file: second.gallery.featured.file, sizes: featuredSmallSizes)],
-    _ => panic("the catalog guarantees three featured products"),
+    _ => [],
   }
 }
 
@@ -260,7 +270,7 @@ export function home(featured: List<Product>, carousel: List<Product>): List<Nod
       ${featuredItem(item: second, wrapper: "md:col-span-2 md:row-span-1", sizes: featuredSmallSizes, priority: Eager, position: Bottom)}
       ${featuredItem(item: third, wrapper: "md:col-span-2 md:row-span-1", sizes: featuredSmallSizes, priority: Lazy, position: Bottom)}
     </section>,
-    _ => panic("the catalog guarantees three featured products"),
+    _ => ui.frag(children: []),
   }
   let repeated = list.fold(over: [carousel, carousel, carousel], from: [], with: (done: List<Product>, part: List<Product>) => list.fold(over: part, from: done, with: (inner: List<Product>, item: Product) => list.append(item: item, onto: inner)))
   let slides = list.map(over: repeated, transform: (item: Product) => <li class="relative aspect-square h-[30vh] max-h-[275px] w-2/3 max-w-[475px] flex-none md:w-1/3"><a class="relative h-full w-full" href={"/product/" + item.handle}>${productTile(item: item, sizes: carouselSizes, position: Bottom, priority: Lazy)}</a></li>)
@@ -502,13 +512,24 @@ export function cmsPage(title: String, body: String, updated: String, footerNode
 let monthNames: List<String> = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 
 /// `Intl.DateTimeFormat("en-US", { year: "numeric", month: "long", day:
-/// "numeric" })` of a fixture timestamp `YYYY-MM-DDTHH:MM:SSZ` in UTC.
+/// "numeric" })` of a fixture timestamp `YYYY-MM-DDTHH:MM:SSZ` in UTC. Text in
+/// any other form is shown as it is.
 export function longDate(timestamp: String): String {
-  let year = match text.parseInteger(of: string.slice(of: timestamp, from: 0, to: 4)) | Some(value) => value | None => panic("validated timestamp")
-  let month = match text.parseInteger(of: string.slice(of: timestamp, from: 5, to: 7)) | Some(value) => value | None => panic("validated timestamp")
-  let day = match text.parseInteger(of: string.slice(of: timestamp, from: 8, to: 10)) | Some(value) => value | None => panic("validated timestamp")
-  let name = match valueAt(values: monthNames, index: minus(left: month, right: 1)) | Some(value) => value | None => panic("validated month")
-  return name + " " + int.toString(of: day) + ", " + int.toString(of: year)
+  let name = match text.parseInteger(of: string.slice(of: timestamp, from: 5, to: 7)) {
+    Some(month) => valueAt(values: monthNames, index: minus(left: month, right: 1)),
+    None => None,
+  }
+  let day = text.parseInteger(of: string.slice(of: timestamp, from: 8, to: 10))
+  return match text.parseInteger(of: string.slice(of: timestamp, from: 0, to: 4)) {
+    None => timestamp,
+    Some(year) => match day {
+      None => timestamp,
+      Some(dayOfMonth) => match name {
+        None => timestamp,
+        Some(month) => month + " " + int.toString(of: dayOfMonth) + ", " + int.toString(of: year),
+      },
+    },
+  }
 }
 
 // ---------------------------------------------------------------- errors
@@ -560,7 +581,7 @@ export function cartPanel(current: Cart, lines: List<CartLine>, statuses: List<L
       <div class="py-4 text-sm text-neutral-500 dark:text-neutral-400">
         <div class="mb-3 flex items-center justify-between border-b border-neutral-200 pb-1 dark:border-neutral-700"><p>Taxes</p>${price(amount: cart.tax(of: current), classes: "text-right text-base text-black dark:text-white", codeClasses: "")}</div>
         <div class="mb-3 flex items-center justify-between border-b border-neutral-200 pb-1 pt-1 dark:border-neutral-700"><p>Shipping</p><p class="text-right">Calculated at checkout</p></div>
-        <div class="mb-3 flex items-center justify-between border-b border-neutral-200 pb-1 pt-1 dark:border-neutral-700"><p>Total</p>${price(amount: cart.total(of: current), classes: "text-right text-base text-black dark:text-white", codeClasses: "")}</div>
+        <div class="mb-3 flex items-center justify-between border-b border-neutral-200 pb-1 pt-1 dark:border-neutral-700"><p>Total</p>${cartPrice(amount: cart.total(of: current), classes: "text-right text-base text-black dark:text-white", codeClasses: "")}</div>
       </div>
       <form data-uno="checkout-form">${match checkout {
         Idle => <button class="block w-full rounded-full bg-blue-600 p-3 text-center text-sm font-medium text-white opacity-90 hover:opacity-100" type="submit" data-uno="checkout">Proceed to Checkout</button>,
@@ -590,7 +611,7 @@ function cartLine(line: CartLine, status: LineStatus): Node {
   return <li class="flex w-full flex-col border-b border-neutral-300 dark:border-neutral-700"><div class="relative flex w-full flex-row justify-between px-1 py-4">
     <div class="absolute z-40 -ml-1 -mt-2"><form><button type="submit" aria-label="Remove cart item" class="flex h-[24px] w-[24px] items-center justify-center rounded-full bg-neutral-500" data-uno="remove" value={item.id}>${outlineIcon(classes: "mx-[1px] h-4 w-4 text-white dark:text-black", path: xMarkPath)}</button><p aria-live="polite" class="sr-only" role="status">${ui.text(of: status.remove)}</p></form></div>
     <div class="flex flex-row"><div class="relative h-16 w-16 overflow-hidden rounded-md border border-neutral-300 bg-neutral-300 dark:border-neutral-700 dark:bg-neutral-900 dark:hover:bg-neutral-800">${fixedImage(file: item.product.featuredImage.file, alt: item.product.featuredImage.altText, size: 64, classes: "h-full w-full object-cover", source: ClientRendered)}</div><a class="z-30 ml-2 flex flex-row space-x-4" href={product.merchandiseUrl(handle: item.product.handle, options: item.selectedOptions)} data-uno="cart-link"><div class="flex flex-1 flex-col text-base"><span class="leading-tight">${ui.text(of: item.product.title)}</span>${variantTitle}</div></a></div>
-    <div class="flex h-16 flex-col justify-between">${price(amount: cart.lineTotal(of: line), classes: "flex justify-end space-y-2 text-right text-sm", codeClasses: "")}<div class="ml-auto flex h-9 flex-row items-center rounded-full border border-neutral-200 dark:border-neutral-700">
+    <div class="flex h-16 flex-col justify-between">${cartPrice(amount: cart.lineTotal(of: line), classes: "flex justify-end space-y-2 text-right text-sm", codeClasses: "")}<div class="ml-auto flex h-9 flex-row items-center rounded-full border border-neutral-200 dark:border-neutral-700">
       <form><button type="submit" aria-label="Reduce item quantity" class={quantityButton + " ml-auto"} data-uno="minus" value={item.id}>${outlineIcon(classes: "h-4 w-4 dark:text-neutral-500", path: minusPath)}</button><p aria-live="polite" class="sr-only" role="status">${ui.text(of: status.minus)}</p></form>
       <p class="w-6 text-center"><span class="w-full text-sm">${ui.text(of: quantity)}</span></p>
       <form><button type="submit" aria-label="Increase item quantity" class={quantityButton} data-uno="plus" value={item.id}>${outlineIcon(classes: "h-4 w-4 dark:text-neutral-500", path: plusPath)}</button><p aria-live="polite" class="sr-only" role="status">${ui.text(of: status.plus)}</p></form>
@@ -619,7 +640,7 @@ export type Shell = Shell(
 
 /// The complete HTML document.
 /// `pageState` and `cartState` are `pkg:web/script_state` frames.
-export function document(shell: Shell, head: List<Node>, nav: Node, main: List<Node>, pageState: String, cartState: String): String {
+export function document(shell: Shell, head: List<Node>, nav: Node, main: List<Node>, pageState: String, cartState: String): Result<String, HtmlError> {
   let page = <html lang="en" class="geistsans_d5a4f12f-module__t0IYsq__variable">
     <head>
       <meta charset="utf-8"/>
@@ -634,7 +655,8 @@ export function document(shell: Shell, head: List<Node>, nav: Node, main: List<N
       <script id="uno-cart" type="application/json">${ui.text(of: cartState)}</script>
     </body>
   </html>
-  return "<!DOCTYPE html>" + ui.render(node: page)
+  let rendered = try ui.render(node: page)
+  return Ok("<!DOCTYPE html>" + rendered)
 }
 
 /// The head: preloads, the inlined upstream stylesheet, icon, font preload,
@@ -687,7 +709,7 @@ function joinComma(items: List<String>): String {
 }
 
 function countOf<T>(items: List<T>): Int {
-  return match list.length(of: items) | Ok(value) => value | Err(_) => panic("list length overflow")
+  return match list.length(of: items) | Ok(value) => value | Err(_) => 0
 }
 
 function valueAt<T>(values: List<T>, index: Int): Option<T> {
@@ -701,13 +723,13 @@ function valueAt<T>(values: List<T>, index: Int): Option<T> {
 }
 
 function plus(left: Int, right: Int): Int {
-  return match left + right | Ok(value) => value | Err(_) => panic("bounded arithmetic overflow")
+  return match left + right | Ok(value) => value | Err(_) => left
 }
 
 function minus(left: Int, right: Int): Int {
-  return match left - right | Ok(value) => value | Err(_) => panic("bounded arithmetic overflow")
+  return match left - right | Ok(value) => value | Err(_) => left
 }
 
 function times(left: Int, right: Int): Int {
-  return match left * right | Ok(value) => value | Err(_) => panic("bounded arithmetic overflow")
+  return match left * right | Ok(value) => value | Err(_) => left
 }

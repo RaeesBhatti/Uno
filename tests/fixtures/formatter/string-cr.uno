@@ -3,6 +3,6 @@ function classify(carriage: String): Int {
 }
 export function main(): Int {
   let carriage = "\u{D}"
-  if (classify(carriage: carriage) != 0) { panic("carriage return changed") }
+  if (classify(carriage: carriage) != 0) { return 1 }
   return 0
 }

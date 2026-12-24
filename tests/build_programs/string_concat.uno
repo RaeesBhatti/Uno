@@ -1,14 +1,18 @@
 // §4.3 String + String concatenation (operator form).
 
-export function main(): Int {
+import "uno:log"
+
+type TestFailure = TestFailure(message: String)
+
+function checks(): Result<Int, TestFailure> {
   let msg = "hello" + " " + "world"
   if (!(msg == "hello world")) {
-    panic("assertion failed")
+    try Err(TestFailure(message: "assertion failed"))
   }
 
   let name = "Uno"
   if (!("hi " + name + "!" == "hi Uno!")) {
-    panic("assertion failed")
+    try Err(TestFailure(message: "assertion failed"))
   }
 
   // Int + yields Result (R-ARITH-RESULT)
@@ -18,8 +22,18 @@ export function main(): Int {
       produce false
     },
   }) {
-    panic("assertion failed")
+    try Err(TestFailure(message: "assertion failed"))
   }
 
-  return 0
+  return Ok(0)
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }

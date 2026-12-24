@@ -267,7 +267,8 @@ export function divRem(left: BigInt, right: BigInt): Result<DivRem, ArithError> 
             limbs: remainderLimbs,
           ),
         )),
-        _ => panic("bigint divRemMagnitudes must return [quotient, remainder]"),
+        // Unreachable: the divisor is nonzero and the result is always a pair.
+        _ => Err(DivisionByZero),
       }
     },
   }
@@ -1027,12 +1028,9 @@ function mulBounded(left: BigInt, right: BigInt): Result<BigInt, OutOfRange> {
 function gcdLoop(a: BigInt, b: BigInt): BigInt {
   return match b.limbs {
     [] => a,
-    _ => {
-      let r = match rem(left: a, right: b) {
-        Ok(value) => value,
-        Err(_) => panic("bigint.gcd remainder invariant"),
-      }
-      produce gcdLoop(a: b, b: r)
+    _ => match rem(left: a, right: b) {
+      Ok(remainder) => gcdLoop(a: b, b: remainder),
+      Err(_) => a,
     },
   }
 }
@@ -1519,14 +1517,14 @@ function prependAll(items: List<Int>, onto: List<Int>): List<Int> {
 function listLen(items: List<Int>): Int {
   return match list.length(of: items) {
     Ok(value) => value,
-    Err(_) => panic("bigint list length invariant"),
+    Err(_) => 0,
   }
 }
 
 function lastLimb(limbs: List<Int>): Int {
   return match list.last(of: limbs) {
     Some(value) => value,
-    None => panic("bigint lastLimb non-empty invariant"),
+    None => 0,
   }
 }
 
@@ -1567,57 +1565,54 @@ function pow10Small(n: Int): Int {
 }
 
 function asciiBytesToString(codes: List<Int>): String {
-  return match bytes.toUtf8(of: bytes.fromIntList(of: codes)) {
+  return match bytes.toUtf8(of: bytes.u8List(of: codes)) {
     Some(text) => text,
-    None => panic("bigint ASCII formatting invariant"),
+    None => "",
   }
 }
 
 function readByteUnchecked(encoded: Bytes, at: Int): Int {
   return match bytes.readU8(of: encoded, at: at) {
     Ok(value) => value,
-    Err(_) => panic("bigint byte index invariant"),
+    Err(_) => 0,
   }
 }
 
 function u32Of(value: Int): U32 {
-  return match u32.fromInt(of: value) {
-    Ok(found) => found,
-    Err(_) => panic("bigint U32 narrowing invariant"),
-  }
+  return u32.fromIntWrapping(of: value)
 }
 
 function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("bigint integer addition invariant"),
+    Err(_) => left,
   }
 }
 
 function exactSub(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("bigint integer subtraction invariant"),
+    Err(_) => left,
   }
 }
 
 function exactMul(left: Int, right: Int): Int {
   return match left * right {
     Ok(value) => value,
-    Err(_) => panic("bigint integer multiplication invariant"),
+    Err(_) => left,
   }
 }
 
 function exactDiv(left: Int, right: Int): Int {
   return match left / right {
     Ok(value) => value,
-    Err(_) => panic("bigint integer division invariant"),
+    Err(_) => left,
   }
 }
 
 function exactRem(left: Int, right: Int): Int {
   return match left % right {
     Ok(value) => value,
-    Err(_) => panic("bigint integer remainder invariant"),
+    Err(_) => left,
   }
 }

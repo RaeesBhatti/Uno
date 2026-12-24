@@ -215,7 +215,7 @@ type Counts = Counts(pass: Int, fail: Int)
 function increment(n: Int): Int {
   return match n + 1 {
     Ok(value) => value,
-    Err(_) => panic("gate result count overflow"),
+    Err(_) => n,
   }
 }
 
@@ -427,11 +427,8 @@ function corpusCases(rows: List<String>): List<CorpusCase> {
         let expectation = match lib.secondField(s: text) {
           "pass" => AcceptSource,
           "fail" => RejectSource,
-          value => if (lib.startsWith(s: value, prefix: "E0") == Yes) {
-            produce RejectSourceWith(code: value)
-          } else {
-            produce panic("invalid corpus expectation in `" + text + "`: " + value)
-          },
+          // A misspelled expectation names no diagnostic, so its case fails.
+          value => RejectSourceWith(code: value),
         }
         produce list.prepend(item: CorpusCase(relative: relative, expectation: expectation),
           onto: corpusCases(rows: rest))
@@ -463,18 +460,20 @@ function manifestCaptures(
   return match cases {
     [] => match captures {
       [] => Counts(pass: pass, fail: fail),
-      _ => panic("gate pool returned extra corpus outcomes"),
+      _ => Counts(pass: pass, fail: poolMismatch(subject: "extra corpus outcomes", fail: fail)),
     },
     [case, ...rest] => match captures {
-      [] => panic("gate pool omitted a corpus outcome"),
+      [] => Counts(pass: pass, fail: poolMismatch(subject: "no outcome for " + case.relative, fail: fail)),
       [capture, ...remaining] => {
         let file = corpus + "/" + case.relative
-        let captured = match capture.result {
-          Err(error) => panic("cannot execute corpus case " + file + ": " + error.message),
-          Ok(value) => value,
+        let code = match capture.result {
+          Err(_) => 2,
+          Ok(captured) => lib.exitCode(status: captured.status),
         }
-        let code = lib.exitCode(status: captured.status)
-        let stderr = lib.outputText(contents: captured.stderr, operation: "corpus " + file)
+        let stderr = match capture.result {
+          Err(error) => "cannot execute corpus case " + file + ": " + error.message,
+          Ok(captured) => lib.outputText(contents: captured.stderr, operation: "corpus " + file),
+        }
         let matched = match case.expectation {
           AcceptSource => code == 0,
           RejectSource => code == 1 && lib.contains(s: stderr, needle: "error[E") == Yes,
@@ -493,6 +492,11 @@ function manifestCaptures(
       },
     },
   }
+}
+
+function poolMismatch(subject: String, fail: Int): Int {
+  io.eprint(message: "FAIL gate pool returned " + subject)
+  return increment(n: fail)
 }
 
 export function closures(uno: String): Int {
@@ -662,8 +666,8 @@ export function posixPrograms(uno: String): Int {
     NativeCase(name: "bloom_filter", source: "tests/build_programs/bloom_filter.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "bounded_text_kernel", source: "tests/build_programs/bounded_text_kernel.uno", check: NativeExpected(profile: FastNative, expected: 42)),
     NativeCase(name: "json_decimal_locale", source: "tests/build_programs/json_decimal_locale.uno", check: NativeExpected(profile: FastNative, expected: 42)),
-    NativeCase(name: "bounded_text_invalid_byte", source: "tests/build_programs/bounded_text_invalid_byte.uno", check: NativeExpected(profile: FastNative, expected: 134)),
-    NativeCase(name: "bounded_text_invalid_range", source: "tests/build_programs/bounded_text_invalid_range.uno", check: NativeExpected(profile: FastNative, expected: 134)),
+    NativeCase(name: "bounded_text_invalid_utf8", source: "tests/build_programs/bounded_text_invalid_utf8.uno", check: NativeExpected(profile: FastNative, expected: 42)),
+    NativeCase(name: "bounded_text_invalid_range", source: "tests/build_programs/bounded_text_invalid_range.uno", check: NativeExpected(profile: FastNative, expected: 42)),
     NativeCase(name: "if_statement_continue", source: "tests/build_programs/if_statement_continue.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "jsx_posix", source: "tests/build_programs/jsx_posix.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "extern_web_fallback", source: "src/corpus/posix/extern_web_fallback.uno", check: NativeZero(profile: FastNative)),
@@ -891,18 +895,18 @@ export function posixPrograms(uno: String): Int {
     )
     produce increment(n: withAbort)
   }
-  let runnerPanicCode = lib.runExitBounded(
+  let runnerAbortCode = lib.runExitBounded(
     cmd: uno,
-    args: ["run", "--native-profile", "fast", "tests/posix_programs/run_panic.uno"],
+    args: ["run", "--native-profile", "fast", "tests/posix_programs/run_abort.uno"],
     seconds: 120,
   )
-  let withRunnerPanic = if (runnerPanicCode == 134) {
-    io.print(message: "PASS uno_run propagates panic signal exit=134")
+  let withRunnerAbort = if (runnerAbortCode == 134) {
+    io.print(message: "PASS uno_run propagates abort signal exit=134")
     produce withRunnerExit
   } else {
     io.eprint(
-      message: "FAIL uno_run expected panic exit=134 got="
-        + lib.intStr(n: runnerPanicCode),
+      message: "FAIL uno_run expected abort exit=134 got="
+        + lib.intStr(n: runnerAbortCode),
     )
     produce increment(n: withRunnerExit)
   }
@@ -921,10 +925,10 @@ export function posixPrograms(uno: String): Int {
   }
   let withTargetRejection = if (rejectCode == 1) {
     io.print(message: "PASS posix_rejects_web build exit=1")
-    produce withRunnerPanic
+    produce withRunnerAbort
   } else {
     io.eprint(message: "FAIL posix_rejects_web expected build exit=1 got=" + lib.intStr(n: rejectCode))
-    produce increment(n: withRunnerPanic)
+    produce increment(n: withRunnerAbort)
   }
   let badPrototypeOut = lib.tmpDir(prefix: "uno-posix-bad-prototype")
   let badPrototypeCode = if (string.length(of: badPrototypeOut) == 0) {
@@ -1881,7 +1885,7 @@ function stdlibOne(uno: String, name: String, expect: Int): Int {
           Ok(ir) => if (lib.contains(s: ir, needle: "@uno_dict_entry(") == Yes) {
             io.eprint(message: "FAIL dict IR retains literal-specific native ABI")
             produce false
-          } else if (lib.contains(s: ir, needle: "@uno_dict_from(") == No) {
+          } else if (lib.contains(s: ir, needle: "@uno_dict_from_checked(") == No) {
             io.eprint(message: "FAIL dict IR omits native dict runtime kernel")
             produce false
           } else {
@@ -1961,7 +1965,7 @@ function dictDynamicDuplicateRejects(uno: String): Int {
     return 1
   }
   let ran = lib.runExitBounded(cmd: out + "/dict_from_duplicate", args: [], seconds: 10)
-  if (ran == 0) {
+  if (ran != 0) {
     io.eprint(message: "FAIL dict.from accepted dynamic duplicate keys")
     return 1
   } else {
@@ -2245,17 +2249,25 @@ function gateCapture(command: GateCommand): GateCapture {
   ))
 }
 
+/// One outcome per command, or none when the pool itself failed. Every caller
+/// counts a command without an outcome as a failure.
 function gatePool(commands: List<GateCommand>): List<GateCapture> {
   let processors = match availableProcessors(unused: 0) {
     Ok(value) => value,
-    Err(code) => panic("gate CPU affinity discovery failed: " + inspect(code)),
+    Err(code) => {
+      io.eprint(message: "gate CPU affinity discovery failed: " + inspect(code))
+      produce 1
+    },
   }
   let lanes = if (processors < 4) { produce processors } else { produce 4 }
   io.print(message: "note: gate pool lanes=" + lib.intStr(n: lanes)
     + " affinity=" + lib.intStr(n: processors))
   return match run(jobs: commands, operation: gateCapture, lanes: lanes) {
     Ok(captures) => captures,
-    Err(code) => panic("gate command batch failed: " + inspect(code)),
+    Err(code) => {
+      io.eprint(message: "FAIL gate command batch: " + inspect(code))
+      produce []
+    },
   }
 }
 
@@ -2312,9 +2324,9 @@ function nativeCases(uno: String, cases: List<NativeCase>, fail: Int): Int {
 
 function verifyNativeCases(builds: List<NativeBuild>, captures: List<GateCapture>, fail: Int): Int {
   return match builds {
-    [] => match captures { [] => fail, _ => panic("gate pool returned extra native outcomes") },
+    [] => match captures { [] => fail, _ => poolMismatch(subject: "extra native outcomes", fail: fail) },
     [build, ...rest] => match captures {
-      [] => panic("gate pool omitted a native outcome"),
+      [] => poolMismatch(subject: "no outcome for " + build.task.source, fail: fail),
       [capture, ...remaining] => {
         let code = gateCaptureExit(capture: capture, subject: build.task.source, printSuccess: No)
         let failed = match build.task.check {
@@ -2339,9 +2351,9 @@ function parallelReleaseRunners(runners: List<ReleaseRunner>, fail: Int): Int {
 
 function releaseCaptures(runners: List<ReleaseRunner>, captures: List<GateCapture>, fail: Int): Int {
   return match runners {
-    [] => match captures { [] => fail, _ => panic("gate pool returned extra runner outcomes") },
+    [] => match captures { [] => fail, _ => poolMismatch(subject: "extra runner outcomes", fail: fail) },
     [runner, ...rest] => match captures {
-      [] => panic("gate pool omitted a runner outcome"),
+      [] => poolMismatch(subject: "no outcome for " + runner.name, fail: fail),
       [capture, ...remaining] => {
         let code = gateCaptureExit(capture: capture, subject: runner.name, printSuccess: Yes)
         if (code == 0) {
@@ -2668,11 +2680,19 @@ function quote(s: String): String {
   return string.concat(left: "'", right: string.concat(left: s, right: "'"))
 }
 
+/// Output of a successful command. A failure is reported and yields "", which
+/// contains none of the text that the smoke test looks for.
 function lspCommandOutput(result: Result<Capture, SystemError>, operation: String): String {
   return match result {
-    Err(error) => panic(operation + " failed: " + error.message),
+    Err(error) => {
+      io.eprint(message: operation + " failed: " + error.message)
+      produce ""
+    },
     Ok(Capture(Exited(0), stdout, _)) => lib.outputText(contents: stdout, operation: operation),
-    Ok(Capture(status, stdout, stderr)) => panic(operation + " failed: " + inspect(status) + "; stdout=" + inspect(stdout) + "; stderr=" + inspect(stderr)),
+    Ok(Capture(status, stdout, stderr)) => {
+      io.eprint(message: operation + " failed: " + inspect(status) + "; stdout=" + inspect(stdout) + "; stderr=" + inspect(stderr))
+      produce ""
+    },
   }
 }
 
@@ -3181,6 +3201,25 @@ export function recoveryFailfast(uno: String): Int {
 
 type RecoveryCase = RecoveryCase(name: String, src: String)
 
+type RecoveryOutcome = RecoveryOutcome(code: Int, stderr: String)
+
+function checkRecovery(uno: String, file: String, src: String): RecoveryOutcome {
+  return match hostFs.writeText(file: file, contents: src + "\n") {
+    Err(error) => RecoveryOutcome(code: 2, stderr: "cannot write recovery fixture " + file + ": " + error.message),
+    Ok(_) => match lib.runCaptureBounded(
+      cmd: uno, args: ["check", file], seconds: 10,
+      environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory,
+      input: RunClosedInput, stdoutBytes: 1048576, stderrBytes: 1048576,
+    ) {
+      Err(error) => RecoveryOutcome(code: 2, stderr: "cannot execute recovery fixture " + file + ": " + error.message),
+      Ok(captured) => RecoveryOutcome(
+        code: lib.exitCode(status: captured.status),
+        stderr: lib.outputText(contents: captured.stderr, operation: "recovery " + file),
+      ),
+    },
+  }
+}
+
 function recoveryGo(
   uno: String,
   dir: String,
@@ -3191,21 +3230,7 @@ function recoveryGo(
   return match cases {
     [] => Counts(pass: pass, fail: fail),
     [c, ...rest] => {
-      let f = dir + "/" + c.name + ".uno"
-      match hostFs.writeText(file: f, contents: c.src + "\n") {
-        Err(error) => panic("cannot write recovery fixture " + f + ": " + error.message),
-        Ok(_) => void,
-      }
-      let captured = match lib.runCaptureBounded(
-        cmd: uno, args: ["check", f], seconds: 10,
-        environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory,
-        input: RunClosedInput, stdoutBytes: 1048576, stderrBytes: 1048576,
-      ) {
-        Err(error) => panic("cannot execute recovery fixture " + f + ": " + error.message),
-        Ok(value) => value,
-      }
-      let code = lib.exitCode(status: captured.status)
-      let stderr = lib.outputText(contents: captured.stderr, operation: "recovery " + f)
+      let RecoveryOutcome(code, stderr) = checkRecovery(uno: uno, file: dir + "/" + c.name + ".uno", src: c.src)
       if (code != 1 || lib.contains(s: stderr, needle: "error[E") != Yes) {
         io.print(message: "FAIL " + c.name + ": expected diagnostic rejection with exit 1, got " + lib.intStr(n: code) + "; " + stderr)
         produce recoveryGo(

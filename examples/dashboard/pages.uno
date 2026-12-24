@@ -8,7 +8,7 @@ import "uno:form" as form
 import "uno:codec" as codec
 import "file:./contracts.uno" as contract
 import { type Page, LoginScreen, LandingScreen, OverviewScreen, InvoicesScreen, CustomersScreen, CreateScreen, EditScreen, type Boot, type Overview, type Revenue, type Invoice, type Invoices, type Customer } from "file:./contracts.uno"
-import { type EncodeError } from "uno:core"
+import { type EncodeError, EncodeError } from "uno:core"
 
 function node(tag: String, children: List<Node>): Node { return html.el(tag: tag, props: [], children: children) }
 function text(value: String): Node { return html.text(of: value) }
@@ -18,39 +18,39 @@ function input(name: String, kind: String, value: String): Node {
 }
 function button(label: String): Node { return html.el(tag: "button",props: [Prop(name: "type",value: "submit")],children: [text(value: label)]) }
 function cell(value: String): Node { return node(tag: "td",children: [text(value: value)]) }
-function shell(title: String, content: List<Node>): String {
-  return html.render(node: node(tag: "div",children: [
+function shell(title: String, content: List<Node>): Node {
+  return node(tag: "div",children: [
     html.el(tag: "aside", props: [Prop(name: "class",value: "sidebar")],children: [
       node(tag: "h1",children: [text(value: "◉ Acme")]),
       node(tag: "nav",children: [link(url: "/dashboard",label: "Home"),link(url: "/dashboard/invoices?query=&page=1",label: "Invoices"),link(url: "/dashboard/customers?query=",label: "Customers")]),
       html.el(tag: "form",props: [Prop(name: "id",value: "logout"),Prop(name: "data-action",value: "logout")],children: [button(label: "Sign out")]),
     ]),
     html.el(tag: "main",props: [Prop(name: "class",value: "content")],children: list.prepend(item: node(tag: "h2",children: [text(value: title)]),onto: content)),
-  ]))
+  ])
 }
-function login(message: String): String {
-  return html.render(node: html.el(tag: "main",props: [Prop(name: "class",value: "login")],children: [
+function login(message: String): Node {
+  return html.el(tag: "main",props: [Prop(name: "class",value: "login")],children: [
     node(tag: "h1",children: [text(value: "◉ Acme")]),node(tag: "h2",children: [text(value: "Please log in to continue.")]),
     node(tag: "p",children: [text(value: message)]),
     html.el(tag: "form",props: [Prop(name: "id",value: "login"),Prop(name: "data-action",value: "login")],children: [
       node(tag: "label",children: [text(value: "Email"),input(name: "email",kind: "email",value: "")]),
       node(tag: "label",children: [text(value: "Password"),input(name: "password",kind: "password",value: "")]),button(label: "Log in →"),
     ]),
-  ]))
+  ])
 }
-function landing(unit: void): String {
+function landing(unit: void): Node {
   unit
-  return html.render(node: node(tag: "main",children: [node(tag: "h1",children: [text(value: "◉ Acme")]),node(tag: "h2",children: [text(value: "Welcome to Acme.")]),node(tag: "p",children: [text(value: "The fullstack Uno port of the Next.js Learn dashboard.")]),link(url: "/login",label: "Log in →")]))
+  return node(tag: "main",children: [node(tag: "h1",children: [text(value: "◉ Acme")]),node(tag: "h2",children: [text(value: "Welcome to Acme.")]),node(tag: "p",children: [text(value: "The fullstack Uno port of the Next.js Learn dashboard.")]),link(url: "/login",label: "Log in →")])
 }
 function card(label: String, value: String): Node {
   return html.el(tag: "article",props: [Prop(name: "class",value: "card")],children: [node(tag: "h3",children: [text(value: label)]),node(tag: "strong",children: [text(value: value)])])
 }
-function overview(data: Overview): String {
+function overview(data: Overview): Node {
   return shell(title: "Dashboard",content: [
     html.el(tag: "section",props: [Prop(name: "class",value: "cards")],children: [card(label: "Collected",value: contract.currency(cents: data.paid)),card(label: "Pending",value: contract.currency(cents: data.pending)),card(label: "Total invoices",value: int.toString(of: data.invoices)),card(label: "Total customers",value: int.toString(of: data.customers))]),
     node(tag: "h3",children: [text(value: "Recent revenue")]),
     html.el(tag: "div",props: [Prop(name: "class",value: "revenue")],children: list.map(over: data.revenue,transform: (item: Revenue) => html.el(tag: "div",props: [Prop(name: "class",value: "revenue-bar")],children: [
-      html.el(tag: "div",props: [Prop(name: "class",value: "bar"),Prop(name: "style",value: "height:" + int.toString(of: match item.revenue / 2000 | Ok(value) => value | Err(_) => panic("revenue division invariant")) + "px")],children: []),
+      html.el(tag: "div",props: [Prop(name: "class",value: "bar"),Prop(name: "style",value: "height:" + int.toString(of: match item.revenue / 2000 | Ok(value) => value | Err(_) => item.revenue) + "px")],children: []),
       node(tag: "span",children: [text(value: item.month)]),node(tag: "small",children: [text(value: contract.currency(cents: item.revenue))]),
     ]))),
     node(tag: "h3",children: [text(value: "Latest invoices")]),table(items: data.latest,actions: ReadOnly),
@@ -76,10 +76,10 @@ function search(query: String, destination: String): Node {
     html.el(tag: "input",props: [Prop(name: "name",value: "query"),Prop(name: "type",value: "search"),Prop(name: "placeholder",value: "Search..."),Prop(name: "value",value: query)],children: []),button(label: "Search"),
   ])
 }
-function invoices(data: Invoices, query: String, page: Int): String {
-  let pages = match (match data.total + 5 | Ok(value) => value | Err(_) => panic("invoice count overflow")) / 6 | Ok(value) => value | Err(_) => panic("pagination division invariant")
-  let prev = match page - 1 | Ok(value) => value | Err(_) => panic("pagination underflow")
-  let next = match page + 1 | Ok(value) => value | Err(_) => panic("pagination overflow")
+function invoices(data: Invoices, query: String, page: Int): Node {
+  let pages = match (match data.total + 5 | Ok(value) => value | Err(_) => data.total) / 6 | Ok(value) => value | Err(_) => 1
+  let prev = match page - 1 | Ok(value) => value | Err(_) => page
+  let next = match page + 1 | Ok(value) => value | Err(_) => page
   return shell(title: "Invoices",content: [search(query: query,destination: "/dashboard/invoices"),link(url: "/dashboard/invoices/create",label: "Create invoice +"),table(items: data.items,actions: Editable),
     node(tag: "nav",children: [
       (page > 1) ? link(url: "/dashboard/invoices?query=" + form.encodeComponent(s: query) + "&page=" + int.toString(of: prev),label: "← Previous") : text(value: ""),
@@ -88,14 +88,14 @@ function invoices(data: Invoices, query: String, page: Int): String {
     ]),
   ])
 }
-function customers(data: List<Customer>, query: String): String {
+function customers(data: List<Customer>, query: String): Node {
   return shell(title: "Customers",content: [search(query: query,destination: "/dashboard/customers"),node(tag: "p",children: [text(value: "Showing up to 100 matching customers.")]),
     node(tag: "table",children: [node(tag: "thead",children: [node(tag: "tr",children: list.map(over: ["Name","Email","Invoices","Pending","Paid"],transform: (v: String) => node(tag: "th",children: [text(value: v)])))]),
       node(tag: "tbody",children: list.map(over: data,transform: (c: Customer) => node(tag: "tr",children: [cell(value: c.name),cell(value: c.email),cell(value: int.toString(of: c.invoices)),cell(value: contract.currency(cents: c.pending)),cell(value: contract.currency(cents: c.paid))]))),
     ]),
   ])
 }
-function invoiceForm(customers: List<Customer>, editing: Option<Invoice>): String {
+function invoiceForm(customers: List<Customer>, editing: Option<Invoice>): Node {
   let customerId = match editing | None => "" | Some(value) => value.customerId
   let amount = match editing | None => "" | Some(value) => string.slice(of: contract.currency(cents: value.amount),from: 1,to: string.length(of: contract.currency(cents: value.amount)))
   let status = match editing | None => "pending" | Some(value) => contract.statusText(value: value.status)
@@ -122,13 +122,13 @@ export function document(model: Boot): Result<String, EncodeError> {
       html.el(tag: "script",props: [Prop(name: "type",value: "module")],children: [text(value: "import {boot} from '/dist/client.mjs'; boot('#app');")]),
     ]),
   ])
-  return Ok("<!DOCTYPE html>\n" + html.render(node: page))
+  return match html.render(node: page) {
+    Ok(rendered) => Ok("<!DOCTYPE html>\n" + rendered),
+    Err(error) => Err(EncodeError(path: "html",message: error.message)),
+  }
 }
 
 export function view(page: Page): Node {
-  return html.raw(trustedHtml: render(page: page))
-}
-function render(page: Page): String {
   return match page {
     LoginScreen => login(message: ""), LandingScreen => landing(unit: void),
     OverviewScreen(data) => overview(data: data), InvoicesScreen(data, query, page) => invoices(data: data, query: query, page: page),

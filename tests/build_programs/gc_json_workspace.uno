@@ -6,63 +6,79 @@ import { type =BoundedBuilder } from "uno:text/bounded"
 import "uno:int"
 import "uno:string"
 import "posix:env" as env
+import "uno:log"
 
-export function main(): Int {
+type TestFailure = TestFailure(message: String)
+
+function checks(): Result<Int, TestFailure> {
   let source = match env.args(unused: 0) {
     [_, provided] => provided,
-    _ => jsonArray(index: 0, remaining: 300),
+    _ => try jsonArray(index: 0, remaining: 300),
   }
-  return match json.parse(source: source) {
+  return Ok(match json.parse(source: source) {
     Err(_) => 2,
     Ok(value) => match json.stringify(value: value) {
       Err(_) => 3,
       Ok(encoded) => if (encoded == source) { produce 0 } else { produce 4 },
     },
+  })
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
   }
 }
 
-function jsonArray(index: Int, remaining: Int): String {
+function jsonArray(index: Int, remaining: Int): Result<String, TestFailure> {
   let =start = boundedText.create(maxBytes: 65536)
   return jsonArrayGo(
     index: index,
     remaining: remaining,
-    builder: append(builder: start, text: "["),
+    builder: try append(builder: start, text: "["),
   )
 }
 
-function append(builder: =BoundedBuilder, text: String): =BoundedBuilder {
-  return match boundedText.appendSlice(
+function append(builder: =BoundedBuilder, text: String): Result<=BoundedBuilder, TestFailure> {
+  return Ok(match boundedText.appendSlice(
     builder: builder,
     source: text,
     from: 0,
     to: string.utf8ByteLength(of: text),
   ) {
     Ok(=next) => next,
-    Err(_) => panic("gc workspace fixture output bound exceeded"),
-  }
+    Err(_) => try Err(TestFailure(message: "gc workspace fixture output bound exceeded")),
+  })
 }
 
 function jsonArrayGo(
   index: Int,
   remaining: Int,
   builder: =BoundedBuilder,
-): String {
+): Result<String, TestFailure> {
   if (remaining == 0) {
-    return boundedText.finish(builder: append(builder: builder, text: "]"))
+    return match boundedText.finish(builder: try append(builder: builder, text: "]")) {
+      Ok(text) => Ok(text),
+      Err(_) => Err(TestFailure(message: "gc workspace fixture is not UTF-8")),
+    }
   }
   let separator = if (index == 0) { produce "" } else { produce "," }
   let entry = "\"" + int.toString(of: index)
     + "-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\""
   let nextIndex = match index + 1 {
     Ok(value) => value,
-    Err(_) => panic("gc workspace fixture index overflow"),
+    Err(_) => index,
   }
   let nextRemaining = match remaining - 1 {
     Ok(value) => value,
-    Err(_) => panic("gc workspace fixture count underflow"),
+    Err(_) => remaining,
   }
-  let =withSeparator = append(builder: builder, text: separator)
-  let =withEntry = append(builder: withSeparator, text: entry)
+  let =withSeparator = try append(builder: builder, text: separator)
+  let =withEntry = try append(builder: withSeparator, text: entry)
   return jsonArrayGo(
     index: nextIndex,
     remaining: nextRemaining,

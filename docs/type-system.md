@@ -148,7 +148,7 @@ function panel(title: String, visibility: Visibility): Node { … }
 | Type | Role |
 |------|------|
 | `String` | Text. Default length/ops count Unicode **code points**; expose UTF-16 length for FFI when required. |
-| `Never` | No value (panic, `return`, the propagating arm of `try`). Not a runtime scalar. **Uninhabited**, not unit. Nameable only as the return annotation of a diverging function or extern function (E0311 elsewhere). |
+| `Never` | No value (`return`, the propagating arm of `try`, a call that never returns such as `process.exit`). Not a runtime scalar. **Uninhabited**, not unit. Nameable only as the return annotation of a diverging function or extern function (E0311 elsewhere). |
 
 | `void` | Nothing to report. Its only value is written `void`. With `Never`, the only type a statement may drop (E0423). |
 
@@ -287,8 +287,8 @@ Literals outside the safe integer range are a **compile error**.
 
 - **`Float`:** IEEE arithmetic (`+`, `-`, `*`, `/`, …).
 - **`Int` / `UInt`:** integer arithmetic; division truncates toward zero.
-  Overflow of the safe-integer range and division by zero are not silent —
-  they panic or return `Result` per the op (std offers checked forms).
+  Overflow of the safe-integer range and division by zero are not silent:
+  every operator returns `Result<Int, ArithError>`.
 - **Bitwise ops** are not defined on bare `Int` / `UInt` / `Float`. Convert to
   `U32` / `I32` (or use `Bytes`) first.
 - Operators do not cross abstract-type walls (§9).

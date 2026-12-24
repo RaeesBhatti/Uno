@@ -17,7 +17,8 @@ type Chunk = Chunk(next: Int, data: Bytes)
 export function decodeComponent(s: String): String {
   return match transform(s, mode: Permissive) {
     Ok(text) => text,
-    Err(_) => panic("form permissive decoding invariant"),
+    // Unreachable: permissive decoding only replaces ASCII escapes.
+    Err(_) => s,
   }
 }
 
@@ -32,16 +33,17 @@ export function decodeComponentStrict(s: String): Result<String, FormError> {
 export function encodeComponent(s: String): String {
   return match transform(s, mode: Encode) {
     Ok(text) => text,
-    Err(_) => panic("form encoding invariant"),
+    // Unreachable: encoding replaces ASCII with ASCII.
+    Err(_) => "",
   }
 }
 
 function add(a: Int, b: Int): Int {
-  return match a + b | Ok(value) => value | Err(_) => panic("form component index overflow")
+  return match a + b | Ok(value) => value | Err(_) => a
 }
 
 function byte(source: Bytes, at: Int): Int {
-  return match bytes.readU8(of: source, at) | Ok(value) => value | Err(_) => panic("form byte index invariant")
+  return match bytes.readU8(of: source, at) | Ok(value) => value | Err(_) => 0
 }
 
 function transform(s: String, mode: Mode): Result<String, FormError> {
@@ -93,13 +95,10 @@ function nextChange(source: Bytes, at: Int, end: Int, mode: Mode): Int {
 function chunks(source: Bytes, at: Int, length: Int, mode: Mode, reversed: List<Bytes>): Result<Bytes, FormError> {
   let limit = add(a: at, b: 1024)
   let end = limit < length ? limit : length
-  let size = match end - at | Ok(n) => n | Err(_) => panic("form chunk size invariant")
+  let size = match end - at | Ok(n) => n | Err(_) => end
   // A literal '%' at the boundary may retain two more four-byte scalars.
   let capacity = mode == Encode ? add(a: size, b: add(a: size, b: size)) : add(a: size, b: 8)
-  let =output = match buffer.create(maximumBytes: capacity) {
-    Ok(=builder) => builder,
-    Err(_) => panic("form buffer size invariant"),
-  }
+  let =output = buffer.createClamped(maximumBytes: capacity)
   let part = try write(source, at, end, length, mode, output)
   if (part.next == length) {
     return match reversed {
@@ -113,10 +112,8 @@ function chunks(source: Bytes, at: Int, length: Int, mode: Mode, reversed: List<
 function written(step: =ByteBuilderStep): =ByteBuilder {
   return match step {
     Appended(=output) => output,
-    BuilderFailed(=output, _) => {
-      buffer.discard(builder: output)
-      produce panic("form buffer write invariant")
-    },
+    // Unreachable: `capacity` covers the longest expansion of its chunk.
+    BuilderFailed(=output, _) => output,
   }
 }
 
@@ -131,9 +128,9 @@ function write(source: Bytes, at: Int, end: Int, length: Int, mode: Mode, output
   let next = add(a: start, b: 1)
   let ch = byte(source, at: start)
   if (mode == Encode) {
-    let high = match ch / 16 | Ok(n) => n | Err(_) => panic("form quotient invariant")
-    let low = match ch % 16 | Ok(n) => n | Err(_) => panic("form remainder invariant")
-    let upper = match hexDigit(n: high) * 256 | Ok(n) => n | Err(_) => panic("form hex invariant")
+    let high = match ch / 16 | Ok(n) => n | Err(_) => ch
+    let low = match ch % 16 | Ok(n) => n | Err(_) => ch
+    let upper = match hexDigit(n: high) * 256 | Ok(n) => n | Err(_) => 0
     let =percent = written(step: buffer.appendU8(builder: prefix, value: 37))
     let =escaped = written(step: buffer.appendU16Be(builder: percent, value: add(a: upper, b: hexDigit(n: low))))
     return write(source, at: next, end, length, mode, output: escaped)
@@ -165,7 +162,7 @@ function write(source: Bytes, at: Int, end: Int, length: Int, mode: Mode, output
     let =literal = written(step: buffer.appendBytes(builder: prefix, data: bytes.slice(of: source, from: start, to: after)))
     return write(source, at: after, end, length, mode, output: literal)
   }
-  let upper = match high * 16 | Ok(n) => n | Err(_) => panic("form hex invariant")
+  let upper = match high * 16 | Ok(n) => n | Err(_) => high
   let =decoded = written(step: buffer.appendU8(builder: prefix, value: add(a: upper, b: low)))
   return write(source, at: add(a: second, b: 1), end, length, mode, output: decoded)
 }

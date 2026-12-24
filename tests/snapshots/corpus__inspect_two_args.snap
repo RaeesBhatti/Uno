@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0025]: `inspect` requires exactly one operand, found more
+  --> inspect_two_args.uno:1:18
+   let v = inspect(a, b)
+                    ^

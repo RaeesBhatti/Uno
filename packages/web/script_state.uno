@@ -5,6 +5,7 @@
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
 import "uno:string" as string
+import "uno:u8" as u8
 import "uno:text/builder" as textBuilder
 import { type =Builder, Appended, LimitExceeded } from "uno:text/builder"
 import { type EncodeError, EncodeError, type DecodeError, DecodeError } from "uno:core"
@@ -42,7 +43,10 @@ export function encode(of: String): Result<String, EncodeError> {
 
 function encodeRest(input: Bytes, at: Int, end: Int, builder: =Builder): Result<String, EncodeError> {
   if (at == end) {
-    return Ok(textBuilder.finish(builder: builder))
+    return match textBuilder.finish(builder: builder) {
+      Ok(text) => Ok(text),
+      Err(_) => Err(EncodeError(path: "script-state", message: "script state is not UTF-8")),
+    }
   }
   let byte = byteAt(input: input, at: at)
   let =appended = if (byte == 60) {
@@ -54,7 +58,7 @@ function encodeRest(input: Bytes, at: Int, end: Int, builder: =Builder): Result<
   } else if (byte == 13) {
     produce textBuilder.appendSlice(builder: builder, source: "%0d", from: 0, to: 3)
   } else {
-    produce textBuilder.appendByte(builder: builder, byte: byte)
+    produce textBuilder.appendByte(builder: builder, byte: u8.fromIntWrapping(of: byte))
   }
   return match appended {
     LimitExceeded(=owner) => {
@@ -90,7 +94,10 @@ export function decode(of: String): Result<String, DecodeError> {
 
 function decodeRest(input: Bytes, at: Int, end: Int, builder: =Builder): Result<String, DecodeError> {
   if (at == end) {
-    return Ok(textBuilder.finish(builder: builder))
+    return match textBuilder.finish(builder: builder) {
+      Ok(text) => Ok(text),
+      Err(_) => Err(DecodeError(path: "script-state", message: "script state is not UTF-8")),
+    }
   }
   let byte = byteAt(input: input, at: at)
   if (byte == 60 || byte == 0 || byte == 13) {
@@ -99,7 +106,7 @@ function decodeRest(input: Bytes, at: Int, end: Int, builder: =Builder): Result<
   }
   let remaining = match end - at {
     Ok(value) => value,
-    Err(_) => panic("script state scan offset invariant"),
+    Err(_) => end,
   }
   if (byte == 37 && remaining < 3) {
     textBuilder.discard(builder: builder)
@@ -127,7 +134,7 @@ function decodeRest(input: Bytes, at: Int, end: Int, builder: =Builder): Result<
       textBuilder.discard(builder: builder)
       produce Err(error)
     },
-    Ok(value) => match textBuilder.appendByte(builder: builder, byte: value) {
+    Ok(value) => match textBuilder.appendByte(builder: builder, byte: u8.fromIntWrapping(of: value)) {
       LimitExceeded(=owner) => {
         textBuilder.discard(builder: owner)
         produce Err(DecodeError(path: "script-state", message: "script state exceeds derived output bound"))
@@ -145,13 +152,13 @@ function decodeRest(input: Bytes, at: Int, end: Int, builder: =Builder): Result<
 function byteAt(input: Bytes, at: Int): Int {
   return match bytes.readU8(of: input, at: at) {
     Ok(value) => value,
-    Err(_) => panic("script state byte offset invariant"),
+    Err(_) => 0,
   }
 }
 
 function advance(of: Int, by: Int): Int {
   return match of + by {
     Ok(value) => value,
-    Err(_) => panic("script state byte offset overflow"),
+    Err(_) => of,
   }
 }

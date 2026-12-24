@@ -1,5 +1,13 @@
 import "uno:identity" as identity
 import { type Identity, SameIdentity, DifferentIdentity } from "uno:identity"
+import "posix:process"
+import "posix:io"
+
+/// Report a failed expectation and end the test program with status 1.
+function fail(message: String): Never {
+  io.eprint(message: message)
+  return process.exit(code: 1)
+}
 
 extern "./counter.h" for posix {
   function "uno_probe_tick" as tick(label: Int): Int
@@ -17,7 +25,7 @@ type Token = Token(identity: Identity, text: String)
 
 function createToken(): Token {
   if (tick(label: 40) < 0) {
-    return panic("module initializer probe failed")
+    return fail(message: "module initializer probe failed")
   }
   return Token(identity: identity.fresh(), text: "shared process root")
 }

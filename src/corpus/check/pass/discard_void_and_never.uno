@@ -1,6 +1,7 @@
 // R-NO-DISCARD: `void` and `Never` are the only discardable types, in every
 // statement position.
 import "uno:log" as log
+import "posix:process" as process
 
 type Outcome = Done | Pending
 
@@ -21,7 +22,8 @@ function require(readiness: Readiness): Result<void, Failure> {
 }
 
 function stop(reason: String): Never {
-  return panic(reason)
+  log.error(message: reason)
+  return process.exit(code: 1)
 }
 
 function observe(outcome: Outcome, readiness: Readiness): void {

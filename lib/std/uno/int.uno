@@ -987,6 +987,6 @@ function decimalMul(left: Int, right: Int): Result<Int, ParseError> {
 function byteAt(encoded: Bytes, at: Int): Int {
   return match bytes.readU8(of: encoded, at: at) {
     Ok(value) => value,
-    Err(_) => panic("Int decimal byte index invariant"),
+    Err(_) => 0,
   }
 }

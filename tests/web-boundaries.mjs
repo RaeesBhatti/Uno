@@ -273,10 +273,11 @@ test("structural keys follow eq, separate constructors from fields, and reject i
   assert.equal(runtime.eq(Uint8Array.of(1), runtime.record({ 0: 1 })), false);
   assert.equal(runtime.eq(runtime.record({ 0: 1 }), Uint8Array.of(1)), false);
   assert.equal(runtime.eq(Uint8Array.of(), runtime.record({})), false);
-  const byteDict = Dict.from(runtime.list([Dict.Entry(Uint8Array.of(7), "v")]));
+  const byteDict = Dict.literal([[Uint8Array.of(7), "v"]]);
   assert.equal(runtime.isSome(Dict.get(byteDict, new Uint8Array(new Uint8Array([0, 7]).buffer, 1, 1))), true);
   assert.equal(runtime.isNone(Dict.get(byteDict, runtime.record({ 0: 7 }))), true);
-  assert.throws(() => Dict.from(runtime.list([Dict.Entry(Uint8Array.of(7), 1), Dict.Entry(Uint8Array.of(7), 2)])), /duplicate key/);
+  const repeated = Dict.from(runtime.list([Dict.Entry(Uint8Array.of(7), 1), Dict.Entry(Uint8Array.of(7), 2)]));
+  assert.equal(runtime.isErr(repeated) && runtime.ctorName(repeated.value), "DuplicateKey");
 
   const cyclic = {};
   cyclic.self = cyclic;

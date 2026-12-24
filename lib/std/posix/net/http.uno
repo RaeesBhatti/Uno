@@ -3058,7 +3058,7 @@ type ChunkLine =
 
 function chunkLine(buffer: Bytes): ChunkLine {
   return match bytes.indexOf(
-    in: buffer, needle: bytes.fromIntList(of: [13, 10]), from: 0,
+    in: buffer, needle: bytes.u8List(of: [13, 10]), from: 0,
   ) {
     None => ChunkLineNeeded,
     Some(end) => if (end > 8192) {
@@ -3120,7 +3120,7 @@ function parseChunkSize(
 /// A trailer field line: a non-empty RFC 9110 token name, ':', and a value of
 /// HTAB, visible ASCII, SP or obs-text. 1 when valid, otherwise 0.
 function validTrailerLine(line: Bytes): Int {
-  return match bytes.indexOf(in: line, needle: bytes.fromIntList(of: [58]), from: 0) {
+  return match bytes.indexOf(in: line, needle: bytes.u8(of: 58), from: 0) {
     None | Some(0) => 0,
     Some(colon) => if (tokenBytes(line: line, at: 0, end: colon) == 1) {
       produce match colon + 1 {
@@ -3187,7 +3187,7 @@ function failTransfer(
       contents: failure,
       progress: ResponsePending,
       after: FailTransferOutput(error: error),
-      timeout: transferFailureTimeout(unused: 0),
+      timeout: net.waitTimeoutClamped(milliseconds: 30000),
     )
   } else {
     produce finishTransferFailure(
@@ -3264,14 +3264,6 @@ function closeTransferChannels(
     reactor: afterBody, channel: eventChannel,
   ) {
     RegistrationClosed(=next) | RegistrationCloseFailed(=next, _) => next,
-  }
-}
-
-function transferFailureTimeout(unused: Int): WaitTimeout {
-  let milliseconds = if (unused == 0) { produce 30000 } else { produce 30000 }
-  return match net.waitTimeout(milliseconds: milliseconds) {
-    Ok(timeout) => timeout,
-    Err(_) => panic("transfer failure timeout invariant"),
   }
 }
 
@@ -3742,7 +3734,7 @@ function queueWrite(
 function bodyPosition(head: Bytes, offset: Int): Int {
   return match offset - bytes.length(of: head) {
     Ok(position) => position,
-    Err(_) => panic("HTTP write offset underflow"),
+    Err(_) => offset,
   }
 }
 

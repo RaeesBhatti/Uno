@@ -2,26 +2,42 @@
 import "uno:html" as html
 import "posix:env" as env
 import "posix:io" as io
+import "uno:log"
 
-function required(name: String): String {
-  return match env.get(name: name) {
+type TestFailure = TestFailure(message: String)
+
+function required(name: String): Result<String, TestFailure> {
+  return Ok(match env.get(name: name) {
     Some(value) => value,
-    None => panic("missing HTML fixture input: " + name),
-  }
+    None => try Err(TestFailure(message: "missing HTML fixture input: " + name)),
+  })
 }
 
-export function main(): Int {
-  let tag = required(name: "UNO_HTML_TAG")
-  let attribute = required(name: "UNO_HTML_ATTRIBUTE")
-  let body = required(name: "UNO_HTML_BODY")
-  let markup = required(name: "UNO_HTML_RAW")
-  let rendered = html.render(node: html.frag(children: [
+function checks(): Result<Int, TestFailure> {
+  let tag = try required(name: "UNO_HTML_TAG")
+  let attribute = try required(name: "UNO_HTML_ATTRIBUTE")
+  let body = try required(name: "UNO_HTML_BODY")
+  let markup = try required(name: "UNO_HTML_RAW")
+  let rendered = try match html.render(node: html.frag(children: [
     html.el(tag: tag, props: [html.prop(name: attribute, value: "<&\"'")], children: if (body == "") { produce [] } else { produce [html.text(of: body)] }),
     html.text(of: "<&"),
     html.raw(trustedHtml: markup),
-  ]))
-  return match io.write(message: rendered) {
+  ])) {
+    Ok(text) => Ok(text),
+    Err(error) => Err(TestFailure(message: error.message)),
+  }
+  return Ok(match io.write(message: rendered) {
     Ok(_) => 0,
-    Err(error) => panic("HTML fixture output failed: " + error.message),
+    Err(error) => try Err(TestFailure(message: "HTML fixture output failed: " + error.message)),
+  })
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
   }
 }

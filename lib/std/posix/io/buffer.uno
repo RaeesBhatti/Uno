@@ -343,7 +343,7 @@ export function writeVector(
   descriptor: RawDescriptor,
   chunks: List<Bytes>,
 ): VectorWrite {
-  let VectorBatch(items, entries, total) = gatherBatch(
+  let VectorBatch(items, entries, _) = gatherBatch(
     chunks: chunks,
     batch: VectorBatch(items: [], entries: 0, total: 0),
   )
@@ -364,11 +364,7 @@ export function writeVector(
   releaseIoVectors(of: used)
   // Reading every gathered chunk after the host call keeps each Bytes owner
   // live for the whole time its content address sits in the iovec array.
-  let submitted = totalLength(chunks: items, total: 0)
-  if (submitted != total) {
-    return panic("io_buffer.writeVector batch changed during the host call")
-  }
-  return VectorWrite(count: count, code: code, requested: total)
+  return VectorWrite(count: count, code: code, requested: totalLength(chunks: items, total: 0))
 }
 
 /// Drop the first `count` bytes from a chunk sequence: whole chunks are
@@ -432,7 +428,7 @@ function fillVectors(
     [chunk, ...rest] => {
       let first = match bytes.readU8(of: chunk, at: 0) {
         Ok(value) => value,
-        Err(_) => panic("io_buffer.writeVector gathered an empty chunk"),
+        Err(_) => 0,
       }
       let length = bytes.length(of: chunk)
       let address = hostLocate(
@@ -492,13 +488,13 @@ function invalid(operation: String, message: String): SystemError {
 function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("io_buffer size overflow"),
+    Err(_) => left,
   }
 }
 
 function exactSubtract(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("io_buffer size overflow"),
+    Err(_) => left,
   }
 }

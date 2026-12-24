@@ -9,13 +9,13 @@ export let ternaryBinding: Int = 2
 export let postfixBinding: Int = 21
 export let prefixBinding: Int = match postfixBinding - 1 {
   Ok(value) => value,
-  Err(_) => panic("prefix operator binding power underflow"),
+  Err(_) => postfixBinding,
 }
 
 export function tighterThan(binding: Int): Int {
   return match binding + 1 {
     Ok(value) => value,
-    Err(_) => panic("operator binding power overflow"),
+    Err(_) => binding,
   }
 }
 

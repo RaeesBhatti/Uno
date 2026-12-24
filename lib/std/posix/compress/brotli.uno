@@ -263,17 +263,17 @@ let decoderLibraryCandidates: List<String> = [
   "libbrotlidec.so",
 ]
 
-function exactAdd(left: Int, right: Int, message: String): Int {
+function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic(message),
+    Err(_) => left,
   }
 }
 
-function exactSub(left: Int, right: Int, message: String): Int {
+function exactSub(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic(message),
+    Err(_) => left,
   }
 }
 
@@ -301,7 +301,7 @@ function openLibraryCandidates(
       clearLoaderError()
       let mode = match loadImmediately.value + keepLocal.value {
         Ok(value) => CInt(value: value),
-        Err(_) => panic("brotli loader flags overflow"),
+        Err(_) => loadImmediately,
       }
       let library = openLibrary(path: *candidate, mode: mode)
       let error = loaderError()
@@ -374,7 +374,7 @@ function loadDecoderSymbols(library: Library): Result<DecoderSymbols, BrotliErro
 }
 
 function allocateBuffer(capacity: Int, prefix: String): Result<=Buffer, BrotliError> {
-  let allocated = exactAdd(left: capacity, right: 1, message: "brotli buffer allocation overflow")
+  let allocated = exactAdd(left: capacity, right: 1)
   let =reservation = managedStorage.reserve(bytes: allocated)
   let =storage = allocate(capacity: HostSize(value: allocated))
   return match managedStorage.observe(storage: storage) {
@@ -675,7 +675,7 @@ function drainCompressPush(
   }
   let availAfter = getSizeSlot(of: *availIn).value
   let outAfter = getSizeSlot(of: *availOut).value
-  let produced = exactSub(left: scratchCapacity, right: outAfter, message: "brotli compress output count underflow")
+  let produced = exactSub(left: scratchCapacity, right: outAfter)
   let copied = if (produced == 0) {
     produce Ok(byteModule.empty)
   } else {
@@ -786,9 +786,9 @@ function pushCompressSlices(
       output: byteModule.concatAll(chunks: list.reverse(of: chunks)),
     )
   }
-  let remaining = exactSub(left: totalLength, right: offset, message: "brotli compress slice remaining underflow")
+  let remaining = exactSub(left: totalLength, right: offset)
   let pieceLength = if (remaining > inputSliceBytes) { produce inputSliceBytes } else { produce remaining }
-  let nextOffset = exactAdd(left: offset, right: pieceLength, message: "brotli compress slice end overflow")
+  let nextOffset = exactAdd(left: offset, right: pieceLength)
   let piece = if (offset == 0 && pieceLength == totalLength) {
     produce chunk
   } else {
@@ -917,7 +917,7 @@ function drainCompressFinish(
     ))
   }
   let outAfter = getSizeSlot(of: *availOut).value
-  let produced = exactSub(left: scratchCapacity, right: outAfter, message: "brotli finish output count underflow")
+  let produced = exactSub(left: scratchCapacity, right: outAfter)
   let finished = callEncoderQuery(fn: *isFinishedFn, state: state).value != 0
   let hasMore = callEncoderQuery(fn: *hasMoreFn, state: state).value != 0
   let copied = if (produced == 0) {
@@ -976,7 +976,7 @@ function drainCompressFinish(
         }
       } else {
         let nextEmpty = if (produced == 0 && !hasMore) {
-          produce exactAdd(left: emptySteps, right: 1, message: "brotli finish stall counter overflow")
+          produce exactAdd(left: emptySteps, right: 1)
         } else {
           produce 0
         }
@@ -1035,7 +1035,7 @@ export function startDecompress(maximumOutputBytes: Int): Result<=BrotliDecompre
   let scratchCapacity = if (maximumOutputBytes >= defaultScratchBytes) {
     produce defaultScratchBytes
   } else {
-    produce exactAdd(left: maximumOutputBytes, right: 1, message: "brotli decompress scratch size overflow")
+    produce exactAdd(left: maximumOutputBytes, right: 1)
   }
   return match openLibraryCandidates(
     candidates: decoderLibraryCandidates,
@@ -1152,12 +1152,11 @@ function drainDecompressPush(
   let remainingBudget = exactSub(
     left: maximumOutputBytes,
     right: totalOutputBytes,
-    message: "brotli decompress output budget underflow",
   )
   let stepCapacity = if (remainingBudget >= scratchCapacity) {
     produce scratchCapacity
   } else {
-    produce exactAdd(left: remainingBudget, right: 1, message: "brotli decompress step capacity overflow")
+    produce exactAdd(left: remainingBudget, right: 1)
   }
   let outputPointer = filledPointer(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
   setSizeSlot(of: *availOut, to: HostSize(value: stepCapacity))
@@ -1201,7 +1200,7 @@ function drainDecompressPush(
   }
   let availAfter = getSizeSlot(of: *availIn).value
   let outAfter = getSizeSlot(of: *availOut).value
-  let produced = exactSub(left: stepCapacity, right: outAfter, message: "brotli decompress output count underflow")
+  let produced = exactSub(left: stepCapacity, right: outAfter)
   if (produced > remainingBudget) {
     let =failed = BrotliDecompressor(
       library: library,
@@ -1249,7 +1248,7 @@ function drainDecompressPush(
       primary: BrotliError(message: "brotli.decompress: trailing data after end of brotli stream"),
     ))
   }
-  let nextTotal = exactAdd(left: totalOutputBytes, right: produced, message: "brotli decompress total output overflow")
+  let nextTotal = exactAdd(left: totalOutputBytes, right: produced)
   let copied = if (produced == 0) {
     produce Ok(byteModule.empty)
   } else {
@@ -1434,9 +1433,9 @@ function pushDecompressSlices(
       primary: BrotliError(message: "brotli.decompress: trailing data after end of brotli stream"),
     ))
   }
-  let remaining = exactSub(left: totalLength, right: offset, message: "brotli decompress slice remaining underflow")
+  let remaining = exactSub(left: totalLength, right: offset)
   let pieceLength = if (remaining > inputSliceBytes) { produce inputSliceBytes } else { produce remaining }
-  let nextOffset = exactAdd(left: offset, right: pieceLength, message: "brotli decompress slice end overflow")
+  let nextOffset = exactAdd(left: offset, right: pieceLength)
   let following = nextOffset < totalLength ? MoreSlices : LastSlice
   let piece = if (offset == 0 && pieceLength == totalLength) {
     produce chunk

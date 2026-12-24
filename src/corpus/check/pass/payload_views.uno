@@ -1,3 +1,7 @@
+import "uno:log"
+
+type TestFailure = TestFailure(message: String)
+
 export type Wrap = Wrap(value: Option<Int>)
 export type Envelope = Envelope(wrapped: Wrap)
 export function conjunction(value: Option<Int>): Int {
@@ -34,14 +38,24 @@ export function closure(value: Option<Int>): Int {
   }
   return 0
 }
+function checks(): Result<Int, TestFailure> {
+  if (conjunction(value: Some(7)) != 7 || conjunction(value: None) != 0) { try Err(TestFailure(message: "conjunction payload")) }
+  if (disjunction(value: Some(8)) != 8 || disjunction(value: None) != 0) { try Err(TestFailure(message: "disjunction payload")) }
+  if (nested(value: Some(Some(9))) != 9 || nested(value: Some(None)) != 0) { try Err(TestFailure(message: "nested payload")) }
+  if (fields(envelope: Envelope(wrapped: Wrap(value: Some(10)))) != 10 || fields(envelope: Envelope(wrapped: Wrap(value: None))) != 0) { try Err(TestFailure(message: "field path payload")) }
+  if (ternary(value: Some(11)) != 11 || ternary(value: None) != 0) { try Err(TestFailure(message: "ternary payload")) }
+  if (produced(value: Some(12)) != 12 || produced(value: None) != 0) { try Err(TestFailure(message: "produce payload")) }
+  if (result(value: Ok(13)) != 13 || result(value: Err("absent")) != 0) { try Err(TestFailure(message: "match payload")) }
+  if (closure(value: Some(14)) != 15 || closure(value: None) != 0) { try Err(TestFailure(message: "captured payload")) }
+  return Ok(0)
+}
+
 export function main(): Int {
-  if (conjunction(value: Some(7)) != 7 || conjunction(value: None) != 0) { panic("conjunction payload") }
-  if (disjunction(value: Some(8)) != 8 || disjunction(value: None) != 0) { panic("disjunction payload") }
-  if (nested(value: Some(Some(9))) != 9 || nested(value: Some(None)) != 0) { panic("nested payload") }
-  if (fields(envelope: Envelope(wrapped: Wrap(value: Some(10)))) != 10 || fields(envelope: Envelope(wrapped: Wrap(value: None))) != 0) { panic("field path payload") }
-  if (ternary(value: Some(11)) != 11 || ternary(value: None) != 0) { panic("ternary payload") }
-  if (produced(value: Some(12)) != 12 || produced(value: None) != 0) { panic("produce payload") }
-  if (result(value: Ok(13)) != 13 || result(value: Err("absent")) != 0) { panic("match payload") }
-  if (closure(value: Some(14)) != 15 || closure(value: None) != 0) { panic("captured payload") }
-  return 0
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }

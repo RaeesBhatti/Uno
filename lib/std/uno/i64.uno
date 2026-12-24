@@ -44,14 +44,14 @@ export function fromInt(of: Int): I64 {
   if (of >= 0) {
     let bits = match u64.fromInt(of: of) {
       Ok(value) => value,
-      Err(_) => panic("i64.fromInt non-negative invariant"),
+      Err(_) => u64.zero,
     }
     return fromU64Bits(of: bits)
   }
   let magnitude = exactSub(left: 0, right: of)
   let magBits = match u64.fromInt(of: magnitude) {
     Ok(value) => value,
-    Err(_) => panic("i64.fromInt negative magnitude invariant"),
+    Err(_) => u64.zero,
   }
   return fromU64Bits(of: u64.wrappingSub(left: u64.zero, right: magBits))
 }
@@ -73,7 +73,7 @@ export function fromString(of: String): Result<I64, ParseError> {
   }
   let first = match bytes.readU8(of: encoded, at: 0) {
     Ok(value) => value,
-    Err(_) => panic("i64.fromString index invariant"),
+    Err(_) => 0,
   }
   if (first == 45) {
     if (length == 1) {
@@ -387,15 +387,12 @@ function absBits(of: I64): U64 {
 }
 
 function u32Of(value: Int): U32 {
-  return match u32.fromInt(of: value) {
-    Ok(found) => found,
-    Err(_) => panic("i64 U32 narrowing invariant"),
-  }
+  return u32.fromIntWrapping(of: value)
 }
 
 function exactSub(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("i64 integer subtraction invariant"),
+    Err(_) => left,
   }
 }

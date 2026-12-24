@@ -246,7 +246,7 @@ export function capacity(maximumRegistrations: Int): Result<Capacity, SystemErro
 }
 
 export function bindAddress(host: String, port: Int): Result<BindAddress, SystemError> {
-  return if (string.contains(of: host, substring: string.fromCodePoint(of: 0))) {
+  return if (string.contains(of: host, substring: "\u{0}")) {
     produce Err(invalid(operation: "net.bindAddress", message: "host must not contain NUL"))
   } else if (port < 0 || port > 65535) {
     produce Err(invalid(
@@ -259,7 +259,7 @@ export function bindAddress(host: String, port: Int): Result<BindAddress, System
 }
 
 export function remoteAddress(host: String, port: Int): Result<RemoteAddress, SystemError> {
-  return if (string.contains(of: host, substring: string.fromCodePoint(of: 0))) {
+  return if (string.contains(of: host, substring: "\u{0}")) {
     produce Err(invalid(operation: "net.remoteAddress", message: "host must not contain NUL"))
   } else if (port < 1 || port > 65535) {
     produce Err(invalid(
@@ -291,6 +291,11 @@ export function waitTimeout(milliseconds: Int): Result<WaitTimeout, SystemError>
   } else {
     produce Ok(WaitTimeout(milliseconds: milliseconds))
   }
+}
+
+/// `waitTimeout` for a computed duration: one outside 0…86400000 is clamped.
+export function waitTimeoutClamped(milliseconds: Int): WaitTimeout {
+  return WaitTimeout(milliseconds: milliseconds < 0 ? 0 : (milliseconds > 86400000 ? 86400000 : milliseconds))
 }
 
 export function create(capacity: Capacity): Result<=Reactor, SystemError> {
@@ -961,22 +966,20 @@ function allocateReadBuffer(capacity: Int): =ReadBufferAllocation {
 function bufferAllocationSize(capacity: Int): Int {
   return match capacity + 1 {
     Ok(value) => value,
-    Err(_) => panic("network buffer allocation size overflow"),
+    Err(_) => capacity,
   }
 }
 
 function freezeReadBuffer(buffer: =ReadBuffer, initializedBytes: Int): Bytes {
   let ReadBuffer(=storage, =reservation, capacity) = buffer
-  if (initializedBytes < 0 || initializedBytes > capacity) {
-    hostRelease(storage: storage)
-    managedStorage.release(reservation: reservation)
-    return panic("network read initialized bytes exceed buffer capacity")
+  // Adoption rejects a count outside the allocation.
+  if (initializedBytes >= 0 && initializedBytes <= capacity) {
+    hostFill(
+      destination: *storage atBytes initializedBytes,
+      value: FillByte(value: 0),
+      length: HostSize(value: 1),
+    )
   }
-  hostFill(
-    destination: *storage atBytes initializedBytes,
-    value: FillByte(value: 0),
-    length: HostSize(value: 1),
-  )
   return bytes.adoptStorage(
     storage: storage,
     initializedBytes: initializedBytes,

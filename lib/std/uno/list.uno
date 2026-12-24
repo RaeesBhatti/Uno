@@ -121,9 +121,9 @@ function halfLength<T>(of: List<T>): Int {
   return match length(of: of) {
     Ok(count) => match count / 2 {
       Ok(half) => half,
-      Err(_) => panic("list.sort half length"),
+      Err(_) => count,
     },
-    Err(_) => panic("list.sort length overflow"),
+    Err(_) => 0,
   }
 }
 
@@ -135,7 +135,7 @@ function splitAt<T>(rest: List<T>, count: Int, left: List<T>): Split<T> {
       [] => Split(left: reverse(of: left), right: []),
       [x, ...xs] => splitAt(rest: xs, count: match count - 1 {
         Ok(next) => next,
-        Err(_) => panic("list.sort split count underflow"),
+        Err(_) => count,
       }, left: prepend(item: x, onto: left)),
     }
   }

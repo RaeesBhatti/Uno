@@ -114,6 +114,16 @@ fast path; web delegates to the JavaScript engine (which must support Unicode
 `tests/string-lowercase.mjs` against Node Unicode 17.0 for every scalar,
 property boundaries, sigma contexts, and long inputs.
 
+No library function stops the program because of its arguments (spec §7.4).
+`dict.from` returns `Err(DuplicateKey)` for a repeated key. `bytes.fromIntList`,
+`string.fromCodePoint`/`fromCodePoints`, `string.padStart`/`padEnd`, the
+`uno:time/date` constructors and `uno:html.render` return `Result` too. Text
+builders clamp their size limits and slice offsets, take bytes as `U8`, and report
+invalid UTF-8 from `finish`. `io.print`, `io.eprint` and `uno:log` return `void`:
+`print` and `log.info` report a failed write on standard error, and the program
+continues. Use `io.write` to handle the failure. `env.args` and `env.get` replace
+bytes that are not UTF-8 with U+FFFD.
+
 ## Parallel batches
 
 ```uno
@@ -142,8 +152,8 @@ same address, run its event loop, and close its server. IDs identify jobs,
 not OS threads. The caller and up to `n - 1` new threads take jobs from a
 shared queue. If the OS cannot create all the threads, the batch runs with
 fewer. Do not make a job wait for all its peers to start.
-`runWorkers` allocates its ID list on the managed heap. A `panic` in any
-worker immediately aborts the process.
+`runWorkers` allocates its ID list on the managed heap. A worker that exhausts
+its stack or the heap budget stops the whole process.
 
 Both calls join all started threads before returning. The compiler rejects
 closures that capture linear `=` capabilities. Acquire and close resources
@@ -201,8 +211,8 @@ reserved.
 loop. Each `spawn(name:, run:)` creates one OS thread. If the host refuses,
 `spawn` returns `Err` and `run` never starts; it is not run on another thread
 instead. `=Thread<T>` is linear, so the compiler requires a `join`, which waits
-for the thread and returns what `run` returned. A `panic` in any thread aborts
-the process.
+for the thread and returns what `run` returned. A thread that exhausts its stack
+or the heap budget stops the whole process.
 
 `run` cannot capture linear values, and `T` cannot be linear. Open files,
 servers and reactors inside `run`, and pass channel endpoints as tickets.

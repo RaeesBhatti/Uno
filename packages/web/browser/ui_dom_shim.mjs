@@ -9,7 +9,7 @@
 //   - call `step(model, kind, action, payload, value)` → Option<Model>
 //   - focus restore after paint (host UX)
 
-import { isCtor, isSome, nullaryCtor } from "#uno-runtime";
+import { ctorArg, isCtor, isOk, isSome, nullaryCtor } from "#uno-runtime";
 
 const Held = nullaryCtor("Held");
 const Released = nullaryCtor("Released");
@@ -21,7 +21,8 @@ function keyState(held) {
 /**
  * @param {string} selector
  * @param {unknown} initial
- * @param {(model: unknown) => string} viewHtml
+ * @param {(model: unknown) => unknown} viewHtml
+ *   Uno `Result<String, HtmlError>`; a malformed view throws before the DOM changes.
  * @param {(
  *   model: unknown,
  *   kind: string,
@@ -54,7 +55,9 @@ export function startApp(selector, initial, viewHtml, step, mount) {
     const selEnd =
       inRoot && active && "selectionEnd" in active ? active.selectionEnd : null;
 
-    root.innerHTML = viewHtml(model);
+    const rendered = viewHtml(model);
+    if (!isOk(rendered)) throw new Error("ui.startApp: " + ctorArg(rendered, 0).message);
+    root.innerHTML = ctorArg(rendered, 0);
     // After client paint, SSR marker is no longer accurate.
     root.removeAttribute("data-uno-ssr");
 

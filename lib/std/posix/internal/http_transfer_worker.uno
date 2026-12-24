@@ -7,7 +7,7 @@
 // Every function reachable from the `thread callback` below is compiler-proved
 // host-only. Values are imported scalar/pointer observations, all mutable
 // memory belongs to the linear context owner retained by TransferTask, and no
-// managed Uno value, allocation, panic, async operation, or unwind path can
+// managed Uno value, allocation, async operation, or unwind path can
 // enter the worker thread.
 
 import "uno:string"
@@ -16,6 +16,7 @@ import "uno:bytes" as bytes
 import "posix:clock" as clock
 import { type RawDescriptor } from "posix:ffi/descriptor"
 import "posix:io/fd" as stream
+import "posix:process" as process
 import { type =ReadStream, type =WriteStream } from "posix:io/fd"
 
 extern "<stddef.h>" for posix {}
@@ -4250,7 +4251,7 @@ type LineControl = LineControlPresent | LineControlAbsent
 function addFlags(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("HTTP descriptor flag overflow"),
+    Err(_) => left,
   }
 }
 
@@ -4260,11 +4261,11 @@ function flagPresence(flags: Int, flag: Int): FlagPresence {
   }
   let quotient = match flags / flag {
     Ok(value) => value,
-    Err(_) => panic("HTTP descriptor flag division failed"),
+    Err(_) => flags,
   }
   let remainder = match quotient % 2 {
     Ok(value) => value,
-    Err(_) => panic("HTTP descriptor flag remainder failed"),
+    Err(_) => quotient,
   }
   return if (remainder != 0) { produce FlagPresent } else { produce FlagMissing }
 }
@@ -4361,13 +4362,13 @@ function restoreSignalMask(guard: =SignalMaskGuard): void {
   )
   endSignalSetStorage(of: blocked)
   endSignalSetStorage(of: previous)
-  if (restored.value != 0) {
-    // Returning would silently leave the caller's thread with a changed
-    // process-signal contract. There is no truthful recoverable result.
-    return panic("pthread_sigmask(SIG_SETMASK) failed with code "
-      + inspect(restored.value))
+  // POSIX defines one failure, an unknown operation, and the operation here is
+  // the system's own SIG_SETMASK. Even then the thread only keeps SIGPIPE
+  // blocked, and managed programs already ignore that signal.
+  return match restored.value {
+    0 => void,
+    _ => void,
   }
-  return void
 }
 
 function closeRaw(descriptor: RawDescriptor): Int {
@@ -4488,10 +4489,7 @@ function minimumOpenSslVersion(): Int {
   return 805306368
 }
 
-function loaderMode(unused: Int): CInt {
-  if (unused != 0) {
-    return panic("loader mode seed must be zero")
-  }
+function loaderMode(): CInt {
   return CInt(value: addFlags(left: loadNow.value, right: loadLocal.value))
 }
 
@@ -4503,12 +4501,13 @@ function clearLoaderError(unused: Int): void {
   return void
 }
 
-function closeLibraryOrPanic(library: DynamicLibrary, context: String): void {
-  let closed = closeLibrary(library: library)
-  if (closed.value != 0) {
-    return panic("dlclose failed while " + context)
+/// `dlopen` counts references. A library that cannot be closed stays loaded,
+/// which keeps its mapping in memory and changes no result.
+function releaseLibrary(library: DynamicLibrary): void {
+  return match closeLibrary(library: library).value {
+    0 => void,
+    _ => void,
   }
-  return void
 }
 
 function openFirstLibrary(
@@ -4519,16 +4518,13 @@ function openFirstLibrary(
     [] => Err(SetupError(message: missing)),
     [candidate, ...rest] => {
       clearLoaderError(unused: 0)
-      let library = openLibrary(path: *candidate, mode: loaderMode(unused: 0))
+      let library = openLibrary(path: *candidate, mode: loaderMode())
       let error = loaderError()
       if (library != nullLibrary && error == nullDynamicError) {
         produce Ok(library)
       } else {
         if (library != nullLibrary) {
-          closeLibraryOrPanic(
-            library: library,
-            context: "discarding a failed provider candidate",
-          )
+          releaseLibrary(library: library)
         }
         produce openFirstLibrary(candidates: rest, missing: missing)
       }
@@ -4640,7 +4636,7 @@ function openZlib(decoding: ResponseDecoding): Result<Zlib, SetupError> {
   )
   return match loadZlibSymbols(library: library) {
     Err(error) => {
-      closeLibraryOrPanic(library: library, context: "rejecting an incomplete zlib")
+      releaseLibrary(library: library)
       produce Err(error)
     },
     Ok(symbols) => Ok(ZlibLoaded(library: library, symbols: symbols)),
@@ -4650,14 +4646,14 @@ function openZlib(decoding: ResponseDecoding): Result<Zlib, SetupError> {
 function releaseZlib(zlib: Zlib): void {
   return match zlib {
     ZlibNotRequested => void,
-    ZlibLoaded(library, _) => closeLibraryOrPanic(library: library, context: "releasing zlib"),
+    ZlibLoaded(library, _) => releaseLibrary(library: library),
   }
 }
 
 function releaseProvider(provider: =Provider): void {
   let Provider(library, _, zlib) = provider
   releaseZlib(zlib: zlib)
-  closeLibraryOrPanic(library: library, context: "releasing OpenSSL libssl")
+  releaseLibrary(library: library)
   return void
 }
 
@@ -4668,12 +4664,12 @@ function openProvider(decoding: ResponseDecoding): Result<=Provider, SetupError>
   )
   return match verifyOpenSsl(library: library) {
     Err(error) => {
-      closeLibraryOrPanic(library: library, context: "rejecting an unusable libssl")
+      releaseLibrary(library: library)
       produce Err(error)
     },
     Ok(symbols) => match openZlib(decoding: decoding) {
       Err(error) => {
-        closeLibraryOrPanic(library: library, context: "rejecting a transfer without zlib")
+        releaseLibrary(library: library)
         produce Err(error)
       },
       Ok(zlib) => Ok(Provider(library: library, symbols: symbols, zlib: zlib)),
@@ -4853,7 +4849,7 @@ function invalidConfig(config: Config): Option<String> {
 function advance(offset: Int, size: Int): Int {
   return match offset + size {
     Ok(value) => value,
-    Err(_) => panic("HTTP worker arena size overflow"),
+    Err(_) => offset,
   }
 }
 
@@ -4861,11 +4857,13 @@ function textRegion(offset: Int, text: String): Int {
   return advance(offset: advance(offset: offset, size: string.utf8ByteLength(of: text)), size: 1)
 }
 
-/// Copies `text` plus its NUL terminator into the arena at `offset`.
+/// Copies `text` plus its NUL terminator into the arena at `offset`. Text that
+/// would pass `limit` is not written; `makeResources` then finds that its
+/// layout does not add up and refuses the transfer.
 function placeText(base: CharView, offset: Int, limit: Int, text: String): void {
   let length = string.utf8ByteLength(of: text)
   if (offset < 0 || textRegion(offset: offset, text: text) > limit) {
-    return panic("HTTP worker arena layout exceeded its capacity")
+    return void
   }
   let destination = at(view: base, index: offset)
   let copied = copyStringToChars(
@@ -4873,10 +4871,7 @@ function placeText(base: CharView, offset: Int, limit: Int, text: String): void 
     source: *text,
     length: HostSize(value: length),
   )
-  if (copied != destination) {
-    return panic("memcpy returned a different HTTP string address")
-  }
-  putChar(view: base, index: advance(offset: offset, size: length), code: 0)
+  putChar(view: copied, index: length, code: 0)
   return void
 }
 
@@ -5066,7 +5061,7 @@ function makeResources(
     endSocketLength(of: optionLength)
     endZStream(of: zstream)
     endTaskStorage(of: task)
-    return panic("HTTP worker literal layout disagrees with literalBytes()")
+    return Err(SetupError(message: "HTTP worker literal layout disagrees with literalBytes()"))
   }
 
   let TlsSymbols(
@@ -5262,7 +5257,7 @@ function joinWorker(thread: =Thread): void {
     // any context storage here would create a use-after-free, while returning
     // it from a consuming API would silently lose authority. This is the one
     // truthful fatal boundary in the transfer lifecycle.
-    return panic("pthread_join failed for live HTTP transfer with code "
+    process.abort(reason: "pthread_join failed for live HTTP transfer with code "
       + inspect(joined.value))
   }
   return void

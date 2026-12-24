@@ -6,15 +6,28 @@ import "posix:io"
 import "posix:path"
 import { type Path } from "posix:path"
 import "uno:string"
+import "uno:log"
 
-export function main(): Int {
-  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => panic("fixture requires TMPDIR") }
-  return match path.fromString(value: tempRoot + "/uno_posix_json_fs_test.json") {
+type TestFailure = TestFailure(message: String)
+
+function checks(): Result<Int, TestFailure> {
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => try Err(TestFailure(message: "fixture requires TMPDIR")) }
+  return Ok(match path.fromString(value: tempRoot + "/uno_posix_json_fs_test.json") {
     Err(e) => {
       io.eprint(message: e.message)
       produce 1
     },
     Ok(filePath) => run(file: filePath),
+  })
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
   }
 }
 

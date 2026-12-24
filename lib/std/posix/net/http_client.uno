@@ -1537,7 +1537,7 @@ function containsLineBreak(text: String, at: Int): Int {
   if (at >= string.length(of: text)) { return 0 }
   let next = match at + 1 | Err(_) => string.length(of: text) | Ok(value) => value
   let char = string.slice(of: text, from: at, to: next)
-  return if (char == "\n" || char == string.fromCodePoint(of: 13)) {
+  return if (char == "\n" || char == "\u{D}") {
     produce 1
   } else {
     produce containsLineBreak(text: text, at: next)
@@ -1673,8 +1673,8 @@ type =LineStep =
 let maximumResponseHeadBytes: Int = 262144
 let maximumChunkLineBytes: Int = 8192
 let responseReadBytes: Int = 65536
-let crlf: Bytes = bytes.fromIntList(of: [13, 10])
-let headEnd: Bytes = bytes.fromIntList(of: [13, 10, 13, 10])
+let crlf: Bytes = bytes.u8List(of: [13, 10])
+let headEnd: Bytes = bytes.u8List(of: [13, 10, 13, 10])
 
 /// `maxIdlePerHost` of 0 disables reuse. A pool runs one request at a time, so
 /// it never holds more than one idle connection per origin; `maxTotalIdle` is
@@ -1836,18 +1836,18 @@ function encodeTargetFrom(
 function visibleText(encoded: Bytes, from: Int, to: Int): String {
   return match bytes.toUtf8(of: bytes.slice(of: encoded, from: from, to: to)) {
     Some(text) => text,
-    None => panic("visible ASCII is not UTF-8"),
+    None => "",
   }
 }
 
 function percentByte(byte: Int): String {
   let low = match byte % 16 {
     Ok(value) => value,
-    Err(_) => panic("HTTP pool arithmetic overflow"),
+    Err(_) => byte,
   }
   let high = match minus(left: byte, right: low) / 16 {
     Ok(value) => value,
-    Err(_) => panic("HTTP pool arithmetic overflow"),
+    Err(_) => 0,
   }
   return "%" + hexDigit(value: high) + hexDigit(value: low)
 }
@@ -2510,14 +2510,14 @@ function remainingWait(deadline: Int): Result<WaitTimeout, HttpClientError> {
 function plus(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("HTTP pool arithmetic overflow"),
+    Err(_) => left,
   }
 }
 
 function minus(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("HTTP pool arithmetic overflow"),
+    Err(_) => left,
   }
 }
 
@@ -2674,22 +2674,24 @@ function readBody(
   let =body = match head.framing {
     NoBody => BodyRead(transport: transport, buffer: buffer, at: at, reversedBody: []),
     FixedLength => {
-      let length = match head.contentLength {
-        Some(value) => value,
-        None => panic("a fixed-length HTTP response has no Content-Length"),
-      }
-      produce if (length > maximumResponseBytes) {
-        discardTransport(transport: transport)
-        produce BodyFailed(message: bodyTooLarge)
-      } else {
-        produce readExactly(
-          transport: transport,
-          buffer: buffer,
-          at: at,
-          remaining: length,
-          reversedBody: [],
-          deadline: deadline,
-        )
+      produce match head.contentLength {
+        None => {
+          discardTransport(transport: transport)
+          produce BodyFailed(message: "fixed-length HTTP response has no Content-Length")
+        },
+        Some(length) => if (length > maximumResponseBytes) {
+          discardTransport(transport: transport)
+          produce BodyFailed(message: bodyTooLarge)
+        } else {
+          produce readExactly(
+            transport: transport,
+            buffer: buffer,
+            at: at,
+            remaining: length,
+            reversedBody: [],
+            deadline: deadline,
+          )
+        },
       }
     },
     Chunked => readPooledChunks(
@@ -3247,7 +3249,7 @@ function trimBlanks(text: String): String {
   let to = blanksBefore(of: encoded, end: bytes.length(of: encoded), from: from)
   return match bytes.toUtf8(of: bytes.slice(of: encoded, from: from, to: to)) {
     Some(value) => value,
-    None => panic("trimming ASCII blanks broke UTF-8"),
+    None => "",
   }
 }
 

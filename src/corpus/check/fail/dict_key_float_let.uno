@@ -6,6 +6,6 @@ function size<K, V>(d: Dict<K, V>): Int {
 }
 
 export function main(): Int {
-  let d: Dict<Float, Int> = dict.from(entries: [])
+  let d: Dict<Float, Int> = dict.empty()
   return size(d)
 }

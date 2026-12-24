@@ -48,9 +48,9 @@ function runNative({ tag, attribute, body, rejected }) {
   });
   assert.ifError(result.error);
   if (rejected) {
-    assert.equal(result.signal, "SIGABRT", `native malformed name must panic: ${result.stderr}`);
-    assert.equal(result.status, null, "native panic must terminate by signal");
-    assert.match(result.stderr, /uno:html unsafe (tag|attribute) name:/);
+    assert.equal(result.signal, null, `native renderer terminated by ${result.signal}: ${result.stderr}`);
+    assert.equal(result.status, 1, "a malformed name must come back as an error");
+    assert.match(result.stderr, /(?:empty|unsafe) (?:tag|attribute) name/);
     assert.equal(result.stdout, "", "malformed names must fail before emitting HTML");
     return;
   }
@@ -87,23 +87,23 @@ try {
   assert.equal(bundle.inputs.filter((path) => basename(path) === "uno_runtime.mjs").length, 1, "optional framework must share one portable runtime identity");
   const compiled = await import(pathToFileURL(bundle.entry).href);
   assert.equal(await compiled.main(), 0);
-  assert.throws(() => compiled.invalidVoidBrowser(), /uno:html void elements must not have children: INPUT/);
+  assert.match(compiled.invalidVoidBrowser(), /^refused: void element `INPUT` must not have children/);
   for (const [tag, attribute, body] of portableCases) {
     assert.equal(compiled.browser(tag, attribute, body), compiled.portable(tag, attribute, body), `${tag} uses canonical rendering`);
   }
   assert.equal(compiled.browserRaw("<b>trusted</b>"), compiled.portableRaw("<b>trusted</b>"));
   assert.equal(compiled.snapshot(), '&lt;&amp;label<strong>&lt;&amp;label</strong><input title="&lt;&amp;label" checked="" /><ul><li data-key="a">one&amp;</li><li data-key="b">two&lt;</li></ul>');
   for (const tag of badTags) {
-    assert.throws(() => compiled.portable(tag, "title", "x"), /uno:html unsafe tag name:/);
-    assert.throws(() => compiled.browser(tag, "title", "x"), /uno:html unsafe tag name:/);
+    assert.match(compiled.portable(tag, "title", "x"), /^refused: (?:empty|unsafe) tag name/);
+    assert.match(compiled.browser(tag, "title", "x"), /^refused: (?:empty|unsafe) tag name/);
   }
   for (const attribute of badAttributes) {
-    assert.throws(() => compiled.portable("div", attribute, "x"), /uno:html unsafe attribute name:/);
-    assert.throws(() => compiled.browser("div", attribute, "x"), /uno:html unsafe attribute name:/);
-    assert.throws(() => compiled.invalidFalseProperty(attribute), /uno:html unsafe attribute name:/);
+    assert.match(compiled.portable("div", attribute, "x"), /^refused: (?:empty|unsafe) attribute name/);
+    assert.match(compiled.browser("div", attribute, "x"), /^refused: (?:empty|unsafe) attribute name/);
+    assert.match(compiled.invalidFalseProperty(attribute), /^refused: (?:empty|unsafe) attribute name/);
   }
-  assert.throws(() => compiled.invalidPortableScript(), /uno:html script\/style children must be text nodes/);
-  assert.throws(() => compiled.invalidBrowserScript(), /uno:html script\/style children must be text nodes/);
+  assert.match(compiled.invalidPortableScript(), /^refused: script\/style children must be text nodes/);
+  assert.match(compiled.invalidBrowserScript(), /^refused: script\/style children must be text nodes/);
   process.stdout.write("PASS assembled browser package: canonical SSR snapshots, escaping, Raw/script behavior, malformed names, one runtime\n");
   build({ source: nativeSource, target: "posix", output: join(scratch, "native") });
   for (const [tag, attribute, body] of portableCases) {

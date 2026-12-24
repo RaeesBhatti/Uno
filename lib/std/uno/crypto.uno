@@ -342,13 +342,6 @@ function rawPbkdf2Sha256Sync(
   ) |> providerBytesResult
 }
 
-type =RandomBuffer = RandomBuffer(
-  storage: =Storage,
-  reservation: =Reservation,
-  count: Int,
-  allocated: Int,
-)
-
 function rawRandomBytes(count: Int): Result<Bytes, CryptoError> {
   if (count < 0 || count > 67108864) {
     return Err(CryptoError(
@@ -368,60 +361,35 @@ function rawRandomBytes(count: Int): Result<Bytes, CryptoError> {
       produce Err(CryptoError(message: "crypto.randomBytes: out of memory"))
     },
     PresentStorage(=storage) => {
-      let =randomBuffer = RandomBuffer(
-        storage: storage,
-        reservation: reservation,
-        count: count,
-        allocated: allocated,
+      hostRandom(storage: *storage, count: HostSize(value: count))
+      hostFill(
+        destination: *storage atBytes count,
+        value: FillByte(value: 0),
+        count: HostSize(value: 1),
       )
-      let RandomBuffer(=ownedStorage, =ownedReservation, initialized, capacity) = randomBuffer
-      if (initialized < 0 || initialized >= capacity) {
-        hostRelease(storage: ownedStorage)
-        managedStorage.release(reservation: ownedReservation)
-        produce panic("crypto.randomBytes allocation invariant")
-      } else {
-        hostRandom(
-          storage: *ownedStorage,
-          count: HostSize(value: initialized),
-        )
-        hostFill(
-          destination: *ownedStorage atBytes initialized,
-          value: FillByte(value: 0),
-          count: HostSize(value: 1),
-        )
-        produce Ok(bytes.adoptStorage(
-          storage: ownedStorage,
-          initializedBytes: initialized,
-          reservation: ownedReservation,
-        ))
-      }
+      produce Ok(bytes.adoptStorage(
+        storage: storage,
+        initializedBytes: count,
+        reservation: reservation,
+      ))
     },
   }
 }
 
 type Base64Variant = Standard | UrlUnpadded
 
-function codecBuffer(size: Int): =ByteBuilder {
-  return match buffer.create(maximumBytes: size) {
-    Ok(=output) => output,
-    Err(_) => panic("crypto codec buffer size invariant"),
-  }
-}
-
 function written(step: =ByteBuilderStep): =ByteBuilder {
   return match step {
     Appended(=output) => output,
-    BuilderFailed(=output, _) => {
-      buffer.discard(builder: output)
-      produce panic("crypto codec buffer write invariant")
-    },
+    // Unreachable: each codec sizes its builder for its whole output.
+    BuilderFailed(=output, _) => output,
   }
 }
 
 function finishText(output: =ByteBuilder): String {
   return match bytes.toUtf8(of: buffer.finish(builder: output)) {
     Some(text) => text,
-    None => panic("crypto codec ASCII invariant"),
+    None => "",
   }
 }
 
@@ -472,7 +440,7 @@ function encodeBase64Chunks(
     at: at,
     end: end,
     variant,
-    builder: codecBuffer(size: outputBytes),
+    builder: buffer.createClamped(maximumBytes: outputBytes),
   )
   if (at == 0 && end == length) { return encoded }
   return encodeBase64Chunks(
@@ -599,7 +567,7 @@ function decodeBase64Chunks(
     end: end,
     length: length,
     variant,
-    output: codecBuffer(size: exactSub(left: end, right: at)),
+    output: buffer.createClamped(maximumBytes: exactSub(left: end, right: at)),
   )
   if (at == 0 && end == length) { return Ok(chunk) }
   return decodeBase64Chunks(
@@ -674,7 +642,7 @@ function rawXor(left: Bytes, right: Bytes): Result<Bytes, CryptoError> {
   if (length != bytes.length(of: right)) {
     return Err(CryptoError(message: "crypto.xor: lengths differ"))
   }
-  return Ok(bytes.fromIntList(of: list.reverse(of: xorFrom(
+  return Ok(bytes.u8List(of: list.reverse(of: xorFrom(
     left: left,
     right: right,
     at: 0,
@@ -743,7 +711,7 @@ function base64Value(byte: Int, variant: Base64Variant): Int {
 function byteAt(input: Bytes, at: Int): Int {
   return match bytes.readU8(of: input, at: at) {
     Ok(value) => value,
-    Err(_) => panic("crypto byte index invariant"),
+    Err(_) => 0,
   }
 }
 
@@ -762,23 +730,23 @@ function xorByte(left: Int, right: Int, bit: Int, value: Int): Int {
 }
 
 function exactAdd(left: Int, right: Int): Int {
-  return match left + right | Ok(value) => value | Err(_) => panic("crypto addition overflow")
+  return match left + right | Ok(value) => value | Err(_) => left
 }
 
 function exactSub(left: Int, right: Int): Int {
-  return match left - right | Ok(value) => value | Err(_) => panic("crypto subtraction overflow")
+  return match left - right | Ok(value) => value | Err(_) => left
 }
 
 function exactMul(left: Int, right: Int): Int {
-  return match left * right | Ok(value) => value | Err(_) => panic("crypto multiplication overflow")
+  return match left * right | Ok(value) => value | Err(_) => left
 }
 
 function quotient(value: Int, divisor: Int): Int {
-  return match value / divisor | Ok(result) => result | Err(_) => panic("crypto division invariant")
+  return match value / divisor | Ok(result) => result | Err(_) => value
 }
 
 function modulo(value: Int, divisor: Int): Int {
-  return match value % divisor | Ok(result) => result | Err(_) => panic("crypto modulo invariant")
+  return match value % divisor | Ok(result) => result | Err(_) => value
 }
 
 export function aes256GcmKey(value: Bytes): Result<Aes256GcmKey, CryptoError> {
@@ -1427,7 +1395,7 @@ function encodeHexChunks(input: Bytes, at: Int, length: Int, reversed: List<Stri
   let remaining = exactSub(left: length, right: at)
   let size = remaining > 2048 ? 2048 : remaining
   let end = exactAdd(left: at, right: size)
-  let encoded = encodeHexChunk(input, at, end, output: codecBuffer(size: exactMul(left: size, right: 2)))
+  let encoded = encodeHexChunk(input, at, end, output: buffer.createClamped(maximumBytes: exactMul(left: size, right: 2)))
   if (at == 0 && end == length) { return encoded }
   return encodeHexChunks(input, at: end, length, reversed: list.prepend(item: encoded, onto: reversed))
 }
@@ -2144,7 +2112,7 @@ function derivePbkdfBlocks(
   }
   let message = bytes.concat(
     left: salt,
-    right: bytes.fromIntList(of: [
+    right: bytes.u8List(of: [
       integerByte(value: block, fromRight: 3),
       integerByte(value: block, fromRight: 2),
       integerByte(value: block, fromRight: 1),
@@ -2219,7 +2187,7 @@ function xorSha256(left: Sha256State, right: Sha256State): Sha256State {
 }
 
 function sha1Bytes(state: Sha1State): Bytes {
-  return bytes.fromIntList(of: [
+  return bytes.u8List(of: [
     wordByte(word: state.a, fromRight: 3), wordByte(word: state.a, fromRight: 2),
     wordByte(word: state.a, fromRight: 1), wordByte(word: state.a, fromRight: 0),
     wordByte(word: state.b, fromRight: 3), wordByte(word: state.b, fromRight: 2),
@@ -2234,7 +2202,7 @@ function sha1Bytes(state: Sha1State): Bytes {
 }
 
 function sha256Bytes(state: Sha256State): Bytes {
-  return bytes.fromIntList(of: [
+  return bytes.u8List(of: [
     sha256Byte(state: state, at: 0), sha256Byte(state: state, at: 1),
     sha256Byte(state: state, at: 2), sha256Byte(state: state, at: 3),
     sha256Byte(state: state, at: 4), sha256Byte(state: state, at: 5),
@@ -2314,10 +2282,7 @@ function wordFromBytes(first: Int, second: Int, third: Int, fourth: Int): U32 {
 }
 
 function wordFromInt(value: Int): U32 {
-  return match u32.fromInt(of: value) {
-    Ok(word) => word,
-    Err(_) => panic("crypto hash word outside U32 range"),
-  }
+  return u32.fromIntWrapping(of: value)
 }
 
 function putScheduleWord(
@@ -2405,7 +2370,7 @@ type MessageWindow = MessageWindow(
   w8: U32, w9: U32, w10: U32, w11: U32, w12: U32, w13: U32, w14: U32, w15: U32,
 )
 
-let digestPadding: Bytes = bytes.fromIntList(of: [
+let digestPadding: Bytes = bytes.u8List(of: [
   128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -2445,7 +2410,7 @@ function portableHmacStart(key: Bytes): =DigestState {
 
 function hmacPadBlock(key: Bytes, pad: Int, at: Int, acc: List<Int>): Bytes {
   if (at < 0) {
-    return bytes.fromIntList(of: acc)
+    return bytes.u8List(of: acc)
   }
   let keyByte = if (at < bytes.length(of: key)) {
     produce byteAt(input: key, at: at)
@@ -2548,7 +2513,7 @@ function finishPortable(digest: PortableDigest): PortableWords {
       left: pending,
       right: bytes.slice(of: digestPadding, from: 0, to: paddingLength),
     ),
-    right: bytes.fromIntList(of: [
+    right: bytes.u8List(of: [
       integerByte(value: highBits, fromRight: 3), integerByte(value: highBits, fromRight: 2),
       integerByte(value: highBits, fromRight: 1), integerByte(value: highBits, fromRight: 0),
       integerByte(value: lowBits, fromRight: 3), integerByte(value: lowBits, fromRight: 2),

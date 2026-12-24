@@ -4,6 +4,6 @@ export function payload(wrapped: Wrap): Int {
   return 0
 }
 export function main(): Int {
-  if (payload(wrapped: Wrap(value: Some(9))) != 9 || payload(wrapped: Wrap(value: None)) != 0) { panic("field path narrowing changed") }
+  if (payload(wrapped: Wrap(value: Some(9))) != 9 || payload(wrapped: Wrap(value: None)) != 0) { return 1 }
   return 0
 }

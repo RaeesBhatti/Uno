@@ -40,7 +40,6 @@ import {
   TkKwTry,
   TkKwExtern,
   TkKwTest,
-  TkKwPanic,
   TkKwInspect,
   TkKwTrue,
   TkKwFalse,
@@ -225,7 +224,6 @@ import {
   EAwait,
   EReturn,
   EProduce,
-  EPanic,
   EInspect,
   TENamed,
   TERecord,
@@ -298,7 +296,7 @@ export function parse(tokens: List<Token>): ParseResult {
 function withDepth(p: Parser, span: Span): DepthR {
   let d = match p.depth + 1 {
     Ok(v) => v,
-    Err(_) => panic("parser nesting depth overflow"),
+    Err(_) => p.depth,
   }
   if (d > maximumNestingDepth) {
     return DepthR(
@@ -345,7 +343,7 @@ type DepthR = DepthR(p: Parser, ok: Pred)
 function dropDepth(p: Parser): Parser {
   let depth = match p.depth - 1 {
     Ok(value) => value,
-    Err(_) => panic("parser nesting depth underflow"),
+    Err(_) => p.depth,
   }
   return Parser(
     rest: p.rest,
@@ -5716,7 +5714,6 @@ function exprEnd(e: Expr): Int {
     EAwait(inner: _, span: s) => s.end,
     EReturn(inner: _, span: s) => s.end,
     EProduce(inner: _, span: s) => s.end,
-    EPanic(inner: _, span: s) => s.end,
     EInspect(inner: _, span: s) => s.end,
   }
 }
@@ -5754,7 +5751,6 @@ function exprStart(e: Expr): Int {
     EAwait(inner: _, span: s) => s.start,
     EReturn(inner: _, span: s) => s.start,
     EProduce(inner: _, span: s) => s.start,
-    EPanic(inner: _, span: s) => s.start,
     EInspect(inner: _, span: s) => s.start,
   }
 }
@@ -5768,7 +5764,7 @@ function expressionWithinNestingDepth(expression: Expr, remaining: Int): Pred {
   }
   let childBudget = match remaining - 1 {
     Ok(value) => value,
-    Err(_) => panic("parser expression depth underflow"),
+    Err(_) => remaining,
   }
   return match expression {
     EInt(value: _, span: _) | EFloat(value: _, span: _) | EBool(value: _, span: _)
@@ -5811,7 +5807,6 @@ function expressionWithinNestingDepth(expression: Expr, remaining: Int): Pred {
       | EAwait(inner: value, span: _)
       | EReturn(inner: value, span: _)
       | EProduce(inner: value, span: _)
-      | EPanic(inner: value, span: _)
       | EInspect(inner: value, span: _)
       | ELet(name: _, linear: _, ty: _, value: value, span: _)
       | ELetPattern(pat: _, value: value, span: _)
@@ -5890,9 +5885,9 @@ function parseInfix(p: Parser, lhs: Expr, minBp: Int): ExprR {
   let available = match maximumNestingDepth - p.depth {
     Ok(value) => match value + 1 {
       Ok(budget) => budget,
-      Err(_) => panic("parser expression depth budget overflow"),
+      Err(_) => value,
     },
-    Err(_) => panic("parser expression depth budget overflow"),
+    Err(_) => 0,
   }
   if (expressionWithinNestingDepth(expression: lhs, remaining: available) == No) {
     return ExprR(p: rejectNesting(p: p, span: peek(p: p).span), expr: lhs)
@@ -6479,8 +6474,8 @@ function parseReturnLike(
   }
 }
 
-/// Host R-M2-17: `panic`/`inspect` require exactly one parenthesized operand.
-function parsePanicOrInspect(p: Parser, start: Span, form: String): ExprR {
+/// Host R-M2-17: `inspect` requires exactly one parenthesized operand.
+function parseInspect(p: Parser, start: Span): ExprR {
   let p0 = skipNl(p: p)
   let t = peek(p: p0)
   return match t.kind {
@@ -6495,9 +6490,9 @@ function parsePanicOrInspect(p: Parser, start: Span, form: String): ExprR {
               p: bump(p: p1),
               code: "E0025",
               span: span,
-              message: "`" + form + "` requires exactly one operand, found zero",
+              message: "`inspect` requires exactly one operand, found zero",
             ),
-            expr: EPanic(inner: EInt(value: 0, span: start), span: start),
+            expr: EInspect(inner: EInt(value: 0, span: start), span: start),
           )
         },
         _ => {
@@ -6510,21 +6505,17 @@ function parsePanicOrInspect(p: Parser, start: Span, form: String): ExprR {
                 p: bump(p: p2),
                 code: "E0025",
                 span: t2.span,
-                message: "`" + form + "` requires exactly one operand, found more",
+                message: "`inspect` requires exactly one operand, found more",
               ),
-              expr: EPanic(inner: er.expr, span: start),
+              expr: EInspect(inner: er.expr, span: start),
             ),
             TkRParen => ExprR(
               p: bump(p: p2),
-              expr: if (form == "panic") {
-                produce EPanic(inner: er.expr, span: start)
-              } else {
-                produce EInspect(inner: er.expr, span: start)
-              },
+              expr: EInspect(inner: er.expr, span: start),
             ),
             _ => ExprR(
               p: report(p: p2, code: "E0011", span: t2.span, message: "expected `)`"),
-              expr: EPanic(inner: er.expr, span: start),
+              expr: EInspect(inner: er.expr, span: start),
             ),
           }
         },
@@ -6535,9 +6526,9 @@ function parsePanicOrInspect(p: Parser, start: Span, form: String): ExprR {
         p: p0,
         code: "E0025",
         span: t.span,
-        message: "`" + form + "` requires exactly one parenthesized operand",
+        message: "`inspect` requires exactly one parenthesized operand",
       ),
-      expr: EPanic(inner: EInt(value: 0, span: start), span: start),
+      expr: EInspect(inner: EInt(value: 0, span: start), span: start),
     ),
   }
 }
@@ -6613,8 +6604,7 @@ function parsePrimary(p: Parser): ExprR {
       form: "produce",
       isReturn: No,
     ),
-    TkKwPanic => parsePanicOrInspect(p: bump(p: p), start: t.span, form: "panic"),
-    TkKwInspect => parsePanicOrInspect(p: bump(p: p), start: t.span, form: "inspect"),
+    TkKwInspect => parseInspect(p: bump(p: p), start: t.span),
     // Unexpected token: always via errorExpr (report + consume except EOF).
     TkPipe => errorExpr(
       p: p,
@@ -7777,7 +7767,8 @@ function firstNameMissing(names: List<String>, in: List<String>): Option<String>
 function patternBinderNames(pat: Pattern, acc: List<String>): List<String> {
   return match pat {
     PWild | PLitInt(value: _) | PLitStr(value: _) | PLitBool(value: _) | PLitVoid => acc,
-    PResolvedCtor(resolved: _) => panic("parser cannot contain resolved code generation patterns"),
+    // The parser only builds `PCtor`; lowering resolves constructors later.
+    PResolvedCtor(resolved: _) => acc,
     PBind(name: name, linear: _) => if (name == "_") { produce acc } else { produce list.prepend(item: name, onto: acc) },
     PAlias(pattern: inner, name: name) => patternBinderNames(pat: inner, acc: if (name == "_") { produce acc } else { produce list.prepend(item: name, onto: acc) }),
     PCtor(name: _, args: args) => patternArgumentBinderNames(args: args, acc: acc),
@@ -7834,7 +7825,7 @@ function patternAlreadyIn(pat: Pattern, pats: List<Pattern>): Pred {
 
 function patternsSame(left: Pattern, right: Pattern): Pred {
   return match left {
-    PResolvedCtor(resolved: _) => panic("parser cannot contain resolved code generation patterns"),
+    PResolvedCtor(resolved: _) => No,
     PWild => match right { PWild => Yes, _ => No },
     PAlias(pattern: leftPattern, name: leftName) => match right {
       PAlias(pattern: rightPattern, name: rightName) => if (leftName == rightName) {

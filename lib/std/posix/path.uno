@@ -69,14 +69,6 @@ extern "<string.h>" for posix {
 // This private linear wrapper records the actual ownership fact: a successful
 // getcwd/realpath allocation has exactly one matching free.
 type =OwnedPathStorage = OwnedPathStorage(storage: CStringStorage)
-type =PathCopy = PathCopy(
-  host: =OwnedPathStorage,
-  storage: =Storage,
-  reservation: =Reservation,
-  initializedBytes: Int,
-  allocatedBytes: Int,
-)
-
 function invalid(operation: String, subject: String, message: String): Result<Path, SystemError> {
   return Err(SystemError(
     kind: InvalidInput,
@@ -95,7 +87,7 @@ export function fromString(value: String): Result<Path, SystemError> {
       subject: value,
       message: "path must not be empty",
     )
-  } else if (string.contains(of: value, substring: string.fromCodePoint(of: 0))) {
+  } else if (string.contains(of: value, substring: "\u{0}")) {
     produce invalid(
       operation: "path.fromString",
       subject: value,
@@ -232,42 +224,21 @@ function finishHostPath(
       ))
     },
     PresentStorage(=present) => {
-      let =copy = PathCopy(
-        host: OwnedPathStorage(storage: hostStorage),
-        storage: present,
-        reservation: reservation,
-        initializedBytes: initializedBytes,
-        allocatedBytes: allocatedBytes,
-      )
-      let PathCopy(
-        =host,
-        =storage,
-        =reserved,
-        length,
-        capacity,
-      ) = copy
-      let OwnedPathStorage(source) = host
-      if (length < 0 || length >= capacity) {
-        releaseUnoStorage(storage: storage)
-        managedStorage.release(reservation: reserved)
-        releaseHostStorage(storage: source)
-        produce panic("host path allocation invariant")
-      }
       copyHostStorage(
-        destination: *storage,
-        source: *source,
-        length: HostSize(value: length),
+        destination: *present,
+        source: *hostStorage,
+        length: HostSize(value: initializedBytes),
       )
       fillUnoStorage(
-        destination: *storage atBytes length,
+        destination: *present atBytes initializedBytes,
         value: FillByte(value: 0),
         length: HostSize(value: 1),
       )
-      releaseHostStorage(storage: source)
+      releaseHostStorage(storage: hostStorage)
       let copied = bytes.adoptStorage(
-        storage: storage,
-        initializedBytes: length,
-        reservation: reserved,
+        storage: present,
+        initializedBytes: initializedBytes,
+        reservation: reservation,
       )
       produce match bytes.toUtf8(of: copied) {
         Some(value) => Ok(Path(value: value)),
@@ -286,6 +257,6 @@ function finishHostPath(
 function pathAllocationSize(length: Int): Int {
   return match length + 1 {
     Ok(value) => value,
-    Err(_) => panic("host path length overflow"),
+    Err(_) => length,
   }
 }

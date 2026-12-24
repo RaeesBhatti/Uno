@@ -9,6 +9,9 @@ import {
   CryptoError,
 } from "uno:crypto"
 import "uno:string"
+import "uno:log"
+
+type TestFailure = TestFailure(message: String)
 
 // Target-neutral streaming digests: the web target (and POSIX without
 // libcrypto) uses the portable Uno kernels, native POSIX uses OpenSSL; both
@@ -17,11 +20,11 @@ import "uno:string"
 // Exit status is the number of failed checks.
 
 function add(left: Int, right: Int): Int {
-  return match left + right | Ok(value) => value | Err(_) => panic("test arithmetic overflow")
+  return match left + right | Ok(value) => value | Err(_) => left
 }
 
 function sub(left: Int, right: Int): Int {
-  return match left - right | Ok(value) => value | Err(_) => panic("test arithmetic overflow")
+  return match left - right | Ok(value) => value | Err(_) => left
 }
 
 function doubled(of: Bytes, times: Int): Bytes {
@@ -90,9 +93,9 @@ function failures(actual: Result<Bytes, CryptoError>, expected: String): Int {
   }
 }
 
-export function main(): Int {
+function checks(): Result<Int, TestFailure> {
   let empty = bytes.empty
-  let nul = bytes.fromIntList(of: [0, 0, 255, 0])
+  let nul = bytes.u8List(of: [0, 0, 255, 0])
   let text = doubled(of: bytes.fromUtf8(of: "0123456789abcdef"), times: 6)
   let longKey = bytes.concat(left: doubled(of: bytes.fromUtf8(of: "k"), times: 6), right: bytes.fromUtf8(of: "k"))
   let digests = add(
@@ -117,15 +120,15 @@ export function main(): Int {
           expected: "1e2e80f25838e510c89340a811c9e50cc3660079b8ab40691df34273efc803c7",
         ),
         right: failures(
-          actual: crypto.hmacSha256Finish(mac: feedHmac(mac: crypto.hmacSha256Start(key: bytes.fromIntList(of: [0, 1, 0])), data: nul, at: 0, step: 0)),
+          actual: crypto.hmacSha256Finish(mac: feedHmac(mac: crypto.hmacSha256Start(key: bytes.u8List(of: [0, 1, 0])), data: nul, at: 0, step: 0)),
           expected: "9c53cfddb8e1aabe78007d8abc96dc52d7c4ae33aed85a715552712d0f64fb75",
         ),
       ),
     ),
   )
   crypto.sha256Abort(hasher: crypto.sha256Update(hasher: crypto.sha256Start(), chunk: text))
-  let key = match crypto.aes256GcmKey(value: doubled(of: bytes.fromIntList(of: [7]), times: 5)) | Ok(value) => value | Err(_) => panic("test key")
-  let nonce = match crypto.gcmNonce(value: bytes.fromIntList(of: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])) | Ok(value) => value | Err(_) => panic("test nonce")
+  let key = match crypto.aes256GcmKey(value: doubled(of: bytes.u8(of: 7), times: 5)) | Ok(value) => value | Err(_) => try Err(TestFailure(message: "test key"))
+  let nonce = match crypto.gcmNonce(value: bytes.u8List(of: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])) | Ok(value) => value | Err(_) => try Err(TestFailure(message: "test nonce"))
   let gcm = match crypto.aes256GcmSealStart(key: key, nonce: nonce, associatedData: empty) {
     Ok(=sealer) => {
       crypto.aes256GcmSealAbort(sealer: sealer)
@@ -138,5 +141,15 @@ export function main(): Int {
       produce 1
     },
   }
-  return add(left: digests, right: gcm)
+  return Ok(add(left: digests, right: gcm))
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }

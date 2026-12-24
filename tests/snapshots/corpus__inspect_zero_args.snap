@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0025]: `inspect` requires exactly one operand, found zero
+  --> inspect_zero_args.uno:1:9
+   let v = inspect()
+           ^^^^^^^^^

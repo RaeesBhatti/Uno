@@ -271,21 +271,21 @@ function encodeLength(length: Int, masked: MaskBit): Bytes {
   return bytes.concat(
     left: bytes.u8(of: tryAdd(left: maskBit, right: 127)),
     right: bytes.concat(
-      left: bytes.fromIntList(of: [0, 0, 0, 0]),
+      left: bytes.u8List(of: [0, 0, 0, 0]),
       right: unsigned32Bytes(value: length),
     ),
   )
 }
 
 function unsigned16Bytes(value: Int): Bytes {
-  let high = match value / 256 | Ok(part) => part | Err(_) => panic("WebSocket u16 division invariant")
-  let low = match value % 256 | Ok(part) => part | Err(_) => panic("WebSocket u16 modulo invariant")
-  return bytes.fromIntList(of: [high, low])
+  let high = match value / 256 | Ok(part) => part | Err(_) => value
+  let low = match value % 256 | Ok(part) => part | Err(_) => value
+  return bytes.u8List(of: [high, low])
 }
 
 function unsigned32Bytes(value: Int): Bytes {
-  let high = match value / 65536 | Ok(part) => part | Err(_) => panic("WebSocket u32 division invariant")
-  let low = match value % 65536 | Ok(part) => part | Err(_) => panic("WebSocket u32 modulo invariant")
+  let high = match value / 65536 | Ok(part) => part | Err(_) => value
+  let low = match value % 65536 | Ok(part) => part | Err(_) => value
   return bytes.concat(left: unsigned16Bytes(value: high), right: unsigned16Bytes(value: low))
 }
 
@@ -296,7 +296,7 @@ function decodeFirst(
   second: Int,
 ): DecodeStep {
   if (first >= 128) {
-    let withoutFinal = match first - 128 | Ok(value) => value | Err(_) => panic("WebSocket FIN subtraction overflow")
+    let withoutFinal = match first - 128 | Ok(value) => value | Err(_) => first
     return decodeHeader(
       buffer: buffer,
       masking: masking,
@@ -329,7 +329,7 @@ function decodeHeader(
     return DecodeFailed(error: WebSocketError(message: "WebSocket mask policy violation"))
   }
   let marker = if (masked) {
-    produce match second - 128 | Ok(value) => value | Err(_) => panic("WebSocket mask subtraction overflow")
+    produce match second - 128 | Ok(value) => value | Err(_) => second
   } else {
     produce second
   }
@@ -459,12 +459,12 @@ function applyMask(
   acc: List<Int>,
 ): Bytes {
   if (at == bytes.length(of: payload)) {
-    return bytes.fromIntList(of: list.reverse(of: acc))
+    return bytes.u8List(of: list.reverse(of: acc))
   }
-  let value = match bytes.readU8(of: payload, at: at) | Ok(byte) => byte | Err(_) => panic("WebSocket payload index invariant")
-  let maskAt = match at % 4 | Ok(index) => index | Err(_) => panic("WebSocket mask modulo invariant")
-  let key = match bytes.readU8(of: mask, at: maskAt) | Ok(byte) => byte | Err(_) => panic("WebSocket mask index invariant")
-  let next = match at + 1 | Ok(index) => index | Err(_) => panic("WebSocket payload index overflow")
+  let value = match bytes.readU8(of: payload, at: at) | Ok(byte) => byte | Err(_) => 0
+  let maskAt = match at % 4 | Ok(index) => index | Err(_) => at
+  let key = match bytes.readU8(of: mask, at: maskAt) | Ok(byte) => byte | Err(_) => 0
+  let next = match at + 1 | Ok(index) => index | Err(_) => at
   return applyMask(
     payload: payload,
     mask: mask,
@@ -478,14 +478,14 @@ function xorByte(left: Int, right: Int, bit: Int, acc: Int): Int {
     return acc
   }
   let leftSet = match left / bit {
-    Err(_) => panic("WebSocket xor division invariant"),
-    Ok(value) => match value % 2 | Ok(v) => v | Err(_) => panic("WebSocket xor modulo invariant"),
+    Err(_) => 0,
+    Ok(value) => match value % 2 | Ok(v) => v | Err(_) => value,
   }
   let rightSet = match right / bit {
-    Err(_) => panic("WebSocket xor division invariant"),
-    Ok(value) => match value % 2 | Ok(v) => v | Err(_) => panic("WebSocket xor modulo invariant"),
+    Err(_) => 0,
+    Ok(value) => match value % 2 | Ok(v) => v | Err(_) => value,
   }
-  let nextAcc = if (leftSet != rightSet) { produce match acc + bit | Ok(v) => v | Err(_) => panic("WebSocket xor overflow") } else { produce acc }
+  let nextAcc = if (leftSet != rightSet) { produce match acc + bit | Ok(v) => v | Err(_) => acc } else { produce acc }
   return match bit * 2 {
     Ok(next) => xorByte(left: left, right: right, bit: next, acc: nextAcc),
     Err(_) => nextAcc,
@@ -516,9 +516,9 @@ function byte(buffer: Bytes, at: Int): Result<Int, WebSocketError> {
 }
 
 function tryAdd(left: Int, right: Int): Int {
-  return match left + right | Ok(value) => value | Err(_) => panic("WebSocket integer overflow")
+  return match left + right | Ok(value) => value | Err(_) => left
 }
 
 function tryMultiply(left: Int, right: Int): Int {
-  return match left * right | Ok(value) => value | Err(_) => panic("WebSocket integer overflow")
+  return match left * right | Ok(value) => value | Err(_) => left
 }

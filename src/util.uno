@@ -85,7 +85,7 @@ export function hasCanonicalModuleName(path: String, scheme: String): Pred {
 function canonicalSegment(path: String, at: Int, start: Int): Pred {
   let atEnd = at == string.length(of: path)
   let ch = if (atEnd) { produce "/" } else { produce charAt(s: path, i: at) }
-  let next = match at + 1 { Ok(value) => value, Err(_) => panic("module name length overflow") }
+  let next = match at + 1 { Ok(value) => value, Err(_) => at }
   if (ch == "/") {
     return if (at == start) { produce No } else if (atEnd) { produce Yes } else {
       produce canonicalSegment(path: path, at: next, start: next)

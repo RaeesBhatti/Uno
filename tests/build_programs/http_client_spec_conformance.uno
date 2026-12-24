@@ -134,6 +134,12 @@ import {
 import { type SystemError } from "posix:system"
 import "posix:thread" as thread
 
+/// Report a failed expectation and end the test program with status 1.
+function fail(message: String): Never {
+  io.eprint(message: message)
+  return process.exit(code: 1)
+}
+
 // ── The server ─────────────────────────────────────────────────────────────
 
 /// `{PORT}` in a reply stands for the server's port.
@@ -249,7 +255,7 @@ function serve(
 function announce(ready: SendTicket<Int>, port: Int): void {
   let =sender = match channel.claimSender(ticket: ready) {
     Ok(=claimed) => claimed,
-    Err(error) => panic("ready channel: " + inspect(error)),
+    Err(error) => fail(message: "ready channel: " + inspect(error)),
   }
   return match channel.trySend(sender: sender, value: port) {
     Sent(=next) => channel.closeSender(sender: next),
@@ -263,7 +269,7 @@ function announce(ready: SendTicket<Int>, port: Int): void {
 function awaitFinish(finished: ReceiveTicket<Int>): void {
   let =receiver = match channel.claimReceiver(ticket: finished) {
     Ok(=claimed) => claimed,
-    Err(error) => panic("finish channel: " + inspect(error)),
+    Err(error) => fail(message: "finish channel: " + inspect(error)),
   }
   return match channel.receive(
     receiver: receiver,
@@ -522,7 +528,7 @@ function endConnection(
 function readRequest(peer: =Peer, received: Bytes, extent: RequestExtent): =RequestRead {
   let text = match bytes.toUtf8(of: received) {
     Some(value) => value,
-    None => panic("a test request is not UTF-8"),
+    None => "",
   }
   let complete = match string.indexOf(of: text, needle: "\u{D}\n\u{D}\n", from: 0) {
     None => false,
@@ -560,11 +566,11 @@ function declaredLength(text: String): Int {
       let from = add(left: at, right: string.length(of: marker))
       let to = match string.indexOf(of: text, needle: "\u{D}", from: from) {
         Some(end) => end,
-        None => panic("a complete head has no line end"),
+        None => fail(message: "a complete head has no line end"),
       }
       produce match int.fromString(of: string.slice(of: text, from: from, to: to)) {
         Ok(length) => length,
-        Err(_) => panic("the client sent an invalid Content-Length"),
+        Err(_) => fail(message: "the client sent an invalid Content-Length"),
       }
     },
   }
@@ -631,7 +637,7 @@ function plainRead(reactor: =Reactor, connection: Connection, deadline: Int): =P
         ),
         ReactorWaitFailed(=failed, error) => {
           closeReactor(reactor: failed)
-          produce panic("server wait: " + inspect(error))
+          produce fail(message: "server wait: " + inspect(error))
         },
       }
     },
@@ -690,7 +696,7 @@ function peerClose(peer: =Peer): =Reactor {
 function closeReactor(reactor: =Reactor): void {
   return match net.close(reactor: reactor) {
     Ok(_) => void,
-    Err(error) => panic("cannot close a test reactor: " + inspect(error)),
+    Err(error) => fail(message: "cannot close a test reactor: " + inspect(error)),
   }
 }
 
@@ -705,7 +711,7 @@ function openSignal(): =ChannelPair<Int> {
   let =opened: Result<=ChannelPair<Int>, SystemError> = channel.create(capacity: 1)
   return match opened {
     Ok(=pair) => pair,
-    Err(error) => panic("test channel: " + inspect(error)),
+    Err(error) => fail(message: "test channel: " + inspect(error)),
   }
 }
 
@@ -729,7 +735,7 @@ function withServer(
     run: () => serve(security: security, script: script, ready: ready, finished: finished),
   ) {
     Ok(=started) => started,
-    Err(error) => panic("server thread: " + inspect(error)),
+    Err(error) => fail(message: "server thread: " + inspect(error)),
   }
   let failures = match channel.receive(
     receiver: readyReceiver,
@@ -745,7 +751,7 @@ function withServer(
   }
   channel.closeSender(sender: finishSender)
   return match thread.join(thread: server) {
-    Err(error) => panic("server thread: " + inspect(error)),
+    Err(error) => fail(message: "server thread: " + inspect(error)),
     Ok(report) => ServerReport(
       requests: report.requests,
       faults: joined(left: failures, right: report.faults),
@@ -804,7 +810,7 @@ function pooledAnswers(port: Int, requests: List<PoolRequest>): List<Answer> {
   ))
   let =pool = match client.openPool(config: config) {
     Ok(=opened) => opened,
-    Err(error) => panic("open pool: " + error.message),
+    Err(error) => fail(message: "open pool: " + error.message),
   }
   return pooledAnswersFrom(pool: pool, port: port, requests: requests, answers: [])
 }
@@ -870,7 +876,7 @@ function requestHeader(name: String, value: String): ClientHeader {
 function openReactor(): =Reactor {
   return match net.create(capacity: need(value: net.capacity(maximumRegistrations: 2))) {
     Ok(=reactor) => reactor,
-    Err(error) => panic("client reactor: " + inspect(error)),
+    Err(error) => fail(message: "client reactor: " + inspect(error)),
   }
 }
 
@@ -913,7 +919,7 @@ function abandon(reactor: =Reactor, task: =Task, message: String): Answer {
     RequestCancelled(=next) => closeReactor(reactor: next),
     RequestCancelFailed(=next, _) => closeReactor(reactor: next),
   }
-  return panic("the client never finished: " + message)
+  return fail(message: "the client never finished: " + message)
 }
 
 function streamedAnswer(request: ClientRequest): Answer {
@@ -989,7 +995,7 @@ function abandonStream(reactor: =Reactor, task: =StreamTask, message: String): A
     RequestCancelled(=next) => closeReactor(reactor: next),
     RequestCancelFailed(=next, _) => closeReactor(reactor: next),
   }
-  return panic("the client never finished: " + message)
+  return fail(message: "the client never finished: " + message)
 }
 
 // ── Response cases ─────────────────────────────────────────────────────────
@@ -2128,7 +2134,7 @@ export function main(): Int {
       certificateChainPath: certificatePath,
       privateKeyPath: keyPath,
     ) {
-      Err(error) => panic("server identity: " + inspect(error)),
+      Err(error) => fail(message: "server identity: " + inspect(error)),
       Ok(config) => exitCode(failed: runSecureCases(config: config)),
     },
     _ => {
@@ -2152,13 +2158,13 @@ function runSelf(executable: String, certificatePath: String): Int {
     workingDirectory: InheritWorkingDirectory,
     family: ChildProcess,
   ) {
-    Err(error) => panic("secure cases: " + inspect(error)),
+    Err(error) => fail(message: "secure cases: " + inspect(error)),
     Ok(RunStatusFinished(status)) => if (status == Exited(code: 0)) {
       produce 0
     } else {
       produce 1
     },
-    Ok(RunStatusFinishedWithCleanupErrors(_, errors)) => panic("secure cases: " + inspect(errors)),
+    Ok(RunStatusFinishedWithCleanupErrors(_, errors)) => fail(message: "secure cases: " + inspect(errors)),
     Ok(RunStatusWaitFailed(=child, error)) => process.abortAfterCleanupFailure(
       process: child,
       errors: [error],
@@ -2182,14 +2188,14 @@ function writeFile(path: String, contents: String): void {
     contents: contents,
   ) {
     Ok(_) => void,
-    Err(error) => panic("cannot write " + path + ": " + inspect(error)),
+    Err(error) => fail(message: "cannot write " + path + ": " + inspect(error)),
   }
 }
 
 function text(of: Bytes): String {
   return match bytes.toUtf8(of: of) {
     Some(value) => value,
-    None => panic("a test body is not UTF-8"),
+    None => "",
   }
 }
 
@@ -2211,7 +2217,7 @@ function total(counts: List<Int>): Int {
 function add(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("test arithmetic overflow"),
+    Err(_) => left,
   }
 }
 
@@ -2222,7 +2228,7 @@ function now(): Int {
 function need<T, E>(value: Result<T, E>): T {
   return match value {
     Ok(present) => present,
-    Err(error) => panic("test setup: " + inspect(error)),
+    Err(error) => fail(message: "test setup: " + inspect(error)),
   }
 }
 

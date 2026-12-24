@@ -86,7 +86,8 @@ import "pkg:web/browser/app" as app
 
 `uno:html` owns the portable HTML tree, name validation, escaping, and rendering.
 `ui.renderHtml` adapts a VNode's captured SSR snapshot to that tree, including
-bound text, attributes, boolean properties, subtrees, and repeated children.
+bound text, attributes, boolean properties, subtrees, and repeated children. Both
+`html.render` and `ui.renderHtml` return `Result<String, HtmlError>`.
 `html.uno` in this package adapts a portable tree into a browser Raw boundary;
 applications can share one portable view across native SSR and the browser.
 The browser package adds stores, projected signals, DOM lifecycles, and resume
@@ -97,7 +98,8 @@ coordination. Host capabilities such as `web:net/http_client`, `web:crypto`,
 and browsers share it. `pkg:web/url_pattern` matches URLs against
 [URL patterns](url_pattern/README.md).
 
-The Uno constructors validate names before DOM mounting. The private VNode
+The Uno constructors validate names before DOM mounting. An unsafe name yields a
+node that renders as an `Err` and refuses to mount. The private VNode
 element name and binding fields prevent ordinary Uno callers from bypassing
 that boundary. JavaScript externs are the trusted host boundary: they consume
 those validated values and implement DOM effects; they do not own another HTML

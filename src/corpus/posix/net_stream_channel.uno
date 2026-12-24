@@ -31,25 +31,33 @@ import {
 } from "posix:net"
 import "posix:io/fd" as stream
 import { type =Pipe, Pipe, type =ReadStream, type =WriteStream, StreamClosed, StreamCloseFailed } from "posix:io/fd"
+import "posix:process"
+import "posix:io"
+
+/// Report a failed expectation and end the test program with status 1.
+function fail(message: String): Never {
+  io.eprint(message: message)
+  return process.exit(code: 1)
+}
 
 function closeReadEnd(end: =ReadStream): void {
   return match stream.close(stream: end) {
     StreamClosed => void,
-    StreamCloseFailed(error) => panic("pipe close failed: " + error.message),
+    StreamCloseFailed(error) => fail(message: "pipe close failed: " + error.message),
   }
 }
 
 function closeWriteEnd(end: =WriteStream): void {
   return match stream.close(stream: end) {
     StreamClosed => void,
-    StreamCloseFailed(error) => panic("pipe close failed: " + error.message),
+    StreamCloseFailed(error) => fail(message: "pipe close failed: " + error.message),
   }
 }
 
 function closeReactor(reactor: =Reactor): void {
   return match net.close(reactor: reactor) {
     Ok(_) => void,
-    Err(error) => panic("reactor close failed: " + error.message),
+    Err(error) => fail(message: "reactor close failed: " + error.message),
   }
 }
 

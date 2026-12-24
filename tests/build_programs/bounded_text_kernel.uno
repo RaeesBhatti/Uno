@@ -18,7 +18,7 @@ export function main(): Int {
       Err(_) => 1,
       Ok(=complete) => {
         let text = boundedText.finish(builder: complete)
-        produce if (empty == "" && text == "abc") { produce 42 } else { produce 1 }
+        produce if (empty == Ok("") && text == Ok("abc")) { produce 42 } else { produce 1 }
       },
     },
   }

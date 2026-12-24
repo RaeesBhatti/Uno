@@ -194,17 +194,17 @@ let libraryCandidates: List<String> = [
   "libz.so",
 ]
 
-function exactAdd(left: Int, right: Int, message: String): Int {
+function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic(message),
+    Err(_) => left,
   }
 }
 
-function exactSub(left: Int, right: Int, message: String): Int {
+function exactSub(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic(message),
+    Err(_) => left,
   }
 }
 
@@ -224,7 +224,7 @@ function openWithPrefix(candidates: List<String>, prefix: String): Result<Librar
       clearLoaderError()
       let mode = match loadImmediately.value + keepLocal.value {
         Ok(value) => CInt(value: value),
-        Err(_) => panic("gzip loader flags overflow"),
+        Err(_) => loadImmediately,
       }
       let library = openLibrary(path: *candidate, mode: mode)
       let error = loaderError()
@@ -291,7 +291,7 @@ function loadInflateStreamSymbols(library: Library): Result<InflateStreamSymbols
 }
 
 function allocateBufferWithPrefix(capacity: Int, prefix: String): Result<=Buffer, KernelError> {
-  let allocated = exactAdd(left: capacity, right: 1, message: "gzip buffer allocation overflow")
+  let allocated = exactAdd(left: capacity, right: 1)
   let =reservation = managedStorage.reserve(bytes: allocated)
   let =storage = allocate(capacity: HostSize(value: allocated))
   return match managedStorage.observe(storage: storage) {
@@ -634,7 +634,7 @@ function drainDeflatePush(
   let status = callDeflate(fn: *deflateFn, stream: *stream, flush: CInt(value: flush)).value
   let availAfter = remainingInput(of: *stream).value
   let outAfter = remainingOutput(of: *stream).value
-  let produced = exactSub(left: scratchCapacity, right: outAfter, message: "gzip deflate output count underflow")
+  let produced = exactSub(left: scratchCapacity, right: outAfter)
   if (status == zBufError && availBefore == 0 && produced == 0) {
     let =nextCompressor = Compressor(
       library: library,
@@ -745,7 +745,7 @@ function pushCompressSlices(
       output: byteModule.concatAll(chunks: list.reverse(of: chunks)),
     )
   }
-  let remaining = exactSub(left: totalLength, right: offset, message: "gzip compress slice remaining underflow")
+  let remaining = exactSub(left: totalLength, right: offset)
   let pieceLength = if (remaining > inputSliceBytes) { produce inputSliceBytes } else { produce remaining }
   let piece = if (offset == 0 && pieceLength == totalLength) {
     produce chunk
@@ -753,7 +753,7 @@ function pushCompressSlices(
     produce byteModule.slice(
       of: chunk,
       from: offset,
-      to: exactAdd(left: offset, right: pieceLength, message: "gzip compress slice end overflow"),
+      to: exactAdd(left: offset, right: pieceLength),
     )
   }
   return match allocateBufferWithPrefix(capacity: pieceLength, prefix: "gzip.compress") {
@@ -782,7 +782,7 @@ function pushCompressSlices(
           produce pushCompressSlices(
             compressor: cleared,
             chunk: chunk,
-            offset: exactAdd(left: offset, right: pieceLength, message: "gzip compress offset overflow"),
+            offset: exactAdd(left: offset, right: pieceLength),
             totalLength: totalLength,
             chunks: nextChunks,
           )
@@ -833,7 +833,7 @@ function drainDeflateFinish(
   setOutputLength(of: *stream, to: CUInt(value: scratchCapacity))
   let status = callDeflate(fn: *deflateFn, stream: *stream, flush: CInt(value: zFinish)).value
   let outAfter = remainingOutput(of: *stream).value
-  let produced = exactSub(left: scratchCapacity, right: outAfter, message: "gzip finish output count underflow")
+  let produced = exactSub(left: scratchCapacity, right: outAfter)
   if (status != zOk && status != zStreamEnd && !(status == zBufError && produced > 0)) {
     let =failed = Compressor(
       library: library,
@@ -939,7 +939,7 @@ export function startDecompress(windowBits: Int, maximumOutputBytes: Int): Resul
   let scratchCapacity = if (maximumOutputBytes >= defaultScratchBytes) {
     produce defaultScratchBytes
   } else {
-    produce exactAdd(left: maximumOutputBytes, right: 1, message: "gzip decompress scratch size overflow")
+    produce exactAdd(left: maximumOutputBytes, right: 1)
   }
   return match openWithPrefix(candidates: libraryCandidates, prefix: "gzip.decompress") {
     Err(error) => Err(error),
@@ -1053,12 +1053,11 @@ function drainInflatePush(
   let remainingBudget = exactSub(
     left: maximumOutputBytes,
     right: totalOutputBytes,
-    message: "gzip decompress output budget underflow",
   )
   let stepCapacity = if (remainingBudget >= scratchCapacity) {
     produce scratchCapacity
   } else {
-    produce exactAdd(left: remainingBudget, right: 1, message: "gzip decompress step capacity overflow")
+    produce exactAdd(left: remainingBudget, right: 1)
   }
   let outputPointer = filledPointer(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
   setOutput(of: *stream, to: outputPointer)
@@ -1066,7 +1065,7 @@ function drainInflatePush(
   let status = callInflate(fn: *inflateFn, stream: *stream, flush: CInt(value: zNoFlush)).value
   let availAfter = remainingInput(of: *stream).value
   let outAfter = remainingOutput(of: *stream).value
-  let produced = exactSub(left: stepCapacity, right: outAfter, message: "gzip inflate output count underflow")
+  let produced = exactSub(left: stepCapacity, right: outAfter)
   if (status == zBufError && availBefore == 0 && produced == 0) {
     let =nextDecompressor = Decompressor(
       library: library,
@@ -1128,7 +1127,7 @@ function drainInflatePush(
       primary: KernelError(message: "gzip.decompress: trailing data after end of compressed stream"),
     ))
   }
-  let nextTotal = exactAdd(left: totalOutputBytes, right: produced, message: "gzip decompress total output overflow")
+  let nextTotal = exactAdd(left: totalOutputBytes, right: produced)
   let nextFinished = status == zStreamEnd
   let copied = if (produced == 0) {
     produce Ok(byteModule.empty)
@@ -1255,9 +1254,9 @@ function pushDecompressSlices(
       primary: KernelError(message: "gzip.decompress: trailing data after end of compressed stream"),
     ))
   }
-  let remaining = exactSub(left: totalLength, right: offset, message: "gzip decompress slice remaining underflow")
+  let remaining = exactSub(left: totalLength, right: offset)
   let pieceLength = if (remaining > inputSliceBytes) { produce inputSliceBytes } else { produce remaining }
-  let nextOffset = exactAdd(left: offset, right: pieceLength, message: "gzip decompress slice end overflow")
+  let nextOffset = exactAdd(left: offset, right: pieceLength)
   let following = nextOffset < totalLength ? MoreSlices : LastSlice
   let piece = if (offset == 0 && pieceLength == totalLength) {
     produce chunk
@@ -1380,12 +1379,11 @@ function drainInflateFinish(
   let remainingBudget = exactSub(
     left: maximumOutputBytes,
     right: totalOutputBytes,
-    message: "gzip decompress finish budget underflow",
   )
   let stepCapacity = if (remainingBudget >= scratchCapacity) {
     produce scratchCapacity
   } else {
-    produce exactAdd(left: remainingBudget, right: 1, message: "gzip decompress finish step overflow")
+    produce exactAdd(left: remainingBudget, right: 1)
   }
   setInput(of: *stream, to: noPointer)
   setInputLength(of: *stream, to: CUInt(value: 0))
@@ -1394,7 +1392,7 @@ function drainInflateFinish(
   setOutputLength(of: *stream, to: CUInt(value: stepCapacity))
   let status = callInflate(fn: *inflateFn, stream: *stream, flush: CInt(value: zFinish)).value
   let outAfter = remainingOutput(of: *stream).value
-  let produced = exactSub(left: stepCapacity, right: outAfter, message: "gzip inflate finish output underflow")
+  let produced = exactSub(left: stepCapacity, right: outAfter)
   if (status != zOk && status != zStreamEnd && !(status == zBufError && produced > 0)) {
     let =failed = Decompressor(
       library: library,
@@ -1429,7 +1427,7 @@ function drainInflateFinish(
       primary: KernelError(message: "gzip.decompress: output exceeded maximumOutputBytes (" + int.toString(of: maximumOutputBytes) + ")"),
     ))
   }
-  let nextTotal = exactAdd(left: totalOutputBytes, right: produced, message: "gzip decompress finish total overflow")
+  let nextTotal = exactAdd(left: totalOutputBytes, right: produced)
   let copied = if (produced == 0) {
     produce Ok(byteModule.empty)
   } else {

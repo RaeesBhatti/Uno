@@ -5486,31 +5486,6 @@
         ]
       }
     },
-    "panic_expression": {
-      "type": "SEQ",
-      "members": [
-        {
-          "type": "STRING",
-          "value": "panic"
-        },
-        {
-          "type": "STRING",
-          "value": "("
-        },
-        {
-          "type": "FIELD",
-          "name": "argument",
-          "content": {
-            "type": "SYMBOL",
-            "name": "_expression"
-          }
-        },
-        {
-          "type": "STRING",
-          "value": ")"
-        }
-      ]
-    },
     "inspect_expression": {
       "type": "SEQ",
       "members": [
@@ -5574,10 +5549,6 @@
         {
           "type": "SYMBOL",
           "name": "produce_expression"
-        },
-        {
-          "type": "SYMBOL",
-          "name": "panic_expression"
         },
         {
           "type": "SYMBOL",

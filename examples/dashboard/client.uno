@@ -18,7 +18,8 @@ type Model = Model(boot: Boot, notice: String)
 function view(model: Store<Model>): VNode {
   let state = reactive.snapshot(of: model)
   let notice = reactive.select(from: model,project: (value: Model) => value.notice)
-  return ui.frag(children: [portable.node(of: pages.view(page: state.boot.page)),
+  let page = match portable.node(of: pages.view(page: state.boot.page)) | Ok(value) => value | Err(error) => ui.text(of: error.message)
+  return ui.frag(children: [page,
     ui.el(tag: "p",props: [Prop(name: "class",value: "notice"),Prop(name: "role",value: "alert")],children: [ui.signalText(of: notice,render: (value: String) => value)]),
   ])
 }
@@ -86,10 +87,12 @@ async function handle(model: Store<Model>,event: UiEvent): AsyncResult<void,ApiE
 }
 export function boot(root: String): void {
   // Validate real SSR domain state before mounting or attaching handlers.
-  let restored = match app.restoreState(stateElementId: app.stateElementId,using: contract.bootCodec) {
-    Err(error) => panic("dashboard state at " + error.path + ": " + error.message), Ok(value) => value,
+  return match app.restoreState(stateElementId: app.stateElementId,using: contract.bootCodec) {
+    Err(error) => log.error(message: "dashboard state at " + error.path + ": " + error.message),
+    Ok(restored) => {
+      let model = reactive.store(initial: Model(boot: restored,notice: ""))
+      ui.startManagedFineGrained(root: root,state: model,view: view,handle: (event: UiEvent) => handle(model: model,event: event))
+      produce void
+    },
   }
-  let model = reactive.store(initial: Model(boot: restored,notice: ""))
-  ui.startManagedFineGrained(root: root,state: model,view: view,handle: (event: UiEvent) => handle(model: model,event: event))
-  return void
 }

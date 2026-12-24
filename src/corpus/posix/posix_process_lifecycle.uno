@@ -63,13 +63,20 @@ import {
   InheritWorkingDirectory,
   NewProcessGroup,
 } from "posix:process"
+import "posix:io"
+
+/// Report a failed expectation and end the test program with status 1.
+function fail(message: String): Never {
+  io.eprint(message: message)
+  return process.exit(code: 1)
+}
 
 type ProbeError = | ProbeError
 
 function requireClosed(step: CloseStep): void {
   return match step {
     StreamClosed => void,
-    StreamCloseFailed(error) => panic("stream close failed: " + error.message),
+    StreamCloseFailed(error) => fail(message: "stream close failed: " + error.message),
   }
 }
 
@@ -93,7 +100,7 @@ function invalidInputResult<T>(
 
 function validationProbe(unused: Int): Int {
   if (unused != 0) { return 141 }
-  let nul = string.fromCodePoint(of: 0)
+  let nul = "\u{0}"
 
   let emptyPath = invalidInputResult(
     result: path.fromString(value: ""),
@@ -301,7 +308,7 @@ function interactiveProbe(unused: Int): Int {
           stdout: stdout,
           stderr: stderr,
         ) != 0) {
-          panic("interactive stream close failed")
+          fail(message: "interactive stream close failed")
         }
         abandon(child: child)
         produce 11
@@ -325,7 +332,7 @@ function interactiveProbe(unused: Int): Int {
               stdout: stdout,
               stderr: stderr,
             ) != 0) {
-              panic("interactive stream close failed")
+              fail(message: "interactive stream close failed")
             }
             abandon(child: child)
             produce 12
@@ -369,7 +376,7 @@ function interactiveProbe(unused: Int): Int {
               stdout: stdout,
               stderr: stderr,
             ) != 0) {
-              panic("interactive stream close failed")
+              fail(message: "interactive stream close failed")
             }
             abandon(child: child)
             produce 18
@@ -380,7 +387,7 @@ function interactiveProbe(unused: Int): Int {
               stdout: stdout,
               stderr: stderr,
             ) != 0) {
-              panic("interactive stream close failed")
+              fail(message: "interactive stream close failed")
             }
             abandon(child: child)
             produce 19
@@ -720,7 +727,7 @@ function runProbe(unused: Int): Int {
               ),
               environment: InheritEnvironment,
               workingDirectory: InheritWorkingDirectory,
-              input: bytes.fromIntList(of: [97, 0, 98]),
+              input: bytes.u8List(of: [97, 0, 98]),
               timeout: timeout,
               stdoutLimit: limit,
               stderrLimit: limit,
@@ -826,7 +833,7 @@ function runDuplexProbe(unused: Int): Int {
               ),
               environment: InheritEnvironment,
               workingDirectory: InheritWorkingDirectory,
-              input: doubledBytes(value: bytes.fromIntList(of: [120]), remaining: 17),
+              input: doubledBytes(value: bytes.u8(of: 120), remaining: 17),
               timeout: timeout,
               stdoutLimit: limit,
               stderrLimit: limit,

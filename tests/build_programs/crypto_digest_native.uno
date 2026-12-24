@@ -43,7 +43,7 @@ export async function main(): AsyncResult<Int, CryptoError> {
   return await emit(vectors: [
     Vector(name: "empty", key: bytes.empty, data: bytes.empty),
     Vector(name: "abc", key: bytes.fromUtf8(of: "key"), data: bytes.fromUtf8(of: "abc")),
-    Vector(name: "nul", key: bytes.fromIntList(of: [0, 1, 0]), data: bytes.fromIntList(of: [0, 0, 255, 0])),
+    Vector(name: "nul", key: bytes.u8List(of: [0, 1, 0]), data: bytes.u8List(of: [0, 0, 255, 0])),
     Vector(name: "block-key", key: bytes.fromUtf8(of: repeated(text: "k", times: 6)), data: bytes.fromUtf8(of: "message")),
     Vector(name: "long-key", key: bytes.fromUtf8(of: repeated(text: "k", times: 6) + "k"), data: bytes.fromUtf8(of: "message")),
     Vector(name: "unicode", key: bytes.fromUtf8(of: "cl\u{E9}"), data: bytes.fromUtf8(of: "d\u{E9}j\u{E0} vu \u{1F511}")),

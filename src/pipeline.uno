@@ -67,6 +67,7 @@ import {
 } from "file:./prove.uno"
 import "file:./fmt.uno" as fmt
 import "file:./fmt_trivia.uno" as fmtTrivia
+import "file:./defect.uno" as defect
 import "file:./emit_js.uno" as emitJs
 import "file:./web_manifest.uno" as webManifest
 import { type Prepared, type ExternFile } from "file:./web_manifest.uno"
@@ -159,7 +160,6 @@ import {
   EIndex,
   EPipe,
   EAwait,
-  EPanic,
   EInspect,
   Exported,
   Linear,
@@ -630,7 +630,6 @@ function tryExprWarnings(e: Expr, terminal: Pred, acc: List<Span>): List<Span> {
     EIndex(base: base, index: index, span: _) => tryExprsWarnings(items: [base, index], acc: acc),
     EPipe(op: _, subject: subject, stage: stage, span: _) => tryExprsWarnings(items: [subject, stage], acc: acc),
     EAwait(inner: inner, span: _) => tryExprWarnings(e: inner, terminal: No, acc: acc),
-    EPanic(inner: inner, span: _) => tryExprWarnings(e: inner, terminal: No, acc: acc),
     EInspect(inner: inner, span: _) => tryExprWarnings(e: inner, terminal: No, acc: acc),
     _ => acc,
   }
@@ -1165,11 +1164,16 @@ function runModuleEmitJob(job: ModuleEmitJob): LlvmCompileOutcome {
     entryPath: job.entryPath,
     useParallelDecls: job.useParallelDecls,
   )
-  let wrote = pipelineWriteFileAtomic(path: job.irFile, contents: ir)
-  return if (wrote == 0) {
-    produce LlvmCompiled
-  } else {
-    produce LlvmCompileRejected(unitFile: job.irFile, report: "write IR failed with code " + int.toString(of: wrote))
+  return match defect.reasonIn(output: ir) {
+    Some(reason) => LlvmCompileRejected(unitFile: job.irFile, report: "internal compiler error: " + reason),
+    None => {
+      let wrote = pipelineWriteFileAtomic(path: job.irFile, contents: ir)
+      produce if (wrote == 0) {
+        produce LlvmCompiled
+      } else {
+        produce LlvmCompileRejected(unitFile: job.irFile, report: "write IR failed with code " + int.toString(of: wrote))
+      }
+    },
   }
 }
 
@@ -1240,12 +1244,22 @@ function emitMissedModules(pending: List<LoadedModule>, context: ModuleEmitConte
 }
 
 function emitModuleGroup(members: List<LoadedModule>, context: ModuleEmitContext, done: EmittedModules): EmittedModules {
-  let count = match list.length(of: members) { Ok(v) => v, Err(_) => 0 }
-  let ModularBuildPlan(units, globalSigs) = emitLlvm.prepareModularMissedModules(
+  return match emitLlvm.prepareModularMissedModules(
     missedMods: members,
     allMods: context.graph.modules,
     cachedSigsTexts: done.sigs,
-  )
+  ) {
+    Err(error) => {
+      io.eprint(message: "error: internal compiler error: " + error.message)
+      produce EmittedModules(sigs: done.sigs, decls: done.decls, compiles: done.compiles, failed: Yes)
+    },
+    Ok(plan) => emitPlannedModules(plan: plan, members: members, context: context, done: done),
+  }
+}
+
+function emitPlannedModules(plan: ModularBuildPlan, members: List<LoadedModule>, context: ModuleEmitContext, done: EmittedModules): EmittedModules {
+  let count = match list.length(of: members) { Ok(v) => v, Err(_) => 0 }
+  let ModularBuildPlan(units, globalSigs) = plan
   let decls = appendMissedDecls(units: units, acc: done.decls)
   let jobs = moduleEmitJobsReversed(
     units: units, decls: decls, globalSigs: globalSigs, context: context,
@@ -1817,8 +1831,7 @@ export function linkNative(prepared: PreparedNative, profile: NativeProfile): In
 /// Native cache inputs resolved before any source graph is loaded.
 export type NativeCacheTools = NativeCacheTools(opt: String, clang: String, triple: String, processors: Int)
 
-export function nativeCacheTools(unused: Int): Result<NativeCacheTools, BuildFailure> {
-  if (unused != 0) { return panic("nativeCacheTools unused must be 0") }
+export function nativeCacheTools(): Result<NativeCacheTools, BuildFailure> {
   let selected = try match nativeTarget.resolve() {
     Err(error) => { io.eprint(message: "error: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
     Ok(value) => Ok(value),
@@ -1942,7 +1955,7 @@ export function testInput(path: String): Result<TestInput, BuildFailure> {
   }
   let files = list.sort(
     over: list.map(
-      over: testSplit(contents: listing.stdout, separator: bytes.fromIntList(of: [0]), at: 0, acc: []),
+      over: testSplit(contents: listing.stdout, separator: bytes.u8(of: 0), at: 0, acc: []),
       transform: (found: String) => if (root == path) { produce found } else { produce string.slice(of: found, from: 2, to: string.length(of: found)) },
     ),
     by: (left: String, right: String) => string.compare(left: left, right: right),
@@ -1970,7 +1983,7 @@ function testSplit(contents: Bytes, separator: Bytes, at: Int, acc: List<String>
   }
   let next = if (end == at) { produce acc } else { produce list.prepend(item: testOutputText(contents: bytes.slice(of: contents, from: at, to: end)), onto: acc) }
   return if (end < total) {
-    produce testSplit(contents: contents, separator: separator, at: match end + bytes.length(of: separator) { Ok(after) => after, Err(_) => panic("test output offset overflow") }, acc: next)
+    produce testSplit(contents: contents, separator: separator, at: match end + bytes.length(of: separator) { Ok(after) => after, Err(_) => end }, acc: next)
   } else {
     produce list.reverse(of: next)
   }
@@ -1992,7 +2005,7 @@ function testPieces(contents: Bytes, separator: Bytes, at: Int, acc: List<String
     Some(found) => testPieces(
       contents: contents,
       separator: separator,
-      at: match found + bytes.length(of: separator) { Ok(after) => after, Err(_) => panic("test output offset overflow") },
+      at: match found + bytes.length(of: separator) { Ok(after) => after, Err(_) => found },
       acc: list.prepend(item: testOutputText(contents: bytes.slice(of: contents, from: at, to: found)), onto: acc),
     ),
   }
@@ -2015,7 +2028,7 @@ function testCases(decls: List<Decl>, index: Int, acc: List<TestCase>): List<Tes
     [] => list.reverse(of: acc),
     [DTest(name: name, body: body, span: _), ...rest] => testCases(
       decls: rest,
-      index: match index + 1 { Ok(next) => next, Err(_) => panic("test index overflow") },
+      index: match index + 1 { Ok(next) => next, Err(_) => index },
       acc: list.prepend(item: TestCase(index: index, name: name, body: body), onto: acc),
     ),
     [_, ...rest] => testCases(decls: rest, index: index, acc: acc),
@@ -2023,8 +2036,8 @@ function testCases(decls: List<Decl>, index: Int, acc: List<TestCase>): List<Tes
 }
 
 /// Every source is checked as `uno check` does, whatever `--filter` selects;
-/// then one POSIX harness runs a single selected test per process, so a panic
-/// fails only its test.
+/// then one POSIX harness runs a single selected test per process, so a test that
+/// stops its process fails only itself.
 export function runTestFile(path: String, filter: Option<String>, profile: NativeProfile, workDir: String): TestFileResult {
   return match loadedRoot(path: path) {
     Err(error) => {
@@ -2055,7 +2068,7 @@ function runTestCases(path: String, root: SourceOverlay, selected: List<TestCase
   let directory = modules.dirOf(path: root.path)
   let fileName = string.slice(
     of: root.path,
-    from: match string.length(of: directory) + 1 { Ok(start) => start, Err(_) => panic("test path offset overflow") },
+    from: match string.length(of: directory) + 1 { Ok(start) => start, Err(_) => string.length(of: directory) },
     to: string.length(of: root.path),
   )
   return match testHarnessNames(directory: directory, source: root.source, prefix: "unoTestHarness", attempt: 0) {
@@ -2065,7 +2078,7 @@ function runTestCases(path: String, root: SourceOverlay, selected: List<TestCase
       // marker unknown to test code, so it cannot print a forged report.
       let marker = "@@uno-test-" + string.slice(
         of: workDir,
-        from: match string.length(of: modules.dirOf(path: workDir)) + 1 { Ok(start) => start, Err(_) => panic("test work directory offset overflow") },
+        from: match string.length(of: modules.dirOf(path: workDir)) + 1 { Ok(start) => start, Err(_) => string.length(of: workDir) },
         to: string.length(of: workDir),
       ) + "@@"
       let harness = SourceOverlay(path: names.path, source: testHarnessSource(fileName: fileName, prefix: names.prefix, marker: marker, selected: selected))
@@ -2100,7 +2113,7 @@ function runTestCases(path: String, root: SourceOverlay, selected: List<TestCase
 /// The harness module path must not exist (an overlay would shadow it) and
 /// the generated identifiers must not occur in the tested source.
 function testHarnessNames(directory: String, source: String, prefix: String, attempt: Int): Result<TestHarnessNames, BuildFailure> {
-  let next = match attempt + 1 { Ok(value) => value, Err(_) => panic("test harness name attempts overflow") }
+  let next = match attempt + 1 { Ok(value) => value, Err(_) => attempt }
   if (util.contains(s: source, needle: prefix) == Yes) {
     return testHarnessNames(directory: directory, source: source, prefix: prefix + "X", attempt: next)
   }
@@ -2121,11 +2134,11 @@ function runTestCasesIn(binary: String, path: String, marker: String, cases: Lis
     [selectedCase, ...rest] => match runTestCase(binary: binary, marker: marker, selectedCase: selectedCase) {
       TestCasePassed => {
         io.print(message: "PASS " + testDisplay(text: path) + ": " + testDisplay(text: selectedCase.name))
-        produce runTestCasesIn(binary: binary, path: path, marker: marker, cases: rest, passed: match passed + 1 { Ok(next) => next, Err(_) => panic("test count overflow") }, failed: failed)
+        produce runTestCasesIn(binary: binary, path: path, marker: marker, cases: rest, passed: match passed + 1 { Ok(next) => next, Err(_) => passed }, failed: failed)
       },
       TestCaseFailed(reason) => {
         io.print(message: "FAIL " + testDisplay(text: path) + ": " + testDisplay(text: selectedCase.name) + "\n" + util.join(parts: list.map(over: testSplit(contents: bytes.fromUtf8(of: reason), separator: bytes.fromUtf8(of: "\n"), at: 0, acc: []), transform: (line: String) => "    " + line), sep: "\n"))
-        produce runTestCasesIn(binary: binary, path: path, marker: marker, cases: rest, passed: passed, failed: match failed + 1 { Ok(next) => next, Err(_) => panic("test count overflow") })
+        produce runTestCasesIn(binary: binary, path: path, marker: marker, cases: rest, passed: passed, failed: match failed + 1 { Ok(next) => next, Err(_) => failed })
       },
     },
   }
@@ -2186,7 +2199,7 @@ function testItemsExit(items: List<Expr>): Pred {
 
 function testExprExits(e: Expr): Pred {
   return match e {
-    EReturn(inner: _, span: _) | EPanic(inner: _, span: _) => Yes,
+    EReturn(inner: _, span: _) => Yes,
     EIf(cond: _, thenItems: thenItems, elseItems: elseItems, span: _) => if (testItemsExit(items: thenItems) == Yes && testItemsExit(items: elseItems) == Yes) { produce Yes } else { produce No },
     EMatch(scrut: _, arms: arms, span: _) => match arms {
       [] => No,
@@ -2231,7 +2244,7 @@ function testHarnessSource(fileName: String, prefix: String, marker: String, sel
     + "}\n"
 }
 
-/// A test fails when it panics, exits abnormally, or returns an `Err`
+/// A test fails when its process ends before it returns or it returns an `Err`
 /// (spec §13.1). The harness classifies the outcome and reports it through
 /// its exit status; printed text is only shown, never trusted.
 function runTestCase(binary: String, marker: String, selectedCase: TestCase): TestCaseOutcome {
@@ -2254,7 +2267,7 @@ function runTestCase(binary: String, marker: String, selectedCase: TestCase): Te
           produce TestCaseFailed(reason: "exited with status " + util.intToString(n: code) + testCapturedOutput(stdout: testOutputText(contents: outputBytes), stderr: stderr))
         },
         None => TestCaseFailed(reason: match util.startsWith(s: stderr, prefix: "uno panic: ") {
-          Yes => "panicked",
+          Yes => "stopped by the runtime",
           No => "exited with status " + util.intToString(n: code) + " before returning",
         } + testCapturedOutput(stdout: testOutputText(contents: outputBytes), stderr: stderr)),
       }
@@ -2272,15 +2285,15 @@ function testReportedOutcome(contents: Bytes, marker: Bytes, at: Int): Option<Te
   return match bytes.indexOf(in: contents, needle: marker, from: at) {
     None => None,
     Some(found) => {
-      let digits = match found + bytes.length(of: marker) { Ok(value) => value, Err(_) => panic("test outcome offset overflow") }
-      let next = match found + 1 { Ok(value) => value, Err(_) => panic("test outcome offset overflow") }
+      let digits = match found + bytes.length(of: marker) { Ok(value) => value, Err(_) => found }
+      let next = match found + 1 { Ok(value) => value, Err(_) => found }
       produce match bytes.indexOf(in: contents, needle: bytes.fromUtf8(of: ":"), from: digits) {
         None => None,
         Some(colon) => match util.parseIntDecimal(s: testOutputText(contents: bytes.slice(of: contents, from: digits, to: colon))) {
           Err(_) => testReportedOutcome(contents: contents, marker: marker, at: next),
           Ok(length) => {
-            let start = match colon + 1 { Ok(value) => value, Err(_) => panic("test outcome offset overflow") }
-            let end = match start + length { Ok(value) => value, Err(_) => panic("test outcome offset overflow") }
+            let start = match colon + 1 { Ok(value) => value, Err(_) => colon }
+            let end = match start + length { Ok(value) => value, Err(_) => start }
             produce if (length >= 0 && match end + 1 { Ok(value) => value == total, Err(_) => false }) {
               produce Some(TestReport(marker: found, start: start, end: end))
             } else {
@@ -3152,7 +3165,7 @@ function llvmUnitIdentities(
     count: count,
     index: match index + 1 {
       Ok(value) => value,
-      Err(_) => panic("LLVM unit index overflow"),
+      Err(_) => index,
     },
     reversed: list.prepend(
       item: LlvmUnit(directory: directory, index: index),
@@ -6280,7 +6293,7 @@ function isLspKeyword(name: String): Pred {
     || name == "import" || name == "as" || name == "from" || name == "if"
     || name == "else" || name == "match" || name == "return" || name == "produce"
     || name == "async" || name == "await" || name == "try" || name == "extern"
-    || name == "test" || name == "panic" || name == "inspect" || name == "true"
+    || name == "test" || name == "inspect" || name == "true"
     || name == "false" || name == "void" || name == "private") {
     return Yes
   } else {
@@ -6464,7 +6477,7 @@ function lspCompletionReply(json: String, state: LspState): String {
     names: [
       "let", "function", "type", "export", "import", "as", "if", "else",
       "match", "return", "produce", "async", "await", "try", "extern",
-      "test", "panic", "inspect", "true", "false", "void", "private",
+      "test", "inspect", "true", "false", "void", "private",
     ],
     acc: "",
   )
@@ -6636,7 +6649,7 @@ function lspFieldCompletions(module: Module, fromPath: String, loaded: List<Load
       owner: Some(string.slice(of: typeName, from: 0, to: at)),
       path: "",
       loaded: loaded,
-      typeName: string.slice(of: typeName, from: match at + 2 { Ok(start) => start, Err(_) => panic("nominal offset overflow") }, to: string.length(of: typeName)),
+      typeName: string.slice(of: typeName, from: match at + 2 { Ok(start) => start, Err(_) => at }, to: string.length(of: typeName)),
     ),
     None => match lspTypeFields(decls: module.decls, allDecls: module.decls, typeName: typeName, sameModule: Yes) {
       Some(items) => items,
@@ -6745,7 +6758,7 @@ function lspFieldItems(fields: List<CtorField>, sameModule: Pred, acc: String): 
 
 /// Offset of the last `::` in a checker nominal type name.
 function lspNominalSeparator(name: String, at: Int, found: Option<Int>): Option<Int> {
-  let next = match at + 1 { Ok(value) => value, Err(_) => panic("nominal offset overflow") }
+  let next = match at + 1 { Ok(value) => value, Err(_) => at }
   return if (!(next < string.length(of: name))) {
     produce found
   } else if (util.charAt(s: name, i: at) == ":" && util.charAt(s: name, i: next) == ":") {
@@ -9659,15 +9672,16 @@ function compilerProcessExitCode(status: ExitStatus): Int {
     Exited(code) => code,
     Signaled(signal) => match 128 + signal {
       Ok(code) => code,
-      Err(_) => panic("process signal cannot be represented as CLI status: " + inspect(signal)),
+      Err(_) => 255,
     },
   }
 }
 
+/// Process output as text for a report. Output that is not text is described.
 function compilerProcessOutputText(contents: Bytes, operation: String): String {
   return match bytes.toUtf8(of: contents) {
     Some(text) => text,
-    None => panic(operation + ": process output is not valid UTF-8; bytes=" + inspect(contents)),
+    None => operation + ": process output is not valid UTF-8; bytes=" + inspect(contents),
   }
 }
 

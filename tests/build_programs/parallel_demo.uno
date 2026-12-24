@@ -19,6 +19,14 @@ import "uno:json_value" as json
 import "uno:list" as list
 import "uno:string" as string
 import "uno:uuid" as uuid
+import "posix:process"
+import "posix:io"
+
+/// Report a failed expectation and end the test program with status 1.
+function fail(message: String): Never {
+  io.eprint(message: message)
+  return process.exit(code: 1)
+}
 
 extern "<errno.h>" for posix {
   constant "EINVAL" as invalidArgument: Int
@@ -54,7 +62,7 @@ export function main(): Int {
 }
 
 function expect<T, E>(result: Result<T, E>): T {
-  return match result | Ok(value) => value | Err(error) => panic(inspect(error))
+  return match result | Ok(value) => value | Err(error) => fail(message: inspect(error))
 }
 
 function rejects(count: Int): Check {
@@ -91,10 +99,10 @@ function numbers(count: Int, into: List<Int>): List<Int> {
 
 function digest(n: Int): Bytes {
   let id = expect(result: uuid.parse(text: "123e4567-e89b-12d3-a456-426614174000"))
-  let entries = dict.from(entries: [Entry(key: n, value: uuid.toString(of: id))])
+  let entries = expect(result: dict.from(entries: [Entry(key: n, value: uuid.toString(of: id))]))
   let text = match dict.get(dict: entries, key: n) {
     Some(value) => string.toUpperCase(of: "straße/" + value),
-    None => panic("missing key"),
+    None => fail(message: "missing key"),
   }
   let source = "{\"id\":\"" + text + "\",\"index\":" + inspect(n) + ",\"metrics\":[0.25,true,null]}"
   let value = expect(result: json.parse(source: source))
@@ -134,7 +142,7 @@ function open(port: Int): =Server {
     backlog: expect(result: net.backlog(maximumPending: 32)),
   ) {
     Ok(=listener) => listener,
-    Err(error) => panic(inspect(error)),
+    Err(error) => fail(message: inspect(error)),
   }
 }
 
@@ -211,9 +219,9 @@ function descriptorCount(): Int {
   } else {
     produce opened
   }
-  if (directory == noDirectory) { return panic("cannot inspect open descriptors") }
+  if (directory == noDirectory) { return fail(message: "cannot inspect open descriptors") }
   let count = entries(directory: directory, count: 0)
-  if (closeDirectory(directory: directory).value != 0) { return panic("closedir failed") }
+  if (closeDirectory(directory: directory).value != 0) { return fail(message: "closedir failed") }
   return count
 }
 

@@ -10,5 +10,5 @@ export function main(): Int {
 }
 
 test "erased declaration" {
-  return panic("ERASED_TEST_PANIC_42")
+  return Err(Internal(value: 42))
 }

@@ -38,11 +38,11 @@ type Prefix =
   | Prefix(indent: Int, content: String)
 
 function add(a: Int, b: Int): Int {
-  return match a + b | Ok(value) => value | Err(_) => panic("YAML index overflow")
+  return match a + b | Ok(value) => value | Err(_) => a
 }
 
 function sub(a: Int, b: Int): Int {
-  return match a - b | Ok(value) => value | Err(_) => panic("YAML index overflow")
+  return match a - b | Ok(value) => value | Err(_) => a
 }
 
 function head(text: String, count: Int): String {
@@ -73,7 +73,7 @@ function indentAt(line: Bytes, at: Int): Int {
 function span(source: Bytes, start: Int, end: Int): String {
   return match bytes.toUtf8(of: bytes.slice(of: source, from: start, to: end)) {
     Some(text) => string.trim(of: text),
-    None => panic("YAML UTF-8 boundary invariant"),
+    None => "",
   }
 }
 
@@ -166,8 +166,8 @@ function untilFence(lines: List<String>, front: List<String>): Lines {
 }
 
 export function extractFrontmatter(document: String): Result<Frontmatter, YamlError> {
-  let clean = head(text: document, count: 1) == string.fromCodePoint(of: 65279) ? tail(text: document, count: 1) : document
-  let normalized = string.replaceAll(of: clean, target: string.fromCodePoint(of: 13) + "\n", with: "\n")
+  let clean = head(text: document, count: 1) == "\u{FEFF}" ? tail(text: document, count: 1) : document
+  let normalized = string.replaceAll(of: clean, target: "\u{D}" + "\n", with: "\n")
   let lines = string.split(of: normalized, separator: "\n")
 
   return match lines {
@@ -179,7 +179,7 @@ export function extractFrontmatter(document: String): Result<Frontmatter, YamlEr
 
       let first = meaningful(lines: extracted.front)
       let parsed = if (first == []) {
-        produce YamlMap(dict.from(entries: []))
+        produce YamlMap(dict.empty())
       } else {
         let value = try parseBlock(lines: first, expected: 0, depth: 0)
         produce try finishMapping(parsed: value)
@@ -225,7 +225,7 @@ function parseBlock(lines: List<String>, expected: Int, depth: Int): Result<Pars
         produce parseSequence(lines: nonempty, expected, depth, reversed: [])
       }
 
-      produce parseMapping(lines: nonempty, expected, depth, values: dict.from(entries: []))
+      produce parseMapping(lines: nonempty, expected, depth, values: dict.empty())
     },
   }
 }
@@ -457,8 +457,8 @@ function doubleQuoted(source: String, at: Int, accumulated: String): Result<Stri
     "/" => Ok("/"),
     "n" => Ok("\n"),
     "t" => Ok("\t"),
-    "r" => Ok(string.fromCodePoint(of: 13)),
-    "0" => Ok(string.fromCodePoint(of: 0)),
+    "r" => Ok("\u{D}"),
+    "0" => Ok("\u{0}"),
     _ => Err(YamlError(message: "unsupported YAML quoted escape")),
   }
 

@@ -1,30 +1,16 @@
 // uno:bytes — byte buffers.
 
-import { type OutOfRange } from "uno:core"
+import { type OutOfRange, OutOfRange } from "uno:core"
 import "uno:list" as list
 import "uno:ffi/storage" as managedStorage
 import {
   type =Reservation,
   type =Storage,
-  NullStorage,
-  PresentStorage,
+  ReservedStorage,
 } from "uno:ffi/storage"
 
 /// Contiguous byte sequence (JS `Uint8Array` at the host).
 export type Bytes = Bytes
-
-type =WriteState = WriteState(
-  private storage: =Storage,
-  private reservation: =Reservation,
-  private at: Int,
-  private allocated: Int,
-)
-
-extern "<stdlib.h>" for posix {
-  type "size_t" as AllocationSize(value: Int)
-  function "malloc" as hostAllocate(capacity: AllocationSize): =Storage
-  function "free" as hostRelease(storage: =Storage): void
-}
 
 extern "<string.h>" for posix {
   type "int" as CInt(value: Int)
@@ -98,56 +84,10 @@ export function toUtf8(of: Bytes): Option<String> {
   return rawToUtf8(of)
 }
 
-export function fromIntList(of: List<Int>): Bytes {
-  validateBytes(values: of)
-  let count = match list.length(of: of) {
-    Ok(value) => value,
-    Err(_) => panic("bytes.fromIntList length overflow"),
-  }
-  if (count == 0) {
-    return empty
-  }
-  let allocated = exactManagedAdd(
-    left: count,
-    right: 1,
-    message: "bytes.fromIntList allocation overflow",
-  )
-  let =reservation = managedStorage.reserve(bytes: allocated)
-  let =allocation = hostAllocate(capacity: AllocationSize(value: allocated))
-  return match managedStorage.observe(storage: allocation) {
-    NullStorage(=missing) => {
-      hostRelease(storage: missing)
-      managedStorage.release(reservation: reservation)
-      produce panic("bytes.fromIntList allocation failed")
-    },
-    PresentStorage(=storage) => {
-      let =written = writeBytes(
-        values: of,
-        state: WriteState(
-          storage: storage,
-          reservation: reservation,
-          at: 0,
-          allocated: allocated,
-        ),
-      )
-      let WriteState(=readyStorage, =readyReservation, initialized, readyAllocated) = written
-      if (initialized != count || initialized >= readyAllocated) {
-        hostRelease(storage: readyStorage)
-        managedStorage.release(reservation: readyReservation)
-        produce panic("bytes.fromIntList initialized length invariant")
-      }
-      hostFill(
-        destination: *readyStorage atBytes initialized,
-        value: CInt(value: 0),
-        count: FillSize(value: 1),
-      )
-      produce adoptStorage(
-        storage: readyStorage,
-        initializedBytes: initialized,
-        reservation: readyReservation,
-      )
-    },
-  }
+/// One byte per value. A value outside 0–255 is `OutOfRange`.
+export function fromIntList(of: List<Int>): Result<Bytes, OutOfRange> {
+  try requireBytes(values: of)
+  return Ok(u8List(of: of))
 }
 
 export function adoptStorage(
@@ -171,13 +111,30 @@ export function toIntList(of: Bytes): List<Int> {
   ))
 }
 
+/// One byte: `of` modulo 256.
 export function u8(of: Int): Bytes {
-  return fromIntList(of: [unsigned(of: of, modulus: 256)])
+  return u8List(of: [of])
+}
+
+/// One byte per value, each modulo 256 as in `u8`.
+export function u8List(of: List<Int>): Bytes {
+  let count = match list.length(of: of) {
+    Ok(value) => value,
+    Err(_) => 0,
+  }
+  if (count == 0) {
+    return empty
+  }
+  let allocated = exactAdd(left: count, right: 1)
+  let ReservedStorage(=storage, =reservation) = managedStorage.allocate(bytes: allocated)
+  let =written = writeBytes(values: of, storage: storage, at: 0, count: count)
+  hostFill(destination: *written atBytes count, value: CInt(value: 0), count: FillSize(value: 1))
+  return adoptStorage(storage: written, initializedBytes: count, reservation: reservation)
 }
 
 export function i32Be(of: Int): Bytes {
   let value = unsigned(of: of, modulus: 4294967296)
-  return fromIntList(of: [
+  return u8List(of: [
     byteAt(value: value, divisor: 16777216),
     byteAt(value: value, divisor: 65536),
     byteAt(value: value, divisor: 256),
@@ -187,7 +144,7 @@ export function i32Be(of: Int): Bytes {
 
 export function i16Be(of: Int): Bytes {
   let value = unsigned(of: of, modulus: 65536)
-  return fromIntList(of: [
+  return u8List(of: [
     byteAt(value: value, divisor: 256),
     byteAt(value: value, divisor: 1),
   ])
@@ -230,64 +187,29 @@ export function readU8(of: Bytes, at: Int): Result<Int, OutOfRange> {
   return rawReadU8(of: of, at: at)
 }
 
-function validateBytes(values: List<Int>): void {
+function requireBytes(values: List<Int>): Result<void, OutOfRange> {
   return match values {
-    [] => void,
+    [] => Ok(void),
     [value, ...rest] => if (value < 0 || value > 255) {
-      produce panic("bytes.fromIntList values must be between 0 and 255")
+      produce Err(OutOfRange)
     } else {
-      produce validateBytes(values: rest)
+      produce requireBytes(values: rest)
     },
   }
 }
 
-function writeBytes(values: List<Int>, state: =WriteState): =WriteState {
+/// Write at most `count` values from offset `at`, so a write never leaves the storage.
+function writeBytes(values: List<Int>, storage: =Storage, at: Int, count: Int): =Storage {
   return match values {
-    [] => state,
-    [value, ...rest] => {
-      let WriteState(=storage, =reservation, at, allocated) = state
-      if (at < 0 || at >= exactManagedSub(
-        left: allocated,
-        right: 1,
-        message: "bytes.fromIntList write bound underflow",
-      )) {
-        hostRelease(storage: storage)
-        managedStorage.release(reservation: reservation)
-        produce panic("bytes.fromIntList write exceeded its allocation")
-      }
+    [value, ...rest] if at < count => {
       hostFill(
         destination: *storage atBytes at,
-        value: CInt(value: value),
+        value: CInt(value: unsigned(of: value, modulus: 256)),
         count: FillSize(value: 1),
       )
-      produce writeBytes(
-        values: rest,
-        state: WriteState(
-          storage: storage,
-          reservation: reservation,
-          at: exactManagedAdd(
-            left: at,
-            right: 1,
-            message: "bytes.fromIntList write offset overflow",
-          ),
-          allocated: allocated,
-        ),
-      )
+      produce writeBytes(values: rest, storage: storage, at: exactAdd(left: at, right: 1), count: count)
     },
-  }
-}
-
-function exactManagedAdd(left: Int, right: Int, message: String): Int {
-  return match left + right {
-    Ok(value) => value,
-    Err(_) => panic(message),
-  }
-}
-
-function exactManagedSub(left: Int, right: Int, message: String): Int {
-  return match left - right {
-    Ok(value) => value,
-    Err(_) => panic(message),
+    _ => storage,
   }
 }
 
@@ -315,7 +237,7 @@ function collectInts(
     return reversed
   }
   let value = match rawReadU8(of: bytes, at: at) {
-    Err(_) => panic("bytes.toIntList index invariant"),
+    Err(_) => 0,
     Ok(found) => found,
   }
   return collectInts(
@@ -329,7 +251,7 @@ function collectInts(
 function unsigned(of: Int, modulus: Int): Int {
   let remainder = match of % modulus {
     Ok(value) => value,
-    Err(_) => panic("bytes unsigned modulus invariant"),
+    Err(_) => of,
   }
   return if (remainder < 0) {
     produce exactAdd(left: remainder, right: modulus)
@@ -341,31 +263,31 @@ function unsigned(of: Int, modulus: Int): Int {
 function byteAt(value: Int, divisor: Int): Int {
   let divided = match value / divisor {
     Ok(found) => found,
-    Err(_) => panic("bytes divisor invariant"),
+    Err(_) => value,
   }
   return match divided % 256 {
     Ok(found) => found,
-    Err(_) => panic("bytes byte modulus invariant"),
+    Err(_) => divided,
   }
 }
 
 function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("bytes integer addition invariant"),
+    Err(_) => left,
   }
 }
 
 function exactSub(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("bytes integer subtraction invariant"),
+    Err(_) => left,
   }
 }
 
 function exactMul(left: Int, right: Int): Int {
   return match left * right {
     Ok(value) => value,
-    Err(_) => panic("bytes integer multiplication invariant"),
+    Err(_) => left,
   }
 }

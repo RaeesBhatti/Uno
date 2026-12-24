@@ -5,8 +5,6 @@ import "uno:list" as list
 import { type Bytes } from "uno:bytes"
 import "file:./host_fs.uno" as hostFs
 import "uno:string" as string
-import "uno:dict" as dict
-import { Entry } from "uno:dict"
 import "uno:json_value" as jsonValue
 import { type Value, JsonString, JsonArray, JsonObject } from "uno:json_value"
 import "file:./modules.uno" as modules
@@ -72,15 +70,15 @@ export function prepare(
 }
 
 export function encode(prepared: Prepared): Result<String, ManifestError> {
-  let manifest = JsonObject(dict.from(entries: [
-    Entry(key: "format", value: JsonString("uno-web-v1")),
-    Entry(key: "entry", value: JsonString(prepared.entry.value)),
-    Entry(key: "sourceRoot", value: JsonString(prepared.sourceRoot)),
-    Entry(key: "libraryRoot", value: JsonString(prepared.libraryRoot)),
-    Entry(key: "runtimeOutput", value: JsonString(prepared.runtimeOutput.value)),
-    Entry(key: "modules", value: JsonArray(list.map(over: prepared.modules, transform: (artifact: Artifact) => artifactJson(source: artifact.source, output: artifact.output.value)))),
-    Entry(key: "externs", value: JsonArray(list.map(over: externFiles(prepared: prepared), transform: (file: ExternFile) => artifactJson(source: file.source, output: file.output)))),
-  ]))
+  let manifest = JsonObject({
+    "format": JsonString("uno-web-v1"),
+    "entry": JsonString(prepared.entry.value),
+    "sourceRoot": JsonString(prepared.sourceRoot),
+    "libraryRoot": JsonString(prepared.libraryRoot),
+    "runtimeOutput": JsonString(prepared.runtimeOutput.value),
+    "modules": JsonArray(list.map(over: prepared.modules, transform: (artifact: Artifact) => artifactJson(source: artifact.source, output: artifact.output.value))),
+    "externs": JsonArray(list.map(over: externFiles(prepared: prepared), transform: (file: ExternFile) => artifactJson(source: file.source, output: file.output))),
+  })
   return match jsonValue.stringify(value: manifest) {
     Ok(value) => Ok(value + "\n"),
     Err(error) => Err(ManifestError(message: "web manifest " + error.path + ": " + error.message)),
@@ -88,7 +86,7 @@ export function encode(prepared: Prepared): Result<String, ManifestError> {
 }
 
 function artifactJson(source: String, output: String): Value {
-  return JsonObject(dict.from(entries: [Entry(key: "source", value: JsonString(source)), Entry(key: "output", value: JsonString(output))]))
+  return JsonObject({ "source": JsonString(source), "output": JsonString(output) })
 }
 
 function artifactPath(value: String): Result<ArtifactPath, ManifestError> {
@@ -259,7 +257,7 @@ function rejectExternControls(path: String, at: Int): Result<void, ManifestError
   if (at == string.length(of: path)) { return Ok(void) }
   let code = string.firstUtf8Byte(of: util.charAt(s: path, i: at))
   if (code < 32 || code == 127) { return Err(ManifestError(message: "web extern path contains a URL control character")) }
-  return rejectExternControls(path: path, at: match at + 1 { Ok(value) => value, Err(_) => panic("web extern path length overflow") })
+  return rejectExternControls(path: path, at: match at + 1 { Ok(value) => value, Err(_) => at })
 }
 
 function validateOutputs(remaining: List<Artifact>, seen: List<String>, runtime: ArtifactPath): Result<void, ManifestError> {

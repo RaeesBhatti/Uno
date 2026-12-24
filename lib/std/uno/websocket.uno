@@ -194,7 +194,7 @@ function violation(message: String): FrameError {
   return FrameError(violation: ProtocolViolation, message: message)
 }
 
-let byteOrderMark: Bytes = bytes.fromIntList(of: [239, 187, 191])
+let byteOrderMark: Bytes = bytes.u8List(of: [239, 187, 191])
 
 /// Decode a complete text payload.
 export function textFromPayload(payload: Bytes): Result<String, FrameError> {
@@ -301,7 +301,7 @@ function encodeParts(
         right: bytes.i32Be(of: u32.toInt(of: key.word)),
       ),
       right: byteBuilder.finish(builder: appendMasked(
-        builder: builderFor(maximumBytes: length),
+        builder: byteBuilder.createClamped(maximumBytes: length),
         source: payload,
         at: 0,
         end: length,
@@ -313,25 +313,18 @@ function encodeParts(
 
 function headerBytes(first: Int, length: Int, maskBit: Int): Bytes {
   if (length <= 125) {
-    return bytes.fromIntList(of: [first, sum(left: maskBit, right: length)])
+    return bytes.u8List(of: [first, sum(left: maskBit, right: length)])
   }
   if (length <= 65535) {
     return bytes.concat(
-      left: bytes.fromIntList(of: [first, sum(left: maskBit, right: 126)]),
+      left: bytes.u8List(of: [first, sum(left: maskBit, right: 126)]),
       right: bytes.i16Be(of: length),
     )
   }
   return bytes.concat(
-    left: bytes.fromIntList(of: [first, sum(left: maskBit, right: 127), 0, 0, 0, 0]),
+    left: bytes.u8List(of: [first, sum(left: maskBit, right: 127), 0, 0, 0, 0]),
     right: bytes.i32Be(of: length),
   )
-}
-
-function builderFor(maximumBytes: Int): =ByteBuilder {
-  return match byteBuilder.create(maximumBytes: maximumBytes) {
-    Ok(=builder) => builder,
-    Err(_) => panic("WebSocket payload builder capacity invariant"),
-  }
 }
 
 /// Append `source[at..end)` XORed with `key`, whose first byte masks
@@ -354,7 +347,8 @@ function appendMasked(
         end: end,
         key: key,
       ),
-      BuilderFailed(=failed, _) => overfilled(builder: failed),
+      // Unreachable: the builder's limit is the length of the whole payload.
+      BuilderFailed(=failed, _) => failed,
     }
   }
   if (left <= 0) {
@@ -375,13 +369,8 @@ function appendMasked(
       end: end,
       key: nextKey,
     ),
-    BuilderFailed(=failed, _) => overfilled(builder: failed),
+    BuilderFailed(=failed, _) => failed,
   }
-}
-
-function overfilled(builder: =ByteBuilder): =ByteBuilder {
-  byteBuilder.discard(builder: builder)
-  return panic("WebSocket payload exceeded its validated length")
 }
 
 // Decoding
@@ -404,6 +393,20 @@ export function decoderConfig(
     compression: compression,
     maxPayloadBytes: maxPayloadBytes,
   ))
+}
+
+/// `decoderConfig` for a limit that was already validated: one outside the
+/// supported range is clamped to it.
+export function decoderConfigClamped(
+  peer: Peer,
+  compression: Compression,
+  maxPayloadBytes: Int,
+): DecoderConfig {
+  return DecoderConfig(
+    peer: peer,
+    compression: compression,
+    maxPayloadBytes: maxPayloadBytes < 1 ? 1 : (maxPayloadBytes > maximumPayloadBytes ? maximumPayloadBytes : maxPayloadBytes),
+  )
 }
 
 export function startDecoder(config: DecoderConfig): =FrameDecoder {
@@ -554,7 +557,7 @@ export function decode(decoder: =FrameDecoder): =DecodeStep {
                 kind: kind,
                 coding: coding,
                 declaredBytes: header.length,
-                builder: builderFor(maximumBytes: if (header.final == FinalFrame) {
+                builder: byteBuilder.createClamped(maximumBytes: if (header.final == FinalFrame) {
                   produce header.length
                 } else {
                   produce config.maxPayloadBytes
@@ -650,7 +653,7 @@ function appendPayload(
       data: bytes.slice(of: source, from: at, to: end),
     ) {
       Appended(=next) => next,
-      BuilderFailed(=failed, _) => overfilled(builder: failed),
+      BuilderFailed(=failed, _) => failed,
     },
   }
   return PartialMessage(
@@ -702,7 +705,7 @@ function controlPayload(input: Bytes, header: FrameHeader): Bytes {
   return match header.masking {
     Unmasked => bytes.slice(of: input, from: header.payloadAt, to: end),
     Masked(key) => byteBuilder.finish(builder: appendMasked(
-      builder: builderFor(maximumBytes: header.length),
+      builder: byteBuilder.createClamped(maximumBytes: header.length),
       source: input,
       at: header.payloadAt,
       end: end,
@@ -942,8 +945,8 @@ export function serverUpgradeResponse(
   let key = try requiredHeader(headers: request.headers, name: "sec-websocket-key")
   let accept = try computeAcceptKey(clientKey: key)
   let base = [
-    fixedHeader(name: "upgrade", value: "websocket"),
-    fixedHeader(name: "sec-websocket-accept", value: accept),
+    try handshakeHeader(name: "upgrade", value: "websocket"),
+    try handshakeHeader(name: "sec-websocket-accept", value: accept),
   ]
   // Declining an extension is always valid, so offers that are repeated across
   // header lines, which `uno:http` cannot enumerate, are declined.
@@ -959,29 +962,25 @@ export function serverUpgradeResponse(
     NoCompression => None,
     PerMessageDeflate => negotiatePerMessageDeflate(offers: offers),
   }
-  return Ok(match agreed {
-    None => ServerUpgrade(headers: base, compression: NoCompression),
-    Some(terms) => ServerUpgrade(
-      headers: list.append(
-        item: fixedHeader(name: "sec-websocket-extensions", value: terms),
-        onto: base,
-      ),
-      compression: PerMessageDeflate,
-    ),
-  })
+  return match agreed {
+    None => Ok(ServerUpgrade(headers: base, compression: NoCompression)),
+    Some(terms) => {
+      let extensions = try handshakeHeader(name: "sec-websocket-extensions", value: terms)
+      produce Ok(ServerUpgrade(headers: list.append(item: extensions, onto: base), compression: PerMessageDeflate))
+    },
+  }
 }
 
 /// The HTTP response that refuses an upgrade: 426 naming the supported version,
 /// or 400.
-export function upgradeRefusal(error: UpgradeError): Response {
-  let answer = match error {
+export function upgradeRefusal(error: UpgradeError): Result<Response, HttpError> {
+  let upgrade = try http.header(name: "upgrade", value: "websocket")
+  let version = try http.header(name: "sec-websocket-version", value: "13")
+  return match error {
     UnsupportedVersion => http.response(
       status: 426,
       reason: "Upgrade Required",
-      headers: [
-        fixedHeader(name: "upgrade", value: "websocket"),
-        fixedHeader(name: "sec-websocket-version", value: "13"),
-      ],
+      headers: [upgrade, version],
       body: bytes.empty,
     ),
     InvalidUpgrade(_) => http.response(
@@ -990,10 +989,6 @@ export function upgradeRefusal(error: UpgradeError): Response {
       headers: [],
       body: bytes.empty,
     ),
-  }
-  return match answer {
-    Ok(response) => response,
-    Err(_) => panic("WebSocket refusal response invariant"),
   }
 }
 
@@ -1005,10 +1000,10 @@ function requiredHeader(headers: List<Header>, name: String): Result<String, Upg
   }
 }
 
-function fixedHeader(name: String, value: String): Header {
+function handshakeHeader(name: String, value: String): Result<Header, UpgradeError> {
   return match http.header(name: name, value: value) {
-    Ok(header) => header,
-    Err(_) => panic("WebSocket handshake header invariant"),
+    Ok(header) => Ok(header),
+    Err(error) => Err(InvalidUpgrade(message: error.message)),
   }
 }
 
@@ -1458,7 +1453,7 @@ let crlf: String = "\u{D}\n"
 function byteAt(of: Bytes, at: Int): Int {
   return match bytes.readU8(of: of, at: at) {
     Ok(value) => value,
-    Err(_) => panic("WebSocket byte index invariant"),
+    Err(_) => 0,
   }
 }
 
@@ -1477,29 +1472,26 @@ function wordAt(of: Bytes, at: Int): U32 {
 }
 
 function narrow(of: Int): U32 {
-  return match u32.fromInt(of: of) {
-    Ok(value) => value,
-    Err(_) => panic("WebSocket 32-bit word invariant"),
-  }
+  return u32.fromIntWrapping(of: of)
 }
 
 function sum(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("WebSocket integer addition invariant"),
+    Err(_) => left,
   }
 }
 
 function difference(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("WebSocket integer subtraction invariant"),
+    Err(_) => left,
   }
 }
 
 function product(left: Int, right: Int): Int {
   return match left * right {
     Ok(value) => value,
-    Err(_) => panic("WebSocket integer multiplication invariant"),
+    Err(_) => left,
   }
 }

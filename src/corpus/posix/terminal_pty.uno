@@ -53,18 +53,25 @@ import {
   TerminalSpawnRejected,
   TerminalSpawnCleanupFailed,
 } from "posix:terminal"
+import "posix:io"
+
+/// Report a failed expectation and end the test program with status 1.
+function fail(message: String): Never {
+  io.eprint(message: message)
+  return process.exit(code: 1)
+}
 
 function requireClosed(step: CloseStep): void {
   return match step {
     StreamClosed => void,
-    StreamCloseFailed(error) => panic("stream close failed: " + error.message),
+    StreamCloseFailed(error) => fail(message: "stream close failed: " + error.message),
   }
 }
 
 export function main(): Int {
-  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => panic("fixture requires TMPDIR") }
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => fail(message: "fixture requires TMPDIR") }
   let shell = match process.searchPath(name: "sh") {
-    Err(error) => panic(error.message),
+    Err(error) => fail(message: error.message),
     Ok(found) => found,
   }
   let root = requiredPath(value: tempRoot)
@@ -72,7 +79,7 @@ export function main(): Int {
     name: "UNO_TERMINAL",
     value: "inherited-with-override",
   ) {
-    Err(error) => panic(error.message),
+    Err(error) => fail(message: error.message),
     Ok(found) => found,
   }
   let commandFlag = requiredArgument(value: "-c")
@@ -80,7 +87,7 @@ export function main(): Int {
     value: "printf 'ready env:%s\\n' \"$UNO_TERMINAL\"; read value; printf 'got:%s\\n' \"$value\"",
   )
   let dimensions = match terminal.dimensions(columns: 80, rows: 24) {
-    Err(error) => panic(error.message),
+    Err(error) => fail(message: error.message),
     Ok(found) => found,
   }
   return match terminal.spawn(request: TerminalRequest(
@@ -92,7 +99,7 @@ export function main(): Int {
     workingDirectory: AtDirectory(path: root),
     dimensions: dimensions,
   )) {
-    TerminalSpawnRejected(error) => panic(error.message),
+    TerminalSpawnRejected(error) => fail(message: error.message),
     TerminalSpawnCleanupFailed(=child, errors) => process.abortAfterCleanupFailure(
       process: child,
       errors: errors,
@@ -114,7 +121,7 @@ function drive(terminalProcess: =TerminalProcess): Int {
     control: =control,
   ) = terminalProcess
   let resizedDimensions = match terminal.dimensions(columns: 100, rows: 30) {
-    Err(error) => panic(error.message),
+    Err(error) => fail(message: error.message),
     Ok(found) => found,
   }
   let =resized = terminal.resize(control: control, dimensions: resizedDimensions)
@@ -186,7 +193,7 @@ function collectOutput(
   attemptsRemaining: Int,
 ): Int {
   let timeout = match stream.waitTimeout(milliseconds: 100) {
-    Err(error) => panic(error.message),
+    Err(error) => fail(message: error.message),
     Ok(found) => found,
   }
   let =waited = stream.waitReadable(stream: output, timeout: timeout)
@@ -421,14 +428,14 @@ function containsFrom(text: String, needle: String, at: Int): Int {
 
 function requiredPath(value: String): Path {
   return match path.fromString(value: value) {
-    Err(error) => panic(error.message),
+    Err(error) => fail(message: error.message),
     Ok(found) => found,
   }
 }
 
 function requiredArgument(value: String): Argument {
   return match process.argument(value: value) {
-    Err(error) => panic(error.message),
+    Err(error) => fail(message: error.message),
     Ok(found) => found,
   }
 }

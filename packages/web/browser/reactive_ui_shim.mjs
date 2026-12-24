@@ -325,6 +325,8 @@ function mountVNode(vnode, parent, before = null) {
     }
     case "Repeated":
       return mountRepeat(vnode.repeat, parent, before);
+    case "Malformed":
+      throw new Error("browser UI cannot mount this view: " + vnode.error.message);
     default:
       throw new TypeError("browser UI unknown VNode constructor " + tagOf(vnode));
   }

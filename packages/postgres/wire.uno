@@ -102,18 +102,18 @@ type MeasuredBind = MeasuredBind(count: Int, bindLength: Int)
 let maximumMessageBytes: Int = 67108864
 let maxWireI32: Int = 2147483647
 let nulByte: Bytes = bytes.u8(of: 0)
-let nulString: String = string.fromCodePoint(of: 0)
+let nulString: String = "\u{0}"
 let parseTagByte: Bytes = bytes.u8(of: 80)
 let bindTagByte: Bytes = bytes.u8(of: 66)
 let i16Zero: Bytes = bytes.i16Be(of: 0)
 let i32NegOne: Bytes = bytes.i32Be(of: -1)
 /// Describe(portal "") + Execute(portal "", max_rows 0).
-let describeExecuteUnnamed: Bytes = bytes.fromIntList(of: [
+let describeExecuteUnnamed: Bytes = bytes.u8List(of: [
   68, 0, 0, 0, 6, 80, 0,
   69, 0, 0, 0, 9, 0, 0, 0, 0, 0,
 ])
 /// Sync message: tag 'S' (83), length 4.
-let syncFrame: Bytes = bytes.fromIntList(of: [83, 0, 0, 0, 4])
+let syncFrame: Bytes = bytes.u8List(of: [83, 0, 0, 0, 4])
 
 function append(left: Bytes, right: Bytes): Bytes {
   return bytes.concat(left: left, right: right)

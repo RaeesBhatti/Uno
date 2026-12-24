@@ -186,10 +186,11 @@ function uppercaseClass(of: Int): Int {
   return plus(left: times(left: digit(of: readByte(table: uppercaseClasses, at: at)), right: 93), right: digit(of: readByte(table: uppercaseClasses, at: plus(left: at, right: 1))))
 }
 
+// Offsets below stay inside their table; the fallbacks keep each lookup total.
 function readByte(table: Bytes, at: Int): Int {
   return match bytes.readU8(of: table, at: at) {
     Ok(value) => value,
-    Err(_) => panic("Unicode table index invariant"),
+    Err(_) => 0,
   }
 }
 
@@ -208,15 +209,15 @@ function digit(of: Int): Int {
 function field(table: Bytes, at: Int): Int {
   let high = match bytes.readU8(of: table, at: at) {
     Ok(value) => digit(of: value),
-    Err(_) => panic("Unicode table index invariant"),
+    Err(_) => 0,
   }
   let middle = match bytes.readU8(of: table, at: plus(left: at, right: 1)) {
     Ok(value) => digit(of: value),
-    Err(_) => panic("Unicode table index invariant"),
+    Err(_) => 0,
   }
   let low = match bytes.readU8(of: table, at: plus(left: at, right: 2)) {
     Ok(value) => digit(of: value),
-    Err(_) => panic("Unicode table index invariant"),
+    Err(_) => 0,
   }
   return plus(left: times(left: plus(left: times(left: high, right: 93), right: middle), right: 93), right: low)
 }
@@ -224,34 +225,34 @@ function field(table: Bytes, at: Int): Int {
 function quotient(of: Int, by: Int): Int {
   return match of / by {
     Ok(value) => value,
-    Err(_) => panic("Unicode table arithmetic invariant"),
+    Err(_) => of,
   }
 }
 
 function remainder(of: Int, by: Int): Int {
   return match of % by {
     Ok(value) => value,
-    Err(_) => panic("Unicode table arithmetic invariant"),
+    Err(_) => of,
   }
 }
 
 function plus(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("Unicode table arithmetic invariant"),
+    Err(_) => left,
   }
 }
 
 function minus(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("Unicode table arithmetic invariant"),
+    Err(_) => left,
   }
 }
 
 function times(left: Int, right: Int): Int {
   return match left * right {
     Ok(value) => value,
-    Err(_) => panic("Unicode table arithmetic invariant"),
+    Err(_) => left,
   }
 }

@@ -30,12 +30,12 @@ export async function main(): AsyncResult<Int, CryptoError> {
     Vector(name: "two", password: password, salt: salt, iterations: 2, keyLength: 40),
     Vector(name: "4096", password: password, salt: salt, iterations: 4096, keyLength: 32),
     Vector(name: "unicode", password: bytes.fromUtf8(of: "pässwörd🔑"), salt: bytes.fromUtf8(of: "sält🧂"), iterations: 2, keyLength: 33),
-    Vector(name: "nul", password: bytes.fromIntList(of: [112, 97, 115, 115, 0, 119, 111, 114, 100]), salt: bytes.fromIntList(of: [115, 97, 0, 108, 116]), iterations: 2, keyLength: 32),
+    Vector(name: "nul", password: bytes.u8List(of: [112, 97, 115, 115, 0, 119, 111, 114, 100]), salt: bytes.u8List(of: [115, 97, 0, 108, 116]), iterations: 2, keyLength: 32),
     Vector(name: "empty", password: bytes.empty, salt: bytes.empty, iterations: 1, keyLength: 32),
     Vector(name: "empty-salt", password: password, salt: bytes.empty, iterations: 2, keyLength: 31),
     Vector(name: "empty-password", password: bytes.empty, salt: salt, iterations: 2, keyLength: 1),
     Vector(name: "long-password", password: bytes.fromUtf8(of: "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"), salt: salt, iterations: 2, keyLength: 64),
     Vector(name: "maximum-key", password: password, salt: salt, iterations: 1, keyLength: 1024),
-    Vector(name: "dashboard", password: bytes.fromUtf8(of: "correct-horse-dashboard"), salt: bytes.fromIntList(of: [7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7]), iterations: 100000, keyLength: 32),
+    Vector(name: "dashboard", password: bytes.fromUtf8(of: "correct-horse-dashboard"), salt: bytes.u8List(of: [7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7]), iterations: 100000, keyLength: 32),
   ])
 }

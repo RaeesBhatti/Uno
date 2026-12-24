@@ -418,28 +418,28 @@
       "authority": "tests/snapshots/corpus__octal_literal.snap"
     },
     {
-      "file": "tests/corpus/err/panic_two_args.uno",
+      "file": "tests/corpus/err/inspect_two_args.uno",
       "kind": "syntax-reject",
       "diagnostics": [
         "E0025"
       ],
-      "authority": "tests/snapshots/corpus__panic_two_args.snap"
+      "authority": "tests/snapshots/corpus__inspect_two_args.snap"
     },
     {
-      "file": "tests/corpus/err/panic_unparen.uno",
+      "file": "tests/corpus/err/inspect_unparen.uno",
       "kind": "syntax-reject",
       "diagnostics": [
         "E0025"
       ],
-      "authority": "tests/snapshots/corpus__panic_unparen.snap"
+      "authority": "tests/snapshots/corpus__inspect_unparen.snap"
     },
     {
-      "file": "tests/corpus/err/panic_zero_args.uno",
+      "file": "tests/corpus/err/inspect_zero_args.uno",
       "kind": "syntax-reject",
       "diagnostics": [
         "E0025"
       ],
-      "authority": "tests/snapshots/corpus__panic_zero_args.snap"
+      "authority": "tests/snapshots/corpus__inspect_zero_args.snap"
     },
     {
       "file": "tests/corpus/err/paren_type.uno",

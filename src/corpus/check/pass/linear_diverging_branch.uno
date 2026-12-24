@@ -1,4 +1,7 @@
-// A return/panic branch has no ownership obligations at the following join.
+// A branch that returns or never completes has no ownership obligations at the
+// following join.
+import "posix:process"
+
 type =File = File(fd: Int)
 
 type Switch =
@@ -25,7 +28,7 @@ function finish(early: Switch): Int {
 function abortOrFinish(abort: Switch): Int {
   let =file = open(seed: 2)
   if (abort == On) {
-    panic("aborted")
+    process.exit(code: 1)
   }
   return close(file: file)
 }

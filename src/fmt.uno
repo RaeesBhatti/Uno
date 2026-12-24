@@ -131,7 +131,6 @@ import {
   EAwait,
   EReturn,
   EProduce,
-  EPanic,
   EInspect,
   TENamed,
   TERecord,
@@ -500,7 +499,6 @@ function formatProofExprAt(e: Expr, indent: String): String {
     EAwait(inner: inner, span: _) => "await " + formatProofExprPrec(e: inner, indent: indent, parent: operators.postfixBinding),
     EReturn(inner: inner, span: _) => formatPrefixedExpr(e: inner, prefix: "return ", indent: indent, proof: Yes),
     EProduce(inner: inner, span: _) => formatPrefixedExpr(e: inner, prefix: "produce ", indent: indent, proof: Yes),
-    EPanic(inner: inner, span: _) => "panic(" + formatProofExprAt(e: inner, indent: indent) + ")",
     EInspect(inner: inner, span: _) => "inspect(" + formatProofExprAt(e: inner, indent: indent) + ")",
   }
 }
@@ -1466,8 +1464,7 @@ function formatBlockItemsAt(
 }
 
 function fmtIsExit(e: Expr): Pred {
-  return match e { EReturn(inner: _, span: _) => Yes, EProduce(inner: _, span: _) => Yes,
-    EPanic(inner: _, span: _) => Yes, _ => No }
+  return match e { EReturn(inner: _, span: _) | EProduce(inner: _, span: _) => Yes, _ => No }
 }
 
 function fmtBlockAlwaysExits(items: List<Expr>): Pred {
@@ -1492,7 +1489,6 @@ function fmtExprAlwaysExits(e: Expr): Pred {
   return match e {
     EReturn(inner: _, span: _) => Yes,
     EProduce(inner: _, span: _) => Yes,
-    EPanic(inner: _, span: _) => Yes,
     EBlock(items: items, span: _) => fmtBlockAlwaysExits(items: items),
     EIf(cond: _, thenItems: thenItems, elseItems: elseItems, span: _) =>
       if (fmtBlockAlwaysExits(items: thenItems) == Yes
@@ -1710,7 +1706,6 @@ function formatExprAt(e: Expr, indent: String): String {
     EAwait(inner: inner, span: _) => "await " + formatExprPrec(e: inner, indent: indent, parent: operators.postfixBinding),
     EReturn(inner: inner, span: _) => formatPrefixedExpr(e: inner, prefix: "return ", indent: indent, proof: No),
     EProduce(inner: inner, span: _) => formatPrefixedExpr(e: inner, prefix: "produce ", indent: indent, proof: No),
-    EPanic(inner: inner, span: _) => "panic(" + formatExprAt(e: inner, indent: indent) + ")",
     EInspect(inner: inner, span: _) => "inspect(" + formatExprAt(e: inner, indent: indent) + ")",
   }
 }
@@ -1740,7 +1735,7 @@ function formatPrefixedExpr(e: Expr, prefix: String, indent: String, proof: Pred
 
 function formatPipelineAt(e: Expr, indent: String, proof: Pred, column: Int): String {
   let flat = formatPipelineParts(e: e, indent: indent, proof: proof, broken: No)
-  let width = match column + string.length(of: flat) { Ok(value) => value, Err(_) => panic("formatter pipeline width overflow") }
+  let width = match column + string.length(of: flat) { Ok(value) => value, Err(_) => column }
   return if (width <= 100) {
     produce flat
   } else {
@@ -1773,7 +1768,7 @@ function formatPipelineParts(e: Expr, indent: String, proof: Pred, broken: Pred)
         PipeOptional => "|?> ",
       } + tail
     },
-    _ => panic("formatter pipeline owner must be a pipeline expression"),
+    _ => if (proof == Yes) { produce formatProofExprAt(e: e, indent: indent) } else { produce formatExprAt(e: e, indent: indent) },
   }
 }
 
@@ -2001,7 +1996,7 @@ function formatPat(pat: Pattern): String {
       produce "false"
     },
     PLitVoid => "void",
-    PResolvedCtor(resolved: _) => panic("formatter requires a parsed source pattern, received a resolved constructor pattern"),
+    PResolvedCtor(resolved: resolved) => formatPat(pat: ast.resolvedPatternSource(resolved: resolved)),
     PAlias(pattern: pattern, name: name) => formatPat(pat: pattern) + " as " + name,
     PCtor(name: name, args: args) => if (match list.length(of: args) {
       Ok(n) => n == 0,

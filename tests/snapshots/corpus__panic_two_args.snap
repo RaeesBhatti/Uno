@@ -1,8 +1,0 @@
----
-source: tests/corpus.rs
-expression: rendered
----
-error[E0025]: `panic` requires exactly one operand, found more
-  --> panic_two_args.uno:1:16
-   let v = panic(a, b)
-                  ^

@@ -43,11 +43,18 @@ import {
   BlockUntilExit,
   Exited,
 } from "posix:process"
+import "posix:io"
+
+/// Report a failed expectation and end the test program with status 1.
+function failTest(message: String): Never {
+  io.eprint(message: message)
+  return process.exit(code: 1)
+}
 
 function closeReactor(reactor: =Reactor): void {
   return match net.close(reactor: reactor) {
     Ok(_) => void,
-    Err(error) => panic("reactor close failed: " + error.message),
+    Err(error) => failTest(message: "reactor close failed: " + error.message),
   }
 }
 

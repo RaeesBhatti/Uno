@@ -10,6 +10,7 @@ import "file:./ast.uno" as ast
 import "file:./modules.uno" as modules
 import { type LoadedModule, SourceImplementation, CanonicalRuntime, OptimizedWebRuntime } from "file:./modules.uno"
 import "file:./names.uno" as nameRoles
+import "file:./defect.uno" as defect
 import {
   WebBinding, WebPatternSubject, WebKeyword, WebRuntime, WebDictionary,
   WebMatch, WebResult, WebError, WebTailMarker, WebTailArguments,
@@ -92,7 +93,6 @@ import {
   EAwait,
   EReturn,
   EProduce,
-  EPanic,
   EInspect,
   CtorNullary,
   CtorPayload,
@@ -185,10 +185,12 @@ export function emitModuleWithImports(
   )
   let types = emitTypeHelpers(decls: lowered.decls, acc: "")
   let body = emitDecls(decls: lowered.decls, overridden: overrides, acc: "")
-  return match imps {
-    Err(error) => Err(error),
-    Ok(imports) => Ok(head + imports + externImplementations + types + body
-      + emitPublicBindings(bindings: publicBindings, acc: "")),
+  let imports = try imps
+  let program = head + imports + externImplementations + types + body
+    + emitPublicBindings(bindings: publicBindings, acc: "")
+  return match defect.reasonIn(output: program) {
+    None => Ok(program),
+    Some(reason) => Err(SystemError(kind: InvalidData, operation: "emit_js", subject: Some(sourcePath), code: None, message: "internal compiler error: " + reason)),
   }
 }
 
@@ -234,7 +236,7 @@ function jsTarget(path: String): String {
 }
 
 function jsNext(index: Int): Int {
-  return match index + 1 { Ok(value) => value, Err(_) => panic("web binding path overflow") }
+  return match index + 1 { Ok(value) => value, Err(_) => index }
 }
 
 function jsResolveName(name: String, bindings: JsScope): String {
@@ -243,7 +245,7 @@ function jsResolveName(name: String, bindings: JsScope): String {
 
 function jsResolveValue(name: String, values: List<JsBinding>, sourcePath: String): String {
   return match values {
-    [] => panic("unbound value reached web lexical resolution in " + sourcePath + ": " + name),
+    [] => defect.mark(reason: "unbound value in " + sourcePath + ": " + name),
     [binding, ...rest] => if (binding.source == name) { produce binding.target } else {
       produce jsResolveValue(name: name, values: rest, sourcePath: sourcePath)
     },
@@ -531,7 +533,6 @@ function jsResolveExpr(e: Expr, bindings: JsScope, path: String): Expr {
     EAwait(inner: inner, span: span) => EAwait(inner: jsResolveExpr(e: inner, bindings: bindings, path: path + "_inner"), span: span),
     EReturn(inner: inner, span: span) => EReturn(inner: jsResolveExpr(e: inner, bindings: bindings, path: path + "_inner"), span: span),
     EProduce(inner: inner, span: span) => EProduce(inner: jsResolveExpr(e: inner, bindings: bindings, path: path + "_inner"), span: span),
-    EPanic(inner: inner, span: span) => EPanic(inner: jsResolveExpr(e: inner, bindings: bindings, path: path + "_inner"), span: span),
     EInspect(inner: inner, span: span) => EInspect(inner: jsResolveExpr(e: inner, bindings: bindings, path: path + "_inner"), span: span),
     _ => e,
   }
@@ -608,7 +609,8 @@ function jsPatternBindings(pat: Pattern, bindings: JsScope, path: String): JsSco
     PAlias(pattern: pattern, name: name) => jsPatternBindings(pat: pattern,
       bindings: jsBind(binding: JsBinding(source: name, target: jsTarget(path: path + "_alias")), bindings: bindings), path: path + "_inner"),
     PResolvedCtor(resolved: resolved) => jsPatternFieldBindings(fields: ast.resolvedConstructorFields(resolved: resolved), bindings: bindings, path: path),
-    PCtor(name: name, args: _) => panic("unresolved constructor pattern reached web binding resolution: " + name),
+    // Emitting the pattern itself reports it as unresolved.
+    PCtor(name: _, args: _) => bindings,
     PList(items: items, rest: rest) => {
       let heads = jsPatternListBindings(items: items, bindings: bindings, path: path, at: 0)
       // `..._` binds nothing (R-RELEVANT); only a named rest gets a JS binding.
@@ -645,7 +647,7 @@ function jsRenamePattern(pat: Pattern, bindings: JsScope): Pattern {
     PAlias(pattern: pattern, name: name) => PAlias(pattern: jsRenamePattern(pat: pattern, bindings: bindings), name: jsResolveName(name: name, bindings: bindings)),
     PResolvedCtor(resolved: resolved) => ast.mapResolvedConstructorFields(resolved: resolved,
       transform: (field: ConstructorPatternField) => jsRenamePattern(pat: field.pattern, bindings: bindings)),
-    PCtor(name: name, args: _) => panic("unresolved constructor pattern reached web alpha renaming: " + name),
+    PCtor(name: _, args: _) => pat,
     PList(items: items, rest: rest) => PList(items: list.map(over: items, transform: (item: Pattern) => jsRenamePattern(pat: item, bindings: bindings)),
       rest: match rest { None => None, Some(name) => Some(if (name == "_") { produce name } else { produce jsResolveName(name: name, bindings: bindings) }) }),
     _ => pat,
@@ -1340,8 +1342,6 @@ function emitTailRegionBlock(
             indent + "return " + emitTailExpr(e: inner, self: self) + ";\n",
           EProduce(inner: inner, span: _) =>
             indent + "return " + emitTailExpr(e: inner, self: self) + ";\n",
-          EPanic(inner: inner, span: _) =>
-            indent + ("return " + webRuntime + ".panic(") + emitExpr(e: inner) + ");\n",
           EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
             emitFunctionIfStatement(
               cond: cond,
@@ -1414,8 +1414,6 @@ function emitFunctionStatementBlock(
           // The checker rejects this form; never lower it as a function exit.
           produce indent + emitExpr(e: inner) + ";\n"
         },
-        EPanic(inner: inner, span: _) =>
-          indent + ("return " + webRuntime + ".panic(") + emitExpr(e: inner) + ");\n",
         EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
           emitFunctionIfStatement(
             cond: cond,
@@ -1496,7 +1494,7 @@ function emitTailMatch(
   let effect = if (asynchronous == Yes) { produce "(await (async " } else { produce "(" }
   return effect + ("function(" + webMatch + "){\n")
     + emitTailArms(arms: arms, self: self, acc: "")
-    + ("  return " + webRuntime + ".panic(\"non-exhaustive match\");\n})(") + emitExpr(e: scrut) + ")"
+    + ("  return " + webRuntime + ".runtimeTrap(\"non-exhaustive match\");\n})(") + emitExpr(e: scrut) + ")"
     + if (asynchronous == Yes) { produce ")" } else { produce "" }
 }
 
@@ -1541,8 +1539,6 @@ function emitBlockGo(items: List<Expr>, indent: String, acc: String): String {
             indent + "return " + emitExpr(e: inner) + ";\n",
           EProduce(inner: inner, span: _) =>
             indent + "return " + emitExpr(e: inner) + ";\n",
-          EPanic(inner: inner, span: _) =>
-            indent + ("return " + webRuntime + ".panic(") + emitExpr(e: inner) + ");\n",
           // The IIFE body has no self-tail marker, so no callee name matches `self`.
           EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
             emitFunctionIfStatement(
@@ -1575,7 +1571,7 @@ function emitExpr(e: Expr): String {
     EStr(value: v, span: _) => "\"" + jsEscape(s: v) + "\"",
     ETemplate(tag: tag, head: head, interpolations: interpolations, span: _) => match tag {
       None => "(" + emitTemplate(interpolations: interpolations, acc: "\"" + jsEscape(s: head) + "\"") + ")",
-      Some(_) => panic("tagged template reached web emission without canonical call lowering"),
+      Some(_) => defect.mark(reason: "a tagged template was not lowered to a call"),
     },
     // The source unit value is a keyword, not a JavaScript binding. Keep the
     // Rust backend's distinct null sentinel so Ok(void) retains its payload.
@@ -1598,7 +1594,7 @@ function emitExpr(e: Expr): String {
       UBorrow => emitExpr(e: operand),
     },
     EExternBorrowAtBytes(storage: _, offset: _, span: _) =>
-      (webRuntime + ".panic(\"POSIX byte borrowing is unavailable in web code\")"),
+      (webRuntime + ".runtimeTrap(\"POSIX byte borrowing is unavailable in web code\")"),
     EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
       ("((" + webRuntime + ".toBool(") + emitExpr(e: cond) + ")) ? (" + emitIife(items: thenItems) + ") : ("
         + emitIife(items: elseItems) + "))",
@@ -1618,20 +1614,18 @@ function emitExpr(e: Expr): String {
     ERecord(fields: fields, span: _) =>
       (webRuntime + ".record({ ") + emitRecordGo(fields: fields, acc: "", first: Yes) + " })",
     EDict(entries: entries, span: _) =>
-      (webDictionary + ".from(" + webRuntime + ".list([")
-        + emitDictEntries(entries: entries, acc: "", first: Yes) + "]))",
+      webDictionary + ".literal([" + emitDictEntries(entries: entries, acc: "", first: Yes) + "])",
     EField(base: base, name: name, span: _) => emitExpr(e: base) + "." + name,
     EOptionalField(base: base, name: name, span: _) =>
       (webRuntime + ".optionalField(") + emitExpr(e: base) + ", \""
         + jsEscape(s: name) + "\")",
     EIndex(base: base, index: index, span: _) =>
       (webRuntime + ".index(") + emitExpr(e: base) + ", " + emitExpr(e: index) + ")",
-    EPipe(op: _, subject: _, stage: _, span: _) => panic("pipe reached web emission without canonical call lowering"),
+    EPipe(op: _, subject: _, stage: _, span: _) => defect.mark(reason: "a pipe was not lowered to a call"),
     ETry(inner: inner, span: _) => (webRuntime + ".prop(") + emitExpr(e: inner) + ")",
     EAwait(inner: inner, span: _) => "(await " + emitExpr(e: inner) + ")",
     EReturn(inner: inner, span: _) => emitExpr(e: inner),
     EProduce(inner: inner, span: _) => emitExpr(e: inner),
-    EPanic(inner: inner, span: _) => (webRuntime + ".panic(") + emitExpr(e: inner) + ")",
     EInspect(inner: inner, span: _) => (webRuntime + ".inspect(") + emitExpr(e: inner) + ")",
   }
 }
@@ -1740,7 +1734,6 @@ function exprAwait(e: Expr): Pred {
     ETry(inner: inner, span: _) => exprAwait(e: inner),
     EReturn(inner: inner, span: _) => exprAwait(e: inner),
     EProduce(inner: inner, span: _) => exprAwait(e: inner),
-    EPanic(inner: inner, span: _) => exprAwait(e: inner),
     EInspect(inner: inner, span: _) => exprAwait(e: inner),
     _ => No,
   }
@@ -1825,8 +1818,7 @@ function emitDictEntries(
   return match entries {
     [] => acc,
     [item, ...rest] => {
-        let entry = (webRuntime + ".record({ [\"key\"]: ") + emitExpr(e: item.key)
-          + ", [\"value\"]: " + emitExpr(e: item.value) + " })"
+        let entry = "[" + emitExpr(e: item.key) + ", " + emitExpr(e: item.value) + "]"
         produce emitDictEntries(
           entries: rest,
           acc: match first { Yes => entry, No => acc + ", " + entry },
@@ -1857,7 +1849,7 @@ function emitLetPattern(
 ): String {
   let temporary = match value {
     EVar(name: name, span: _) => jsIdent(name: name),
-    _ => panic("web let-pattern subject was not resolved to its own binding"),
+    _ => defect.mark(reason: "a let pattern has no binding for its value"),
   }
   return indent + "if (!(" + emitPatCond(pat: pat, scrut: temporary)
     + ")) { throw new Error(\"let pattern did not match\"); }\n"
@@ -1957,13 +1949,13 @@ function emitPatCond(pat: Pattern, scrut: String): String {
       produce scrut + " === false"
     },
     PLitVoid => scrut + " === null",
-    PCtor(name: name, args: _) => panic("unresolved constructor pattern reached web codegen: " + name),
+    PCtor(name: name, args: _) => defect.mark(reason: "constructor pattern `" + name + "` was not resolved before emission"),
     PResolvedCtor(resolved: resolved) => {
       let layout = ast.resolvedConstructorLayout(resolved: resolved)
       let fields = ast.resolvedConstructorFields(resolved: resolved)
       let arity = match list.length(of: layout.value) {
         Ok(value) => value,
-        Err(_) => panic("resolved web constructor arity overflow: " + layout.name),
+        Err(_) => 0,
       }
       let base = ("(" + webRuntime + ".isCtor(") + scrut + ", \"" + jsEscape(s: layout.name) + "\") && "
         + (webRuntime + ".ctorHasArity(") + scrut + ", " + util.intToString(n: arity) + "))"
@@ -2044,7 +2036,8 @@ function emitPatBinds(pat: Pattern, scrut: String, acc: String): String {
     PLitStr(value: _) => acc,
     PLitBool(value: _) => acc,
     PLitVoid => acc,
-    PCtor(name: name, args: _) => panic("unresolved constructor pattern reached web bindings: " + name),
+    // The condition of the same pattern already carries the defect.
+    PCtor(name: _, args: _) => acc,
     PResolvedCtor(resolved: resolved) => emitCtorBinds(
       fields: ast.resolvedConstructorFields(resolved: resolved), scrut: scrut, acc: acc,
     ),

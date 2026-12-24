@@ -114,15 +114,15 @@ type ConstructorFieldsVerified = | ConstructorFieldsVerified
 export function resolveConstructorPattern<T>(
   constructor: NamedValue<List<LabeledValue<T>>>,
   fields: List<ConstructorPatternField>,
-): Result<Pattern, ConstructorPatternError> {
+): Result<ResolvedConstructorPattern, ConstructorPatternError> {
   return match list.length(of: constructor.value) {
     Err(_) => Err(ConstructorPatternError(message: "constructor layout exceeds the supported field count")),
     Ok(arity) => match validateConstructorFields(fields: fields, arity: arity, previous: None) {
       Err(error) => Err(error),
-      Ok(_) => Ok(PResolvedCtor(resolved: ResolvedConstructorPattern(
+      Ok(_) => Ok(ResolvedConstructorPattern(
         layout: NamedValue(name: constructor.name, value: constructorLayoutLabels(parameters: constructor.value)),
         fields: fields,
-      ))),
+      )),
     },
   }
 }
@@ -166,6 +166,24 @@ export function resolvedConstructorFields(
   resolved: ResolvedConstructorPattern,
 ): List<ConstructorPatternField> {
   return resolved.fields
+}
+
+/// The label of one declared field; positional fields have none.
+export function constructorFieldLabel(labels: List<Option<String>>, index: Int): Option<String> {
+  return match labels {
+    [] => None,
+    [label, ...rest] => index == 0 ? label : constructorFieldLabel(labels: rest, index: match index - 1 { Ok(next) => next, Err(_) => index }),
+  }
+}
+
+/// The source spelling of a resolved pattern.
+export function resolvedPatternSource(resolved: ResolvedConstructorPattern): Pattern {
+  return PCtor(name: resolved.layout.name, args: list.map(
+    over: resolved.fields,
+    transform: (field: ConstructorPatternField) => LabeledValue(
+      label: constructorFieldLabel(labels: resolved.layout.value, index: field.index), value: field.pattern,
+    ),
+  ))
 }
 
 /// Rewrite checked child patterns without changing their validated positions
@@ -233,7 +251,6 @@ export type Expr =
   | EAwait(inner: Expr, span: Span)
   | EReturn(inner: Expr, span: Span)
   | EProduce(inner: Expr, span: Span)
-  | EPanic(inner: Expr, span: Span)
   | EInspect(inner: Expr, span: Span)
 
 export type ExternFn = ExternFn(

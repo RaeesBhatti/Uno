@@ -82,7 +82,7 @@ be specialized at an eligible concrete call site; this does not establish a
 polymorphic theorem for arbitrary `T`. The List constructor, `prepend`
 (cons), and single-item `append` (snoc) rules are admitted only for the exact specified
 `rt:uno/list` signatures. The checker rejects other `extern` or host calls,
-I/O, async, panic, module-level values, higher-order or unknown calls,
+I/O, async, module-level values, higher-order or unknown calls,
 arithmetic, dictionaries, unsupported generics, non-tail or unproved
 recursion, and equality on any type containing `Float` (including abstract
 wrappers). A resource limit yields "not proved", never success.

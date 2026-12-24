@@ -157,7 +157,7 @@ function workerIds(remaining: Int, ids: List<Int>): List<Int> {
   if (remaining == 0) {
     return ids
   }
-  let id = match remaining - 1 | Ok(value) => value | Err(_) => panic("worker ID underflow")
+  let id = match remaining - 1 | Ok(value) => value | Err(_) => remaining
   return workerIds(remaining: id, ids: list.prepend(item: id, onto: ids))
 }
 

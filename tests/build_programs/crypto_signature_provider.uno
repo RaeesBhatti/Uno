@@ -21,7 +21,7 @@ export function main(): Result<Int, CryptoError> {
     return Ok(1)
   }
   let changedEdSignature = bytes.concat(
-    left: bytes.fromIntList(of: [0]),
+    left: bytes.u8(of: 0),
     right: bytes.slice(of: edSignature, from: 1, to: 64),
   )
   let changedEdVerified = try crypto.verifySignatureSync(
@@ -33,7 +33,7 @@ export function main(): Result<Int, CryptoError> {
   if (changedEdVerified) {
     return Ok(2)
   }
-  let malformedEdKey = bytes.fromIntList(of: [
+  let malformedEdKey = bytes.u8List(of: [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,

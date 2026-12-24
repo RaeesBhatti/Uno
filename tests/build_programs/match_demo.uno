@@ -1,5 +1,7 @@
 import "uno:log"
 
+type TestFailure = TestFailure(message: String)
+
 export function describe(of: Option<Int>): String {
   return match of {
     None => "none",
@@ -11,15 +13,15 @@ export function describe(of: Option<Int>): String {
 }
 
 /// Match a list parameter (not a const literal) so arms stay live under R-FLOW-DEAD.
-function checkList(xs: List<Int>): void {
-  return match xs {
+function checkList(xs: List<Int>): Result<void, TestFailure> {
+  return Ok(match xs {
     [] => {
       log.info(message: "empty")
       produce void
     },
     [x, ...rest] => {
       if (!(x == 1)) {
-        panic("assertion failed")
+        try Err(TestFailure(message: "assertion failed"))
       }
 
       if (!match listLength(of: rest) {
@@ -28,31 +30,41 @@ function checkList(xs: List<Int>): void {
           produce false
         },
       }) {
-        panic("assertion failed")
+        try Err(TestFailure(message: "assertion failed"))
       }
 
       produce void
     },
-  }
+  })
 }
 
-export function main(): Int {
+function checks(): Result<Int, TestFailure> {
   if (!(describe(of: None) == "none")) {
-    panic("assertion failed")
+    try Err(TestFailure(message: "assertion failed"))
   }
 
   if (!(describe(of: Some(0)) == "zero")) {
-    panic("assertion failed")
+    try Err(TestFailure(message: "assertion failed"))
   }
 
   if (!(describe(of: Some(3)) == "other")) {
-    panic("assertion failed")
+    try Err(TestFailure(message: "assertion failed"))
   }
 
-  checkList(xs: [1, 2, 3])
+  try checkList(xs: [1, 2, 3])
   log.info(message: "match ok")
 
-  return 0
+  return Ok(0)
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }
 
 function listLength(of: List<Int>): Result<Int, ArithError> {

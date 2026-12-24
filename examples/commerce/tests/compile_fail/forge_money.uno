@@ -6,7 +6,8 @@ import "posix:io" as io
 import { Money } from "file:../../money.uno"
 
 export function main(): Int {
-  let usd = match money.currencyFromCode(code: "USD") | Ok(value) => value | Err(error) => panic(error.message)
+  let usd = money.defaultCurrency
   io.print(message: inspect(Money(cents: -5, currency: usd)))
+
   return 0
 }

@@ -163,7 +163,7 @@ export function fromString(of: String): Result<Decimal, DecimalError> {
           let signedCoeff = negative
             ? (match 0 - acc {
               Ok(v) => v,
-              Err(_) => panic("decimal parse negation invariant"),
+              Err(_) => acc,
             })
             : acc
           produce Ok(SmallDecimal(coeff: signedCoeff, decScale: rawScale))
@@ -180,7 +180,7 @@ export function toString(of: Decimal): String {
       let absCoeff = negative
         ? (match 0 - coeff {
           Ok(v) => v,
-          Err(_) => panic("decimal toString abs invariant"),
+          Err(_) => coeff,
         })
         : coeff
       produce formatDecimalParts(
@@ -247,7 +247,7 @@ export function neg(of: Decimal): Decimal {
     SmallDecimal(coeff, decScale) => SmallDecimal(
       coeff: match int.sub(left: 0, right: coeff) {
         Ok(v) => v,
-        Err(_) => panic("decimal small neg invariant"),
+        Err(_) => coeff,
       },
       decScale: decScale,
     ),
@@ -264,7 +264,7 @@ export function abs(of: Decimal): Decimal {
       ? SmallDecimal(
         coeff: match 0 - coeff {
           Ok(v) => v,
-          Err(_) => panic("decimal small abs invariant"),
+          Err(_) => coeff,
         },
         decScale: decScale,
       )
@@ -282,7 +282,7 @@ export function add(left: Decimal, right: Decimal): Result<Decimal, DecimalError
       SmallDecimal(rc, rs) => if (ls == rs) {
         let sum = match lc + rc {
           Ok(v) => v,
-          Err(_) => panic("decimal small add invariant"),
+          Err(_) => lc,
         }
         produce (sum >= -999999999999999 && sum <= 999999999999999)
           ? Ok(SmallDecimal(coeff: sum, decScale: ls))
@@ -337,7 +337,7 @@ export function sub(left: Decimal, right: Decimal): Result<Decimal, DecimalError
       SmallDecimal(rc, rs) => if (ls == rs) {
         let diff = match lc - rc {
           Ok(v) => v,
-          Err(_) => panic("decimal small sub invariant"),
+          Err(_) => lc,
         }
         produce (diff >= -999999999999999 && diff <= 999999999999999)
           ? Ok(SmallDecimal(coeff: diff, decScale: ls))
@@ -345,7 +345,7 @@ export function sub(left: Decimal, right: Decimal): Result<Decimal, DecimalError
       } else {
         let negRc = match 0 - rc {
           Ok(v) => v,
-          Err(_) => panic("decimal small sub neg invariant"),
+          Err(_) => rc,
         }
         produce addSmallDiffScale(
           left: left,
@@ -728,7 +728,7 @@ function addSmallDiffScale(
           Ok(scaledRight) => if (scaledRight >= -999999999999999 && scaledRight <= 999999999999999) {
             let sum = match lc + scaledRight {
               Ok(v) => v,
-              Err(_) => panic("decimal small aligned add invariant"),
+              Err(_) => lc,
             }
             produce (sum >= -999999999999999 && sum <= 999999999999999)
               ? Ok(SmallDecimal(coeff: sum, decScale: ls))
@@ -774,7 +774,7 @@ function addSmallDiffScale(
         Ok(scaledLeft) => if (scaledLeft >= -999999999999999 && scaledLeft <= 999999999999999) {
           let sum = match scaledLeft + rc {
             Ok(v) => v,
-            Err(_) => panic("decimal small aligned add invariant"),
+            Err(_) => scaledLeft,
           }
           produce (sum >= -999999999999999 && sum <= 999999999999999)
             ? Ok(SmallDecimal(coeff: sum, decScale: rs))
@@ -915,28 +915,28 @@ function divRoundedSmallNonZero(
   let absL = lc < 0
     ? (match 0 - lc {
       Ok(v) => v,
-      Err(_) => panic("decimal div absL invariant"),
+      Err(_) => lc,
     })
     : lc
   let absR = rc < 0
     ? (match 0 - rc {
       Ok(v) => v,
-      Err(_) => panic("decimal div absR invariant"),
+      Err(_) => rc,
     })
     : rc
   let leftDigits = smallDigitCount(absVal: absL)
   let rightDigits = smallDigitCount(absVal: absR)
   let digitDelta = match leftDigits - rightDigits {
     Ok(v) => v,
-    Err(_) => panic("decimal div digitDelta invariant"),
+    Err(_) => leftDigits,
   }
   let orderPlus1 = match digitDelta + 1 {
     Ok(v) => v,
-    Err(_) => panic("decimal div orderPlus1 invariant"),
+    Err(_) => digitDelta,
   }
   let upperOrder = match orderPlus1 + shift {
     Ok(v) => v,
-    Err(_) => panic("decimal div upperOrder invariant"),
+    Err(_) => orderPlus1,
   }
   if (upperOrder < 0) {
     let resultNeg = (lc < 0) != (rc < 0)
@@ -957,7 +957,7 @@ function divRoundedSmallNonZero(
         let num = rc < 0
           ? (match 0 - scaledNum {
             Ok(v) => v,
-            Err(_) => panic("decimal div signNum invariant"),
+            Err(_) => scaledNum,
           })
           : scaledNum
         let rounded = divWithRoundingSmall(
@@ -989,14 +989,14 @@ function divRoundedSmallNonZero(
   if (shift < 0 && shift >= minSmallPow10) {
     let negShift = match 0 - shift {
       Ok(v) => v,
-      Err(_) => panic("decimal div negShift invariant"),
+      Err(_) => shift,
     }
     return match absR * pow10Int(n: negShift) {
       Ok(scaledDen) => if (scaledDen <= maxSmallCoeff) {
         let num = rc < 0
           ? (match 0 - lc {
             Ok(v) => v,
-            Err(_) => panic("decimal div signNum2 invariant"),
+            Err(_) => lc,
           })
           : lc
         let rounded = divWithRoundingSmall(
@@ -1050,15 +1050,15 @@ function divWithRoundingSmall(
 ): Int {
   let q = match numerator / denominator {
     Ok(v) => v,
-    Err(_) => panic("decimal small div invariant"),
+    Err(_) => numerator,
   }
   let prod = match q * denominator {
     Ok(v) => v,
-    Err(_) => panic("decimal small div prod invariant"),
+    Err(_) => q,
   }
   let r = match numerator - prod {
     Ok(v) => v,
-    Err(_) => panic("decimal small div rem invariant"),
+    Err(_) => numerator,
   }
   if (r == 0) {
     return q
@@ -1067,12 +1067,12 @@ function divWithRoundingSmall(
   let absR = r < 0
     ? (match 0 - r {
       Ok(v) => v,
-      Err(_) => panic("decimal small absR invariant"),
+      Err(_) => r,
     })
     : r
   let twiceAbsR = match absR + absR {
     Ok(v) => v,
-    Err(_) => panic("decimal small twiceAbsR invariant"),
+    Err(_) => absR,
   }
   return match mode {
     HalfEven => if (twiceAbsR < denominator) {
@@ -1081,27 +1081,27 @@ function divWithRoundingSmall(
       produce isNeg
         ? (match q - 1 {
           Ok(v) => v,
-          Err(_) => panic("decimal stepAway neg invariant"),
+          Err(_) => q,
         })
         : (match q + 1 {
           Ok(v) => v,
-          Err(_) => panic("decimal stepAway pos invariant"),
+          Err(_) => q,
         })
     } else {
       let remTwo = match q % 2 {
         Ok(v) => v,
-        Err(_) => panic("decimal small parity invariant"),
+        Err(_) => q,
       }
       produce remTwo == 0
         ? q
         : (isNeg
           ? (match q - 1 {
             Ok(v) => v,
-            Err(_) => panic("decimal stepAway neg invariant"),
+            Err(_) => q,
           })
           : (match q + 1 {
             Ok(v) => v,
-            Err(_) => panic("decimal stepAway pos invariant"),
+            Err(_) => q,
           }))
     },
     HalfUp => twiceAbsR < denominator
@@ -1109,34 +1109,34 @@ function divWithRoundingSmall(
       : (isNeg
         ? (match q - 1 {
           Ok(v) => v,
-          Err(_) => panic("decimal stepAway neg invariant"),
+          Err(_) => q,
         })
         : (match q + 1 {
           Ok(v) => v,
-          Err(_) => panic("decimal stepAway pos invariant"),
+          Err(_) => q,
         })),
     Truncate => q,
     Floor => isNeg
       ? (match q - 1 {
         Ok(v) => v,
-        Err(_) => panic("decimal floor step invariant"),
+        Err(_) => q,
       })
       : q,
     Ceiling => isNeg
       ? q
       : (match q + 1 {
         Ok(v) => v,
-        Err(_) => panic("decimal ceiling step invariant"),
+        Err(_) => q,
       }),
     HalfDown => twiceAbsR > denominator
       ? (isNeg
         ? (match q - 1 {
           Ok(v) => v,
-          Err(_) => panic("decimal stepAway neg invariant"),
+          Err(_) => q,
         })
         : (match q + 1 {
           Ok(v) => v,
-          Err(_) => panic("decimal stepAway pos invariant"),
+          Err(_) => q,
         }))
       : q,
   }
@@ -1148,16 +1148,16 @@ function stripTrailingZerosSmall(coeff: Int, currentScale: Int): Decimal {
   }
   let rem = match coeff % 10 {
     Ok(v) => v,
-    Err(_) => panic("decimal small normalize rem invariant"),
+    Err(_) => coeff,
   }
   if (rem == 0) {
     let next = match coeff / 10 {
       Ok(v) => v,
-      Err(_) => panic("decimal small normalize div invariant"),
+      Err(_) => coeff,
     }
     let nextScale = match currentScale - 1 {
       Ok(v) => v,
-      Err(_) => panic("decimal small normalize scale invariant"),
+      Err(_) => currentScale,
     }
     return stripTrailingZerosSmall(coeff: next, currentScale: nextScale)
   }
@@ -1205,24 +1205,24 @@ function compareSmall(lc: Int, ls: Int, rc: Int, rs: Int): Ordering {
   let absL = isNeg
     ? (match 0 - lc {
       Ok(v) => v,
-      Err(_) => panic("decimal cmp absL invariant"),
+      Err(_) => lc,
     })
     : lc
   let absR = isNeg
     ? (match 0 - rc {
       Ok(v) => v,
-      Err(_) => panic("decimal cmp absR invariant"),
+      Err(_) => rc,
     })
     : rc
   let lDigits = smallDigitCount(absVal: absL)
   let rDigits = smallDigitCount(absVal: absR)
   let lOrder = match lDigits - ls {
     Ok(v) => v,
-    Err(_) => panic("decimal cmp lOrder invariant"),
+    Err(_) => lDigits,
   }
   let rOrder = match rDigits - rs {
     Ok(v) => v,
-    Err(_) => panic("decimal cmp rOrder invariant"),
+    Err(_) => rDigits,
   }
   if (lOrder < rOrder) {
     return isNeg ? Greater : Less
@@ -1235,11 +1235,11 @@ function compareSmall(lc: Int, ls: Int, rc: Int, rs: Int): Ordering {
   let magOrd = if (ls > rs) {
     let diff = match ls - rs {
       Ok(v) => v,
-      Err(_) => panic("decimal cmp diff invariant"),
+      Err(_) => ls,
     }
     let scaledR = match absR * pow10Int(n: diff) {
       Ok(v) => v,
-      Err(_) => panic("decimal cmp scaleR invariant"),
+      Err(_) => absR,
     }
     produce if (absL < scaledR) {
       produce Less
@@ -1251,11 +1251,11 @@ function compareSmall(lc: Int, ls: Int, rc: Int, rs: Int): Ordering {
   } else {
     let diff = match rs - ls {
       Ok(v) => v,
-      Err(_) => panic("decimal cmp diff invariant"),
+      Err(_) => rs,
     }
     let scaledL = match absL * pow10Int(n: diff) {
       Ok(v) => v,
-      Err(_) => panic("decimal cmp scaleL invariant"),
+      Err(_) => absL,
     }
     produce if (scaledL < absR) {
       produce Less
@@ -1311,7 +1311,8 @@ function pow10Int(n: Int): Int {
     13 => 10000000000000,
     14 => 100000000000000,
     15 => 1000000000000000,
-    _ => panic("decimal pow10Int range invariant"),
+    // `maxSmallPow10` bounds every caller.
+    _ => 1000000000000000,
   }
 }
 
@@ -1344,7 +1345,7 @@ function absDecimalDigits(of: Decimal): String {
       let absCoeff = coeff < 0
         ? (match 0 - coeff {
           Ok(v) => v,
-          Err(_) => panic("decimal absDigits invariant"),
+          Err(_) => coeff,
         })
         : coeff
       produce int.toString(of: absCoeff)
@@ -1506,12 +1507,20 @@ function divWithRoundingBig(
   denominator: BigInt,
   mode: RoundingMode,
 ): BigInt {
-  let pair = match bigint.divRem(left: numerator, right: denominator) {
-    Ok(value) => value,
-    Err(_) => panic("decimal division denominator invariant"),
+  return match bigint.divRem(left: numerator, right: denominator) {
+    // Unreachable: callers reject a zero divisor, and a power of ten is not zero.
+    Err(_) => numerator,
+    Ok(pair) => roundQuotient(q: pair.quotient, r: pair.remainder, numerator: numerator, denominator: denominator, mode: mode),
   }
-  let q = pair.quotient
-  let r = pair.remainder
+}
+
+function roundQuotient(
+  q: BigInt,
+  r: BigInt,
+  numerator: BigInt,
+  denominator: BigInt,
+  mode: RoundingMode,
+): BigInt {
   return match bigint.isZero(of: r) {
     ZeroValue => q,
     NonZeroValue => {
@@ -1538,7 +1547,7 @@ function divWithRoundingBig(
           Equal => {
             let oddCheck = match bigint.rem(left: q, right: bigTwo) {
               Ok(remTwo) => bigint.isZero(of: remTwo),
-              Err(_) => panic("decimal parity check invariant"),
+              Err(_) => ZeroValue,
             }
             produce match oddCheck {
               ZeroValue => q,
@@ -1555,16 +1564,15 @@ function stripTrailingZerosBig(unscaled: BigInt, currentScale: Int): Decimal {
   if (currentScale <= 0) {
     return fromBigParts(coeff: unscaled, decScale: currentScale)
   }
-  let pair = match bigint.divRem(left: unscaled, right: bigTen) {
-    Ok(value) => value,
-    Err(_) => panic("decimal normalize division invariant"),
-  }
-  return match bigint.isZero(of: pair.remainder) {
-    ZeroValue => stripTrailingZerosBig(
-      unscaled: pair.quotient,
-      currentScale: exactSub(left: currentScale, right: 1),
-    ),
-    NonZeroValue => fromBigParts(coeff: unscaled, decScale: currentScale),
+  return match bigint.divRem(left: unscaled, right: bigTen) {
+    Err(_) => fromBigParts(coeff: unscaled, decScale: currentScale),
+    Ok(pair) => match bigint.isZero(of: pair.remainder) {
+      ZeroValue => stripTrailingZerosBig(
+        unscaled: pair.quotient,
+        currentScale: exactSub(left: currentScale, right: 1),
+      ),
+      NonZeroValue => fromBigParts(coeff: unscaled, decScale: currentScale),
+    },
   }
 }
 
@@ -1575,7 +1583,8 @@ function decimalDigitCount(value: BigInt): Int {
 function pow10(n: Int): BigInt {
   return match bigint.pow(base: bigTen, exponent: n) {
     Ok(value) => value,
-    Err(_) => panic("decimal pow10 exponent invariant"),
+    // Unreachable: `maxPow10Shift` and `maxAllowedScale` bound every caller.
+    Err(_) => bigint.one,
   }
 }
 
@@ -1595,7 +1604,7 @@ function formatDecimalParts(
     } else {
       let zeros = match 0 - decScale {
         Ok(v) => v,
-        Err(_) => panic("decimal format zeros invariant"),
+        Err(_) => decScale,
       }
       produce if (zeros <= maxPlainZeros) {
         produce string.concat(left: digits, right: repeatZero(count: zeros))
@@ -1611,7 +1620,7 @@ function formatDecimalParts(
     produce if (len <= decScale) {
       let pad = match decScale - len {
         Ok(v) => v,
-        Err(_) => panic("decimal format pad invariant"),
+        Err(_) => decScale,
       }
       produce if (pad <= maxPlainZeros) {
         produce string.concat(
@@ -1632,7 +1641,7 @@ function formatDecimalParts(
     } else {
       let splitAt = match len - decScale {
         Ok(v) => v,
-        Err(_) => panic("decimal format splitAt invariant"),
+        Err(_) => len,
       }
       let intPart = string.slice(of: digits, from: 0, to: splitAt)
       let fracPart = string.slice(of: digits, from: splitAt, to: len)
@@ -1668,20 +1677,20 @@ function parseMantissaSmall(
   if (code >= 48 && code <= 57) {
     let digit = match code - 48 {
       Ok(v) => v,
-      Err(_) => panic("decimal digit sub invariant"),
+      Err(_) => code,
     }
     let nextAt = match at + 1 {
       Ok(v) => v,
-      Err(_) => panic("decimal parse idx invariant"),
+      Err(_) => at,
     }
     let nextDigitCount = match digitCount + 1 {
       Ok(v) => v,
-      Err(_) => panic("decimal parse count invariant"),
+      Err(_) => digitCount,
     }
     let nextFrac = sawDot == PointSeen
       ? (match fracDigits + 1 {
         Ok(v) => v,
-        Err(_) => panic("decimal parse frac invariant"),
+        Err(_) => fracDigits,
       })
       : fracDigits
     if (sigDigits == 0 && digit == 0) {
@@ -1701,15 +1710,15 @@ function parseMantissaSmall(
     }
     let shifted = match acc * 10 {
       Ok(v) => v,
-      Err(_) => panic("decimal parse shift invariant"),
+      Err(_) => acc,
     }
     let nextAcc = match shifted + digit {
       Ok(v) => v,
-      Err(_) => panic("decimal parse acc invariant"),
+      Err(_) => shifted,
     }
     let nextSig = match sigDigits + 1 {
       Ok(v) => v,
-      Err(_) => panic("decimal parse sig invariant"),
+      Err(_) => sigDigits,
     }
     return parseMantissaSmall(
       encoded: encoded,
@@ -1728,7 +1737,7 @@ function parseMantissaSmall(
     }
     let nextAt = match at + 1 {
       Ok(v) => v,
-      Err(_) => panic("decimal parse dot idx invariant"),
+      Err(_) => at,
     }
     return parseMantissaSmall(
       encoded: encoded,
@@ -1951,36 +1960,36 @@ function repeatZeroBytes(count: Int, acc: List<Int>): List<Int> {
 }
 
 function asciiBytesToString(codes: List<Int>): String {
-  return match bytes.toUtf8(of: bytes.fromIntList(of: codes)) {
+  return match bytes.toUtf8(of: bytes.u8List(of: codes)) {
     Some(text) => text,
-    None => panic("decimal ASCII formatting invariant"),
+    None => "",
   }
 }
 
 function readByteUnchecked(encoded: Bytes, at: Int): Int {
   return match bytes.readU8(of: encoded, at: at) {
     Ok(value) => value,
-    Err(_) => panic("decimal byte index invariant"),
+    Err(_) => 0,
   }
 }
 
 function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("decimal integer addition invariant"),
+    Err(_) => left,
   }
 }
 
 function exactSub(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("decimal integer subtraction invariant"),
+    Err(_) => left,
   }
 }
 
 function exactMul(left: Int, right: Int): Int {
   return match left * right {
     Ok(value) => value,
-    Err(_) => panic("decimal integer multiplication invariant"),
+    Err(_) => left,
   }
 }

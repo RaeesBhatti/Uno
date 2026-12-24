@@ -13,54 +13,65 @@ import { type =Builder, Appended, LimitExceeded } from "uno:text/builder"
 
 export type Prop = Prop(name: String, value: String)
 
+/// Why a tree is not HTML: an unsafe tag or attribute name, or children that the
+/// element cannot have.
+export type HtmlError = HtmlError(message: String)
+
 export type Node =
   | El(private name: String, props: List<Prop>, children: List<Node>)
   | Text(value: String)
   | Frag(children: List<Node>)
   /// Trusted, already-rendered markup. Keep private data out of this boundary.
   | Raw(private html: String)
+  /// An element that `el` rejected. `render` reports `error` for the whole tree.
+  | Malformed(private error: HtmlError)
 
 /// JSX element constructor. HTML grammar is ASCII case-insensitive; output
-/// preserves the supplied spelling. Invalid children fail at construction.
+/// preserves the supplied spelling. An invalid element becomes a node that
+/// `render` rejects.
 export function el(tag: String, props: List<Prop>, children: List<Node>): Node {
-  requireSafeName(value: tag, kind: "tag")
-  validateProps(props: props)
-  requireChildren(tag: tag, children: children)
-  return El(name: tag, props: props, children: children)
+  return match validElement(tag: tag, props: props, children: children) {
+    Ok(_) => El(name: tag, props: props, children: children),
+    Err(error) => Malformed(error: error),
+  }
 }
 
-/// Panic unless `el` accepts this element. Adapters with their own node type
-/// apply the same HTML grammar without building a `Node`.
-export function validateElement(tag: String, attributes: List<String>, children: List<Node>): void {
-  requireSafeName(value: tag, kind: "tag")
-  validateAttributes(names: attributes)
+function validElement(tag: String, props: List<Prop>, children: List<Node>): Result<void, HtmlError> {
+  try requireSafeName(value: tag, kind: "tag")
+  try validateProps(props: props)
   return requireChildren(tag: tag, children: children)
 }
 
-function validateAttributes(names: List<String>): void {
+/// Whether `el` accepts this element. Adapters with their own node type apply
+/// the same HTML grammar without building a `Node`.
+export function validateElement(tag: String, attributes: List<String>, children: List<Node>): Result<void, HtmlError> {
+  try requireSafeName(value: tag, kind: "tag")
+  try validateAttributes(names: attributes)
+  return requireChildren(tag: tag, children: children)
+}
+
+function validateAttributes(names: List<String>): Result<void, HtmlError> {
   return match names {
-    [] => void,
-    [name, ...rest] => {
-      requireSafeName(value: name, kind: "attribute")
-      produce validateAttributes(names: rest)
+    [] => Ok(void),
+    [name, ...rest] => match requireSafeName(value: name, kind: "attribute") {
+      Err(error) => Err(error),
+      Ok(_) => validateAttributes(names: rest),
     },
   }
 }
-
-function requireChildren(tag: String, children: List<Node>): void {
+function requireChildren(tag: String, children: List<Node>): Result<void, HtmlError> {
   return match classifyElement(name: tag) {
     VoidElement => match children {
-      [] => void,
-      [_, ..._] => panic("uno:html void elements must not have children: " + tag),
+      [] => Ok(void),
+      [_, ..._] => Err(HtmlError(message: "void element `" + tag + "` must not have children")),
     },
     RawTextElement => validateRawChildren(children: children),
-    NormalElement => void,
+    NormalElement => Ok(void),
   }
 }
 
-/// Construct a validated attribute for portable or browser HTML adapters.
+/// Construct an attribute. `el` validates its name.
 export function prop(name: String, value: String): Prop {
-  requireSafeName(value: name, kind: "attribute")
   return Prop(name: name, value: value)
 }
 
@@ -79,16 +90,25 @@ export function frag(children: List<Node>): Node {
   return Frag(children: children)
 }
 
+/// A node that `render` rejects with `error`, for adapters with their own node type.
+export function malformed(error: HtmlError): Node {
+  return Malformed(error: error)
+}
+
 export function raw(trustedHtml: String): Node {
   return Raw(html: trustedHtml)
 }
 
-export function render(node: Node): String {
+export function render(node: Node): Result<String, HtmlError> {
   return renderTasks(tasks: [Visit(node: node)])
 }
 
 export function escape(value: String): String {
-  return renderTasks(tasks: [scan(value: value)])
+  return match renderTasks(tasks: [scan(value: value)]) {
+    Ok(escaped) => escaped,
+    // Unreachable: only an element can be malformed.
+    Err(_) => "",
+  }
 }
 
 type RawBoundary = AfterLessThan | NoLessThan
@@ -112,6 +132,7 @@ type Output =
   | End
   | Chunk(value: String, pending: List<Task>)
   | Slice(source: String, from: Int, to: Int, pending: List<Task>)
+  | Rejected(error: HtmlError)
 
 function scan(value: String): Task {
   let input = bytes.fromUtf8(of: value)
@@ -172,6 +193,7 @@ function nextOutput(tasks: List<Task>): Output {
     [Literal(value), ...rest] => Chunk(value: value, pending: rest),
     [Visit(Text(value)), ...rest] => nextOutput(tasks: list.prepend(item: scan(value: value), onto: rest)),
     [Visit(Raw(html)), ...rest] => Chunk(value: html, pending: rest),
+    [Visit(Malformed(error)), ..._] => Rejected(error: error),
     [Visit(Frag(children)), ...rest] => nextOutput(tasks: list.prepend(item: Children(nodes: children), onto: rest)),
     [Visit(El(name, props, children)), ...rest] => Chunk(value: "<", pending: list.prepend(
       item: Literal(value: name), onto: list.prepend(
@@ -191,7 +213,7 @@ function nextOutput(tasks: List<Task>): Output {
         source: value, input: input, at: 0, end: bytes.length(of: input), remaining: remaining, boundary: boundary,
       ), onto: rest))
     },
-    [RawChildren([_, ..._], _), ..._] => panic("uno:html script/style children must be text nodes"),
+    [RawChildren([_, ..._], _), ..._] => Rejected(error: rawChildrenError),
     // Raw children are one tokenizer stream. Carry the last input byte across
     // empty and nonempty Text nodes; generated Closing tasks never enter it.
     [RawScan(source, input, at, end, remaining, boundary), ...rest] => if (at == end) {
@@ -202,7 +224,7 @@ function nextOutput(tasks: List<Task>): Output {
       ), onto: rest))
     } else {
       let stop = rawRunEnd(input: input, at: at, end: end)
-      let last = byteAt(input: input, at: match stop - 1 { Ok(value) => value, Err(_) => panic("uno:html raw run underflow") })
+      let last = byteAt(input: input, at: match stop - 1 { Ok(value) => value, Err(_) => stop })
       produce Slice(source: source, from: at, to: stop, pending: list.prepend(item: RawScan(
         source: source, input: input, at: stop, end: end, remaining: remaining,
         boundary: if (last == 60) { produce AfterLessThan } else { produce NoLessThan },
@@ -251,37 +273,45 @@ function nextOutput(tasks: List<Task>): Output {
   }
 }
 
-function renderTasks(tasks: List<Task>): String {
-  let size = outputSize(tasks: tasks, size: 0)
+function renderTasks(tasks: List<Task>): Result<String, HtmlError> {
+  let size = try outputSize(tasks: tasks, size: 0)
   return writeOutput(tasks: tasks, builder: textBuilder.create(
     maximumBytes: size,
     firstAllocationBytes: exactAdd(left: size, right: 1),
   ))
 }
 
-function outputSize(tasks: List<Task>, size: Int): Int {
+function outputSize(tasks: List<Task>, size: Int): Result<Int, HtmlError> {
   return match nextOutput(tasks: tasks) {
-    End => size,
+    End => Ok(size),
+    Rejected(error) => Err(error),
     Chunk(value, pending) => outputSize(tasks: pending, size: exactAdd(left: size, right: string.utf8ByteLength(of: value))),
-    Slice(_, from, to, pending) => outputSize(tasks: pending, size: exactAdd(left: size, right: match to - from { Ok(value) => value, Err(_) => panic("uno:html slice underflow") })),
+    Slice(_, from, to, pending) => outputSize(tasks: pending, size: exactAdd(left: size, right: match to - from { Ok(value) => value, Err(_) => to })),
   }
 }
 
-function writeOutput(tasks: List<Task>, builder: =Builder): String {
+function writeOutput(tasks: List<Task>, builder: =Builder): Result<String, HtmlError> {
   return match nextOutput(tasks: tasks) {
-    End => textBuilder.finish(builder: builder),
+    End => match textBuilder.finish(builder: builder) {
+      Ok(text) => Ok(text),
+      Err(_) => Err(HtmlError(message: "rendered HTML is not UTF-8")),
+    },
+    Rejected(error) => {
+      textBuilder.discard(builder: builder)
+      produce Err(error)
+    },
     Chunk(value, pending) => match textBuilder.appendSlice(builder: builder, source: value, from: 0, to: string.utf8ByteLength(of: value)) {
       Appended(=next) => writeOutput(tasks: pending, builder: next),
       LimitExceeded(=owner) => {
         textBuilder.discard(builder: owner)
-        produce panic("uno:html output exceeds its derived byte size")
+        produce Err(HtmlError(message: "rendered HTML exceeds its measured size"))
       },
     },
     Slice(source, from, to, pending) => match textBuilder.appendSlice(builder: builder, source: source, from: from, to: to) {
       Appended(=next) => writeOutput(tasks: pending, builder: next),
       LimitExceeded(=owner) => {
         textBuilder.discard(builder: owner)
-        produce panic("uno:html output exceeds its derived byte size")
+        produce Err(HtmlError(message: "rendered HTML exceeds its measured size"))
       },
     },
   }
@@ -290,32 +320,32 @@ function writeOutput(tasks: List<Task>, builder: =Builder): String {
 function byteAt(input: Bytes, at: Int): Int {
   return match bytes.readU8(of: input, at: at) {
     Ok(value) => value,
-    Err(_) => panic("uno:html byte offset invariant"),
+    Err(_) => 0,
   }
 }
 
 function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("uno:html output byte size overflow"),
+    Err(_) => left,
   }
 }
 
-function validateProps(props: List<Prop>): void {
+function validateProps(props: List<Prop>): Result<void, HtmlError> {
   return match props {
-    [] => void,
-    [Prop(name, _), ...rest] => {
-      requireSafeName(value: name, kind: "attribute")
-      produce validateProps(props: rest)
+    [] => Ok(void),
+    [Prop(name, _), ...rest] => match requireSafeName(value: name, kind: "attribute") {
+      Err(error) => Err(error),
+      Ok(_) => validateProps(props: rest),
     },
   }
 }
 
-function requireSafeName(value: String, kind: String): void {
+function requireSafeName(value: String, kind: String): Result<void, HtmlError> {
   let input = bytes.fromUtf8(of: value)
   let end = bytes.length(of: input)
   if (end == 0) {
-    panic("uno:html unsafe " + kind + " name: " + value)
+    return Err(HtmlError(message: "empty " + kind + " name"))
   }
   let first = byteAt(input: input, at: 0)
   let validStart = if (kind == "tag") {
@@ -328,9 +358,9 @@ function requireSafeName(value: String, kind: String): void {
     }
   }
   if (validStart == 0 || safeNameFrom(input: input, at: 1, end: end) == 0) {
-    panic("uno:html unsafe " + kind + " name: " + value)
+    return Err(HtmlError(message: "unsafe " + kind + " name: " + value))
   }
-  return void
+  return Ok(void)
 }
 
 function safeNameLetter(character: Int): Int {
@@ -367,13 +397,9 @@ type ElementKind = NormalElement | VoidElement | RawTextElement
 
 // Both construction and serialization derive grammar from the sole stored
 // name. No independently stored category can disagree with caller spelling.
+// The name is already safe, so it is ASCII and lowercases by ASCII rules.
 function classifyElement(name: String): ElementKind {
-  let input = bytes.fromUtf8(of: name)
-  let end = bytes.length(of: input)
-  let folded = asciiFold(input: input, at: 0, end: end, builder: textBuilder.create(
-    maximumBytes: end, firstAllocationBytes: exactAdd(left: end, right: 1),
-  ))
-  return match folded {
+  return match string.toLowerCase(of: name) {
     "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input"
     | "link" | "meta" | "param" | "source" | "track" | "wbr" => VoidElement,
     "script" | "style" => RawTextElement,
@@ -381,25 +407,12 @@ function classifyElement(name: String): ElementKind {
   }
 }
 
-function asciiFold(input: Bytes, at: Int, end: Int, builder: =Builder): String {
-  if (at == end) { return textBuilder.finish(builder: builder) }
-  let byte = byteAt(input: input, at: at)
-  let folded = if (byte >= 65 && byte <= 90) {
-    produce exactAdd(left: byte, right: 32)
-  } else { produce byte }
-  return match textBuilder.appendByte(builder: builder, byte: folded) {
-    Appended(=next) => asciiFold(input: input, at: exactAdd(left: at, right: 1), end: end, builder: next),
-    LimitExceeded(=owner) => {
-      textBuilder.discard(builder: owner)
-      produce panic("uno:html ASCII name exceeds its derived byte size")
-    },
-  }
-}
+let rawChildrenError: HtmlError = HtmlError(message: "script/style children must be text nodes")
 
-function validateRawChildren(children: List<Node>): void {
+function validateRawChildren(children: List<Node>): Result<void, HtmlError> {
   return match children {
-    [] => void,
+    [] => Ok(void),
     [Text(_), ...rest] => validateRawChildren(children: rest),
-    [_, ..._] => panic("uno:html script/style children must be text nodes"),
+    [_, ..._] => Err(rawChildrenError),
   }
 }

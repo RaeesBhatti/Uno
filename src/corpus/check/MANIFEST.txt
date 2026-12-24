@@ -403,7 +403,10 @@ fail/function_hole_nominal.uno fail
 fail/template_tag_generic_mismatch.uno fail
 fail/return_in_expression.uno fail
 fail/produce_in_expression.uno fail
-fail/panic_non_string.uno fail
+fail/panic_statement.uno E0300
+fail/bounded_text_byte_range.uno E0401
+fail/panic_match_arm.uno E0300
+pass/panic_is_an_ordinary_name.uno pass
 fail/schema_shape_pipe_call.uno fail
 fail/module_let_linear_leak.uno fail
 pass/module_let_prior_read.uno pass

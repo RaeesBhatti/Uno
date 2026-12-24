@@ -1,4 +1,7 @@
 import "file:./provider.uno" as provider
+import "uno:log"
+
+type TestFailure = TestFailure(message: String)
 
 type Pair = Pair(value: Int, marker: Int)
 type Special = Special(constructor: String, value: Int)
@@ -31,7 +34,7 @@ function recursion(remaining: Int, sum: Int): Int {
 }
 function shadowSelf(recursion: (value: Int) => Int): Int { return recursion(value: 42) }
 
-export function main(): Int {
+function checks(): Result<Int, TestFailure> {
   let cents = cents(value: 42)
   let value = parameter(value: cents)
   let capture = (value: Int) => if (value > 0) {
@@ -47,7 +50,17 @@ export function main(): Int {
   if (second == 42 && punned == 42 && provider.default == 42 && imported() == 42
     && pattern() == 42 && capture(value: 42) == 42 && special.constructor == "payload" && special.value == 42
     && recursion(remaining: 10000, sum: 0) == 10000 && selfShadow == 42) {
-    return 0
+    return Ok(0)
   }
-  return panic("web lexical binding identities or payload fields were not preserved")
+  return Err(TestFailure(message: "web lexical binding identities or payload fields were not preserved"))
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }

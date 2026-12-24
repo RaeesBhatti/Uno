@@ -1,6 +1,6 @@
 function f(unused: Int): Int {
   unused
   return
-  panic()
+  inspect()
   0
 }

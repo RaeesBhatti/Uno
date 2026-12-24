@@ -327,6 +327,11 @@ export type =PoolAcquireStep =
 export type =PoolReleaseStep =
   | PoolReleased(pool: =ConnectionPool)
   | PoolDiscarded(pool: =ConnectionPool, error: PostgresError)
+  | PoolForeign(pool: =ConnectionPool, lease: =PoolLease, client: =Client)
+
+export type =LeaseReleaseStep =
+  | LeaseReleased(pool: =ConnectionPool)
+  | LeaseForeign(pool: =ConnectionPool, lease: =PoolLease)
 
 type =PoolTransportStep =
   | PoolTransportConnected(transport: =PoolTransport, client: =Client)
@@ -532,7 +537,7 @@ export async function acquire(pool: =ConnectionPool): AsyncResult<=PoolAcquireSt
           ),
           error: error,
         )),
-        Err(_) => panic("PostgreSQL pool connection lost its TLS context"),
+        Err(error) => Err(error),
       }
     },
   }
@@ -551,8 +556,8 @@ function pooledClient(client: =Client, pool: Identity): =Client {
 
 /// Return a live client and its lease. An open transaction is rolled back and
 /// unread notifications are dropped before the client is reused; a client that
-/// cannot be reused is closed (`PoolDiscarded`) and its slot freed. Panics when
-/// the lease or the client belongs to another pool.
+/// cannot be reused is closed (`PoolDiscarded`) and its slot freed. A lease or
+/// client of another pool is handed back untouched (`PoolForeign`).
 export function release(
   pool: =ConnectionPool,
   lease: =PoolLease,
@@ -567,12 +572,27 @@ export function release(
     idle: =idle,
   ) = pool
   let PoolLease(pool: leasedFrom) = lease
-  requirePool(expected: identity, found: Some(leasedFrom), subject: "lease")
   let Client(
     link: =link, buffer: buffer, transactionStatus: status,
-    pendingNotifications: _, pool: openedBy,
+    pendingNotifications: pending, pool: openedBy,
   ) = client
-  requirePool(expected: identity, found: openedBy, subject: "client")
+  if (issuedBy(pool: identity, owner: Some(leasedFrom)) == Foreign || issuedBy(pool: identity, owner: openedBy) == Foreign) {
+    return PoolForeign(
+      pool: ConnectionPool(
+        identity: identity,
+        configuration: configuration,
+        transport: transport,
+        maximum: maximum,
+        count: count,
+        idle: idle,
+      ),
+      lease: PoolLease(pool: leasedFrom),
+      client: Client(
+        link: link, buffer: buffer, transactionStatus: status,
+        pendingNotifications: pending, pool: openedBy,
+      ),
+    )
+  }
   return match reusableClient(client: Client(
     link: link, buffer: buffer, transactionStatus: status,
     pendingNotifications: noNotifications, pool: openedBy,
@@ -600,9 +620,9 @@ export function release(
 }
 
 /// Free the slot of a client that no longer exists, because an operation
-/// reported its connection lost or the caller closed it. Panics when the lease
-/// belongs to another pool.
-export function releaseLost(pool: =ConnectionPool, lease: =PoolLease): =ConnectionPool {
+/// reported its connection lost or the caller closed it. A lease of another pool
+/// is handed back untouched (`LeaseForeign`).
+export function releaseLost(pool: =ConnectionPool, lease: =PoolLease): =LeaseReleaseStep {
   let ConnectionPool(
     identity: identity,
     configuration: configuration,
@@ -612,23 +632,29 @@ export function releaseLost(pool: =ConnectionPool, lease: =PoolLease): =Connecti
     idle: =idle,
   ) = pool
   let PoolLease(pool: leasedFrom) = lease
-  requirePool(expected: identity, found: Some(leasedFrom), subject: "lease")
-  return ConnectionPool(
+  let origin = issuedBy(pool: identity, owner: Some(leasedFrom))
+  let =current = ConnectionPool(
     identity: identity,
     configuration: configuration,
     transport: transport,
     maximum: maximum,
-    count: poolDecrement(count: count),
+    count: origin == Issued ? poolDecrement(count: count) : count,
     idle: idle,
   )
+  return match origin {
+    Issued => LeaseReleased(pool: current),
+    Foreign => LeaseForeign(pool: current, lease: PoolLease(pool: leasedFrom)),
+  }
 }
 
-function requirePool(expected: Identity, found: Option<Identity>, subject: String): void {
-  return match found {
-    None => panic("PostgreSQL pool cannot take back a " + subject + " it did not issue"),
-    Some(owner) => match identities.compare(left: expected, right: owner) {
-      SameIdentity => void,
-      DifferentIdentity => panic("PostgreSQL pool cannot take back a " + subject + " from another pool"),
+type PoolOrigin = Issued | Foreign
+
+function issuedBy(pool: Identity, owner: Option<Identity>): PoolOrigin {
+  return match owner {
+    None => Foreign,
+    Some(issuer) => match identities.compare(left: pool, right: issuer) {
+      SameIdentity => Issued,
+      DifferentIdentity => Foreign,
     },
   }
 }
@@ -710,17 +736,14 @@ function closePoolIdle(
 function poolIncrement(count: Int): Int {
   return match count + 1 {
     Ok(value) => value,
-    Err(_) => panic("PostgreSQL pool count overflow"),
+    Err(_) => count,
   }
 }
 
 function poolDecrement(count: Int): Int {
-  if (count < 1) {
-    return panic("PostgreSQL pool count underflow")
-  }
   return match count - 1 {
     Ok(value) => value,
-    Err(_) => panic("PostgreSQL pool count underflow"),
+    Err(_) => count,
   }
 }
 
@@ -774,7 +797,7 @@ function dequeueNotification(queue: NotificationQueue): Option<DequeuedNotificat
         newest: newest,
         size: match size - first.size {
           Ok(value) => value,
-          Err(_) => panic("PostgreSQL notification queue size underflow"),
+          Err(_) => size,
         },
       ),
     )),
@@ -816,7 +839,7 @@ function queueNotification(
       let length = bytes.length(of: body)
       let size = match pending.size + length {
         Ok(value) => value,
-        Err(_) => panic("PostgreSQL notification queue size overflow"),
+        Err(_) => pending.size,
       }
       produce if (size > maximumBufferedBytes) {
         produce Err(Protocol(message: "unread PostgreSQL notifications exceed 67108864 bytes"))
@@ -878,7 +901,7 @@ function deadlineAfter(milliseconds: Int): Result<Int, PostgresError> {
     Err(error) => Err(Transport(error: error)),
     Ok(now) => match now + milliseconds {
       Ok(deadline) => Ok(deadline),
-      Err(_) => panic("PostgreSQL deadline overflow"),
+      Err(_) => Err(Protocol(message: "PostgreSQL timeout exceeds the range of the monotonic clock")),
     },
   }
 }
@@ -892,7 +915,7 @@ function millisecondsUntil(deadline: Int): Result<Int, PostgresError> {
     } else {
       produce match deadline - now {
         Ok(left) => Ok(left),
-        Err(_) => panic("PostgreSQL deadline overflow"),
+        Err(_) => Ok(0),
       }
     },
   }
@@ -982,7 +1005,10 @@ export async function openListener(
           reactor: ready,
           listener: Listener(session: session, timeoutMilliseconds: timeoutMilliseconds),
         )),
-        _ => panic("PostgreSQL listener requires exactly one session"),
+        _ => {
+          abandonReactor(reactor: ready)
+          produce Ok(ListenerOpenFailed(error: Protocol(message: "PostgreSQL listener did not open exactly one session")))
+        },
       }
     },
   }
@@ -1061,7 +1087,7 @@ function awaitListenerCommand(
         reactor: reactor, pool: pool, error: listenerCommandTimedOut,
       ),
       Ok(left) => match net.waitTimeout(milliseconds: left) {
-        Err(_) => panic("PostgreSQL listener wait timeout invalid"),
+        Err(error) => failListenerCommand(reactor: reactor, pool: pool, error: Transport(error: error)),
         Ok(timeout) => match net.wait(reactor: reactor, timeout: timeout) {
           Ready(=next, event) => match eventFor(connection: connection, event: event) {
             Err(error) => failListenerCommand(reactor: next, pool: pool, error: error),
@@ -1146,7 +1172,7 @@ function recoverListener(
         ), fields: fields,
       ),
     },
-    _ => panic("PostgreSQL listener session lost"),
+    _ => ListenerCommandFailed(reactor: reactor, error: Protocol(message: "PostgreSQL listener lost its session")),
   }
 }
 
@@ -1676,7 +1702,7 @@ export function tlsConfig(caBundlePath: Option<String>): Result<TlsConfig, Confi
   return match caBundlePath {
     None => Ok(TlsConfig(caBundlePath: None)),
     Some(path) => if (string.length(of: path) == 0
-      || string.contains(of: path, substring: string.fromCodePoint(of: 0))) {
+      || string.contains(of: path, substring: "\u{0}")) {
       produce Err(ConfigError(message: "PostgreSQL TLS CA bundle path must be non-empty and NUL-free"))
     } else {
       produce Ok(TlsConfig(caBundlePath: Some(path)))

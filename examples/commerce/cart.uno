@@ -13,7 +13,7 @@ import "uno:json" as json
 import { type Codec } from "uno:codec"
 import { type DecodeError, Keep, Drop } from "uno:core"
 import "file:./money.uno" as money
-import { type Money, type Currency } from "file:./money.uno"
+import { type Money, type MoneyError, type Currency } from "file:./money.uno"
 import "file:./product.uno" as product
 import { type Image, type SelectedOption, type Variant, type Product } from "file:./product.uno"
 
@@ -27,19 +27,25 @@ export type CartLine = CartLine(quantity: Int, unitPrice: Money, merchandise: Me
 /// Lines in insertion order (the modal sorts them for display).
 export type Cart = Cart(lines: List<CartLine>, currency: Currency)
 
-export function lineTotal(of: CartLine): Money {
-  return match money.times(of: of.unitPrice, quantity: of.quantity) {
-    Ok(value) => value,
-    Err(error) => panic("cart line total: " + error.message),
-  }
+/// Fails when the amount is too large to represent.
+export function lineTotal(of: CartLine): Result<Money, MoneyError> {
+  return money.times(of: of.unitPrice, quantity: of.quantity)
 }
 
 /// `cost.subtotalAmount` and `cost.totalAmount`: the sum of line totals.
-export function total(of: Cart): Money {
-  return list.fold(over: of.lines, from: money.zero(currency: of.currency), with: (sum: Money, line: CartLine) => match money.plus(left: sum, right: lineTotal(of: line)) {
-    Ok(value) => value,
-    Err(error) => panic("cart total: " + error.message),
-  })
+export function total(of: Cart): Result<Money, MoneyError> {
+  return sumLines(rest: of.lines, sum: money.zero(currency: of.currency))
+}
+
+function sumLines(rest: List<CartLine>, sum: Money): Result<Money, MoneyError> {
+  return match rest {
+    [] => Ok(sum),
+    [line, ...others] => {
+      let amount = try lineTotal(of: line)
+      let next = try money.plus(left: sum, right: amount)
+      produce sumLines(rest: others, sum: next)
+    },
+  }
 }
 
 /// `cost.totalTaxAmount` is always zero (no tax calculation exists locally).
@@ -48,7 +54,7 @@ export function tax(of: Cart): Money {
 }
 
 export function totalQuantity(of: Cart): Int {
-  return list.fold(over: of.lines, from: 0, with: (sum: Int, line: CartLine) => match sum + line.quantity | Ok(value) => value | Err(_) => panic("cart quantity overflow"))
+  return list.fold(over: of.lines, from: 0, with: (sum: Int, line: CartLine) => match sum + line.quantity | Ok(value) => value | Err(_) => sum)
 }
 
 /// The line that holds `variantId`, if any.
@@ -96,7 +102,7 @@ function changed(line: CartLine, update: Update): CartLine {
 }
 
 function increment(value: Int): Int {
-  return match value + 1 | Ok(next) => next | Err(_) => panic("cart quantity overflow")
+  return match value + 1 | Ok(next) => next | Err(_) => value
 }
 
 /// Upstream `createEmptyCart`: shown when the visitor has no cart yet.

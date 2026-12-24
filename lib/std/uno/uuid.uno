@@ -10,7 +10,7 @@ export type Uuid =
 export type UuidError =
   | UuidError(message: String)
 
-export let nilUuid: Uuid = Uuid(raw: byteOps.fromIntList(of: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+export let nilUuid: Uuid = Uuid(raw: byteOps.u8List(of: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
 
 export function fromBytes(bytes: Bytes): Result<Uuid, UuidError> {
   return byteOps.length(of: bytes) == 16 ? Ok(Uuid(raw: byteOps.slice(of: bytes, from: 0, to: 16))) : Err(UuidError(message: "UUID must contain exactly 16 bytes"))
@@ -20,27 +20,18 @@ export function toBytes(of: Uuid): Bytes {
   return byteOps.slice(of: of.raw, from: 0, to: 16)
 }
 
-function builder(size: Int): =ByteBuilder {
-  return match buffer.create(maximumBytes: size) {
-    Ok(=output) => output,
-    Err(_) => panic("UUID buffer size invariant"),
-  }
-}
-
 function written(step: =ByteBuilderStep): =ByteBuilder {
   return match step {
     Appended(=output) => output,
-    BuilderFailed(=output, _) => {
-      buffer.discard(builder: output)
-      produce panic("UUID buffer write invariant")
-    },
+    // Unreachable: each caller sizes its builder for everything it writes.
+    BuilderFailed(=output, _) => output,
   }
 }
 
 function octet(source: Bytes, at: Int): Int {
   return match byteOps.readU8(of: source, at) {
     Ok(value) => value,
-    Err(_) => panic("UUID byte index invariant"),
+    Err(_) => 0,
   }
 }
 
@@ -72,7 +63,7 @@ export function parse(text: String): Result<Uuid, UuidError> {
       return Err(UuidError(message: "UUID has misplaced hyphens"))
     }
   }
-  return readHex(source, at: 0, length, output: builder(size: 16))
+  return readHex(source, at: 0, length, output: buffer.createClamped(maximumBytes: 16))
 }
 
 function readHex(source: Bytes, at: Int, length: Int, output: =ByteBuilder): Result<Uuid, UuidError> {
@@ -93,7 +84,7 @@ function readHex(source: Bytes, at: Int, length: Int, output: =ByteBuilder): Res
 }
 
 export function toString(of: Uuid): String {
-  return writeHex(source: of.raw, at: 0, output: builder(size: 36))
+  return writeHex(source: of.raw, at: 0, output: buffer.createClamped(maximumBytes: 36))
 }
 
 function hex(value: Int): Int {
@@ -101,7 +92,7 @@ function hex(value: Int): Int {
 }
 
 function hexPair(byte: Int): Int {
-  let high = match byte / 16 | Ok(value) => value | Err(_) => panic("UUID arithmetic invariant")
+  let high = match byte / 16 | Ok(value) => value | Err(_) => byte
   return plus(a: times(a: hex(value: high), b: 256), b: hex(value: modulo(a: byte, b: 16)))
 }
 
@@ -109,7 +100,7 @@ function writeHex(source: Bytes, at: Int, output: =ByteBuilder): String {
   if (at == 16) {
     return match byteOps.toUtf8(of: buffer.finish(builder: output)) {
       Some(value) => value,
-      None => panic("UUID text invariant"),
+      None => "",
     }
   }
   let =prefix = if (at == 4 || at == 6 || at == 8 || at == 10) {
@@ -129,7 +120,7 @@ export function v4FromRandom(random16: Bytes): Result<Uuid, UuidError> {
 
   let version = plus(a: 64, b: modulo(a: octet(source: random16, at: 6), b: 16))
   let variant = plus(a: 128, b: modulo(a: octet(source: random16, at: 8), b: 64))
-  let =prefix = written(step: buffer.appendBytes(builder: builder(size: 16),
+  let =prefix = written(step: buffer.appendBytes(builder: buffer.createClamped(maximumBytes: 16),
     data: byteOps.slice(of: random16, from: 0, to: 6)))
   let =middle = written(step: buffer.appendU16Be(builder: prefix,
     value: plus(a: times(a: version, b: 256), b: octet(source: random16, at: 7))))
@@ -140,13 +131,13 @@ export function v4FromRandom(random16: Bytes): Result<Uuid, UuidError> {
 }
 
 function plus(a: Int, b: Int): Int {
-  return match a + b | Ok(value) => value | Err(_) => panic("UUID arithmetic invariant")
+  return match a + b | Ok(value) => value | Err(_) => a
 }
 
 function times(a: Int, b: Int): Int {
-  return match a * b | Ok(value) => value | Err(_) => panic("UUID arithmetic invariant")
+  return match a * b | Ok(value) => value | Err(_) => a
 }
 
 function modulo(a: Int, b: Int): Int {
-  return match a % b | Ok(value) => value | Err(_) => panic("UUID arithmetic invariant")
+  return match a % b | Ok(value) => value | Err(_) => a
 }

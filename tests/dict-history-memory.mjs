@@ -5,12 +5,14 @@ import {
   Entry,
   changeSince,
   filter,
-  from,
+  from as checkedFrom,
   insert,
   map,
   remove,
 } from "../lib/runtime/std/uno/dict.web.mjs";
 import { Drop, Keep } from "../lib/runtime/std/uno/core.web.mjs";
+
+const from = (entries) => checkedFrom(entries).value;
 
 test("Dict deltas keep direct-successor identity while the caller retains the predecessor", () => {
   const before = from([Entry(1, 10), Entry(2, 20)]);
@@ -36,8 +38,9 @@ test("keeping the latest Dict does not keep predecessor Dicts or their entries a
   const core = new URL("../lib/runtime/std/uno/core.web.mjs", import.meta.url).href;
   const source = `
     import assert from "node:assert/strict";
-    import { Entry, from, insert, remove, map, filter, changeSince } from ${JSON.stringify(runtime)};
+    import { Entry, from as checkedFrom, insert, remove, map, filter, changeSince } from ${JSON.stringify(runtime)};
     import { Drop, Keep } from ${JSON.stringify(core)};
+    const from = (entries) => checkedFrom(entries).value;
     const mutations = [
       (dict) => insert(dict, 1, 11),
       (dict) => insert(dict, 3, 30),

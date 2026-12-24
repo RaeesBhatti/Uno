@@ -66,7 +66,6 @@
   "value"
   "where"
   "test"
-  "panic"
   "inspect"
 ] @keyword
 
@@ -109,11 +108,6 @@
   "await"
   "try"
 ] @keyword.control
-
-[
-  "panic"
-  "inspect"
-] @keyword.exception
 
 ; Visibility on shape fields (`private items: List<T>`). R-PRIVATE-FIELD.
 "private" @keyword
@@ -264,7 +258,6 @@
 (map_entry value: (type_identifier) @constant)
 (block (type_identifier) @constant)
 (if_expression condition: (type_identifier) @constant)
-(panic_expression argument: (type_identifier) @constant)
 (inspect_expression argument: (type_identifier) @constant)
 (lambda_expression body: (type_identifier) @constant)
 

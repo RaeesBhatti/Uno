@@ -196,9 +196,9 @@ function countDigits(value: String, at: Int, found: Int): Int {
   if (at >= string.length(of: value)) {
     return found
   }
-  let next = match at + 1 | Ok(index) => index | Err(_) => panic("bounded index")
+  let next = match at + 1 | Ok(index) => index | Err(_) => at
   let digit = string.slice(of: value, from: at, to: next)
-  return countDigits(value: value, at: next, found: string.contains(of: "0123456789", substring: digit) ? match found + 1 | Ok(count) => count | Err(_) => panic("bounded count") : found)
+  return countDigits(value: value, at: next, found: string.contains(of: "0123456789", substring: digit) ? match found + 1 | Ok(count) => count | Err(_) => found : found)
 }
 
 /// `getSupportedMimeType(["image/avif", "image/webp"], accept)`: the

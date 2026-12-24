@@ -9,6 +9,9 @@ import "uno:list" as list
 import "uno:string" as string
 import "file:./unboxed_abi_fields_module.uno" as shapes
 import { type Panel, type PanelState, Open, Shut, type Size, Size } from "file:./unboxed_abi_fields_module.uno"
+import "uno:log"
+
+type TestFailure = TestFailure(message: String)
 
 extern "<string.h>" for posix {
   type "size_t" as HostSize(value: Int)
@@ -45,14 +48,14 @@ type Bad = | Bad(reason: String)
 function plus(left: Int, right: Int): Int {
   return match left + right {
     Ok(sum) => sum,
-    Err(_) => panic("unexpected overflow"),
+    Err(_) => left,
   }
 }
 
 function minus(left: Int, right: Int): Int {
   return match left - right {
     Ok(difference) => difference,
-    Err(_) => panic("unexpected underflow"),
+    Err(_) => left,
   }
 }
 
@@ -61,17 +64,17 @@ function text(stem: String, n: Int): String {
   return stem + "-" + inspect(n)
 }
 
-function check(name: String, actual: String, wanted: String): void {
+function check(name: String, actual: String, wanted: String): Result<void, TestFailure> {
   if (actual != wanted) {
-    panic(name + ": expected " + wanted + ", found " + actual)
+    try Err(TestFailure(message: name + ": expected " + wanted + ", found " + actual))
   }
-  return void
+  return Ok(void)
 }
 
 /// `check` as one counted assertion.
-function expect(name: String, actual: String, wanted: String): Int {
-  check(name: name, actual: actual, wanted: wanted)
-  return 1
+function expect(name: String, actual: String, wanted: String): Result<Int, TestFailure> {
+  try check(name: name, actual: actual, wanted: wanted)
+  return Ok(1)
 }
 
 // ---- fields
@@ -91,15 +94,15 @@ function describe(of: Drawing): String {
 }
 
 /// The base is the result of a call, so nothing else keeps it alive.
-function temporaries(): Int {
+function temporaries(): Result<Int, TestFailure> {
   return expect(name: "temporary bases", actual: drawing(n: 3).outline.to.name + drawing(n: 4).caption + inspect(point(n: 5).y), wanted: "p-13c-46")
 }
 
-function nestedFields(): Int {
+function nestedFields(): Result<Int, TestFailure> {
   let shared = drawing(n: 1)
   let first = describe(of: shared)
   let again = describe(of: shared)
-  check(name: "nested fields", actual: first, wanted: "p-1p-11s-1c-1[1, 1, 2, 11, 12]")
+  try check(name: "nested fields", actual: first, wanted: "p-1p-11s-1c-1[1, 1, 2, 11, 12]")
   return expect(name: "nested fields again", actual: again + shared.caption, wanted: first + "c-1")
 }
 
@@ -117,10 +120,10 @@ function joined(state: PanelState): String {
   return chosen.name + other.name
 }
 
-function foreignLayouts(): Int {
+function foreignLayouts(): Result<Int, TestFailure> {
   let local = Pair(first: text(stem: "a", n: 1), second: text(stem: "b", n: 2))
   let foreign = shapes.pair(first: 9)
-  check(name: "same type name", actual: local.first + local.second + inspect(foreign.first) + foreign.second, wanted: "a-1b-29s9")
+  try check(name: "same type name", actual: local.first + local.second + inspect(foreign.first) + foreign.second, wanted: "a-1b-29s9")
   let panel = shapes.panel(title: "t", width: 5)
   let size: Size = panel.size
   let resized = Size(width: size.height, height: size.width)
@@ -161,22 +164,22 @@ function crateCount<T>(of: Crate<T>): Int {
   return of.count
 }
 
-function genericFields(): Int {
+function genericFields(): Result<Int, TestFailure> {
   let words = Crate(content: text(stem: "w", n: 1), count: 2)
   let numbers: Crate<Int> = Crate(content: 40, count: 3)
-  check(name: "generic fields", actual: words.content + inspect([numbers.content, crateCount(of: words), crateCount(of: numbers)]), wanted: "w-1[40, 2, 3]")
+  try check(name: "generic fields", actual: words.content + inspect([numbers.content, crateCount(of: words), crateCount(of: numbers)]), wanted: "w-1[40, 2, 3]")
   return expect(name: "type variable", actual: hidden(value: text(stem: "h", n: 1), rest: []) + inspect(hidden(value: 4, rest: [5])), wanted: "h-15")
 }
 
-function otherLayouts(): Int {
+function otherLayouts(): Result<Int, TestFailure> {
   let holder = Holder(value: text(stem: "v", n: 1), count: 6)
   let source = text(stem: "host", n: 1)
   let length = hostLength(of: *source)
   let entries: List<Entry<String, String>> = dict.toList(dict: {"k": text(stem: "e", n: 1)})
-  let status = match inspectFile(descriptor: 40) { Ok(found) => found, Err(_) => panic("host status failed") }
+  let status = match inspectFile(descriptor: 40) { Ok(found) => found, Err(_) => try Err(TestFailure(message: "host status failed")) }
   let viewed: FileStatus = status
-  check(name: "value field", actual: holder.value + inspect([holder.count, length.value]), wanted: "v-1[6, 6]")
-  check(name: "host record", actual: inspect(viewed.regular) + inspect(viewed.size), wanted: "true42")
+  try check(name: "value field", actual: holder.value + inspect([holder.count, length.value]), wanted: "v-1[6, 6]")
+  try check(name: "host record", actual: inspect(viewed.regular) + inspect(viewed.size), wanted: "true42")
   return expect(name: "literal entry", actual: list.fold(over: entries, from: "", with: (accumulated: String, item: Entry<String, String>) => accumulated + item.key + item.value), wanted: "ke-1")
 }
 
@@ -185,14 +188,14 @@ function measure(meter: =Meter, by: Int): =Meter {
   return Meter(label: label, total: plus(left: total, right: by))
 }
 
-function callableField(): Int {
+function callableField(): Result<Int, TestFailure> {
   let offset = plus(left: 3, right: 4)
   let handler = Handler(run: (n: Int) => plus(left: n, right: offset), name: text(stem: "f", n: 1))
   let Meter(label, total) = measure(meter: measure(meter: Meter(label: text(stem: "m", n: 1), total: 1), by: 2), by: 3)
   return expect(name: "callable field", actual: inspect(handler.run(n: 1)) + handler.name + label + inspect(total), wanted: "8f-1m-16")
 }
 
-function captured(): Int {
+function captured(): Result<Int, TestFailure> {
   let made = point(n: 8)
   let names = list.map(over: [1, 2], transform: (item: Int) => made.name + inspect(plus(left: made.x, right: item)))
   return expect(name: "captured record", actual: inspect(names) + made.name, wanted: "[\"p-89\", \"p-810\"]p-8")
@@ -252,7 +255,7 @@ function regionTail(n: Int, limit: Int): Int {
 }
 
 function half(of: Float): Float {
-  return match of * 0.5 { Ok(halved) => halved, Err(_) => panic("unexpected float overflow") }
+  return match of * 0.5 { Ok(halved) => halved, Err(_) => of }
 }
 
 function shrink(of: Float, times: Int): Float {
@@ -272,31 +275,31 @@ function chained(n: Int): Result<Int, Bad> {
   return Ok(plus(left: once, right: twice))
 }
 
-function deepCalls(): Int {
-  check(name: "self tail call", actual: inspect(countDown(n: 3000000, total: 0)), wanted: "4500001500000")
-  check(name: "mutual tail call", actual: inspect(has(even: 3000001)), wanted: "false")
-  check(name: "closure tail call", actual: inspect(relay(n: 3000000)), wanted: "8")
+function deepCalls(): Result<Int, TestFailure> {
+  try check(name: "self tail call", actual: inspect(countDown(n: 3000000, total: 0)), wanted: "4500001500000")
+  try check(name: "mutual tail call", actual: inspect(has(even: 3000001)), wanted: "false")
+  try check(name: "closure tail call", actual: inspect(relay(n: 3000000)), wanted: "8")
   return expect(name: "variable tail call", actual: inspect(viaVariable(n: 3000000)), wanted: "9")
 }
 
-function words(): Int {
+function words(): Result<Int, TestFailure> {
   let one = plus(left: 0, right: 1)
   let label = text(stem: "l", n: one)
   let mixed = shapes.mixed(a: one, label: label, b: one == 1 ? Open : Shut, c: half(of: 3.0), d: 2, e: 3, f: 4, g: 5, h: -6, tail: label, i: Shut, j: 1e-3)
-  check(name: "mixed operands", actual: mixed, wanted: "[1, 2, 3, 4, 5, -6]l-1[Open, Shut][1.5, 0.001]l-1")
-  check(
+  try check(name: "mixed operands", actual: mixed, wanted: "[1, 2, 3, 4, 5, -6]l-1[Open, Shut][1.5, 0.001]l-1")
+  try check(
     name: "imported words",
     actual: inspect([shapes.clamp(value: 9, low: 0, high: 5), shapes.clamp(value: -9, low: -4, high: 5)]) + inspect(shapes.has(text: label, atLeast: 4))
       + inspect(shapes.pick(state: one == 2 ? Open : Shut, left: 1.0, right: 2.25)),
     wanted: "[5, -4]false2.25",
   )
-  check(name: "region tail", actual: inspect(regionTail(n: 0, limit: 100)), wanted: "30")
-  check(name: "float loop", actual: inspect(shrink(of: 1024.0, times: 12)), wanted: "0.25")
+  try check(name: "region tail", actual: inspect(regionTail(n: 0, limit: 100)), wanted: "30")
+  try check(name: "float loop", actual: inspect(shrink(of: 1024.0, times: 12)), wanted: "0.25")
   return expect(name: "extreme", actual: inspect(shapes.clamp(value: -9007199254740991, low: -9007199254740991, high: 0)), wanted: "-9007199254740991")
 }
 
 /// A function value keeps the tagged convention at both of its entries.
-function references(): Int {
+function references(): Result<Int, TestFailure> {
   let summed = list.fold(over: [1, 2, 3], from: 0, with: (accumulated: Int, item: Int) => plus(left: accumulated, right: item))
   let halves = list.map(over: [1.0, 3.0], transform: (item: Float) => half(of: item))
   let direct = list.map(over: [4, 5], transform: (item: Int) => has(even: item))
@@ -308,7 +311,7 @@ function outcome(of: Result<Int, Bad>): String {
   return match of { Ok(value) => "ok" + inspect(value), Err(Bad(reason)) => reason }
 }
 
-function results(): Int {
+function results(): Result<Int, TestFailure> {
   return expect(
     name: "results",
     actual: outcome(of: chained(n: 6)) + outcome(of: chained(n: 2)) + outcome(of: chained(n: -1)) + outcome(of: checked(n: 9007199254740991, scale: 9007199254740991)),
@@ -335,7 +338,7 @@ function churn(n: Int, seen: List<String>): List<String> {
   return churn(n: minus(left: n, right: 1), seen: n < 4 ? list.prepend(item: result + item, onto: seen) : seen)
 }
 
-function cells(): Int {
+function cells(): Result<Int, TestFailure> {
   let shared = text(stem: "c", n: 1)
   let listed = [shared, text(stem: "c", n: 2), shared]
   let grown = list.append(item: shared, onto: list.prepend(item: text(stem: "c", n: 0), onto: listed))
@@ -343,8 +346,8 @@ function cells(): Int {
   let traversed = list.fold(over: grown, from: 0, with: (accumulated: Int, item: String) => plus(left: accumulated, right: string.length(of: item)))
   let extended = list.prepend(item: shared, onto: grown)
   let both = [Some(shared), Some(shared), None]
-  check(name: "wrapper churn", actual: inspect(churn(n: 1000, seen: [])), wanted: "[\"ok:i-1i-1\", \"err:i-2i-2\", \"nonei-3\"]")
-  check(name: "lists", actual: inspect(extended) + inspect(traversed) + inspect(list.length(of: listed) == Ok(3)), wanted: "[\"c-1\", \"c-0\", \"c-1\", \"c-2\", \"c-1\", \"c-1\"]15true")
+  try check(name: "wrapper churn", actual: inspect(churn(n: 1000, seen: [])), wanted: "[\"ok:i-1i-1\", \"err:i-2i-2\", \"nonei-3\"]")
+  try check(name: "lists", actual: inspect(extended) + inspect(traversed) + inspect(list.length(of: listed) == Ok(3)), wanted: "[\"c-1\", \"c-0\", \"c-1\", \"c-2\", \"c-1\", \"c-1\"]15true")
   return expect(name: "shared wrappers", actual: inspect(both) + inspect(grown) + shared, wanted: "[Some(\"c-1\"), Some(\"c-1\"), None][\"c-0\", \"c-1\", \"c-2\", \"c-1\", \"c-1\"]c-1")
 }
 
@@ -365,7 +368,7 @@ function bounceShadowedLet(n: Int): Int {
   return n == 0 ? 7 : shadowedLetTail(n: minus(left: n, right: 1))
 }
 
-function shadowedTailCalls(): Int {
+function shadowedTailCalls(): Result<Int, TestFailure> {
   return expect(
     name: "shadowed tail calls",
     actual: inspect(bounceShadowedParam(n: 500000)) + ":" + inspect(bounceShadowedLet(n: 500000)),
@@ -373,13 +376,23 @@ function shadowedTailCalls(): Int {
   )
 }
 
-export function main(): Int {
+function checks(): Result<Int, TestFailure> {
   let cases = [
-    temporaries(), nestedFields(), expect(name: "last read", actual: lastRead(n: 2), wanted: "p-22"),
-    expect(name: "joined records", actual: joined(state: Open) + joined(state: Shut), wanted: "p-1p-1p-2p-3"),
-    foreignLayouts(), expect(name: "imported constructor", actual: foreignConstructor(weight: 4) + foreignConstructor(weight: 0), wanted: "n45none"),
-    expect(name: "several constructors", actual: severalConstructors(of: Tagged(weight: "w", note: "n")) + severalConstructors(of: Bare(note: "b")), wanted: "wnb"),
-    genericFields(), otherLayouts(), callableField(), captured(), deepCalls(), words(), references(), results(), cells(), shadowedTailCalls(),
+    try temporaries(), try nestedFields(), try expect(name: "last read", actual: lastRead(n: 2), wanted: "p-22"),
+    try expect(name: "joined records", actual: joined(state: Open) + joined(state: Shut), wanted: "p-1p-1p-2p-3"),
+    try foreignLayouts(), try expect(name: "imported constructor", actual: foreignConstructor(weight: 4) + foreignConstructor(weight: 0), wanted: "n45none"),
+    try expect(name: "several constructors", actual: severalConstructors(of: Tagged(weight: "w", note: "n")) + severalConstructors(of: Bare(note: "b")), wanted: "wnb"),
+    try genericFields(), try otherLayouts(), try callableField(), try captured(), try deepCalls(), try words(), try references(), try results(), try cells(), try shadowedTailCalls(),
   ]
-  return list.length(of: cases) == Ok(17) ? 42 : 1
+  return Ok(list.length(of: cases) == Ok(17) ? 42 : 1)
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }

@@ -10,7 +10,7 @@ export function main(): Int {
   let captured = 41
   let closure = () => match captured + 1 {
     Ok(value) => value,
-    Err(error) => panic("nullary callback arithmetic: " + inspect(error)),
+    Err(_) => 0,
   }
   return if (invoke(using: answer) == 42 && invoke(using: closure) == 42) {
     produce 42

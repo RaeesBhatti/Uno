@@ -23,6 +23,14 @@ import "posix:net" as net
 import { type Connection, type WaitTimeout } from "posix:net"
 import "posix:net/tcp" as socket
 import { type =Socket } from "posix:net/tcp"
+import "posix:process"
+import "posix:io"
+
+/// Report a failed expectation and end the test program with status 1.
+function fail(message: String): Never {
+  io.eprint(message: message)
+  return process.exit(code: 1)
+}
 
 export function main(): Int {
   return match net.capacity(maximumRegistrations: 8) {
@@ -168,7 +176,7 @@ function readResponse(server: =Server, client: =Socket): Int {
 function requireHeader(
   result: Result<TransferHeader, TransferError>,
 ): TransferHeader {
-  return match result | Err(error) => panic(inspect(error)) | Ok(value) => value
+  return match result | Err(error) => fail(message: inspect(error)) | Ok(value) => value
 }
 
 function startsWith(text: String, prefix: String): Int {

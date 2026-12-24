@@ -9,7 +9,7 @@ import "posix:env"
 import "posix:process"
 import "file:../src/host_fs.uno" as hostFs
 import {
-  type Capture, type ExitStatus, Capture, type Environment, type WorkingDirectory, type RunInput,
+  type Capture, type Command, type ExitStatus, Capture, type Environment, type WorkingDirectory, type RunInput,
   InheritEnvironment, InheritWorkingDirectory, RunClosedInput, RunRequest,
   ChildProcess, Exited, Signaled, RunStatusFinished, RunStatusWaitFailed,
   RunStatusFinishedWithCleanupErrors, RunStatusWaitFailedWithCleanupErrors,
@@ -176,15 +176,15 @@ function splitLines(contents: Bytes, start: Int, reversed: List<String>): List<S
     },
     Some(end) => {
       let cleanEnd = if (end > start) {
-        let previous = match end - 1 { Ok(value) => value, Err(_) => panic("newline offset underflow") }
+        let previous = match end - 1 { Ok(value) => value, Err(_) => start }
         produce match bytes.readU8(of: contents, at: previous) {
           Ok(13) => previous,
           Ok(_) => end,
-          Err(_) => panic("newline offset outside source bytes"),
+          Err(_) => end,
         }
       } else { produce end }
       let line = outputText(contents: bytes.slice(of: contents, from: start, to: cleanEnd), operation: "tools.lines segment")
-      let next = match end + 1 { Ok(value) => value, Err(_) => panic("newline offset overflow") }
+      let next = match end + 1 { Ok(value) => value, Err(_) => end }
       produce splitLines(contents: contents, start: next, reversed: list.prepend(item: line, onto: reversed))
     },
   }
@@ -242,22 +242,24 @@ export function secondField(s: String): String {
   }
 }
 
-/// Convert a child observation to the conventional CLI exit status.
+/// Convert a child observation to the conventional CLI exit status. Signal
+/// numbers are small; 255 stands for one that could not be represented.
 export function exitCode(status: ExitStatus): Int {
   return match status {
     Exited(code) => code,
     Signaled(signal) => match 128 + signal {
       Ok(code) => code,
-      Err(_) => panic("child signal cannot be represented as a CLI exit status: " + inspect(signal)),
+      Err(_) => 255,
     },
   }
 }
 
-/// Decode only output that the caller explicitly requires as text.
+/// Decode output as text. Output that is not UTF-8 is described instead, with
+/// its bytes, so it reads as a failure and matches no expected text.
 export function outputText(contents: Bytes, operation: String): String {
   return match bytes.toUtf8(of: contents) {
     Some(text) => text,
-    None => panic(operation + ": process output is not valid UTF-8; bytes=" + inspect(contents)),
+    None => operation + ": process output is not valid UTF-8; bytes=" + inspect(contents),
   }
 }
 
@@ -269,21 +271,18 @@ export function runCaptureBounded(
 ): Result<Capture, SystemError> {
   return match process.command(program: cmd, arguments: args) {
     Err(error) => Err(error),
-    Ok(command) => match seconds * 1000 {
-      Err(_) => panic("process duration overflow for " + cmd + ": " + inspect(seconds)),
-      Ok(milliseconds) => match process.runTimeout(milliseconds: milliseconds) {
+    Ok(command) => match process.runTimeout(milliseconds: milliseconds(seconds: seconds)) {
+      Err(error) => Err(error),
+      Ok(timeout) => match process.outputLimit(bytes: stdoutBytes) {
         Err(error) => Err(error),
-        Ok(timeout) => match process.outputLimit(bytes: stdoutBytes) {
+        Ok(stdoutLimit) => match process.outputLimit(bytes: stderrBytes) {
           Err(error) => Err(error),
-          Ok(stdoutLimit) => match process.outputLimit(bytes: stderrBytes) {
+          Ok(stderrLimit) => match process.run(request: RunRequest(
+              command: command, environment: environment, workingDirectory: workingDirectory,
+              input: input, timeout: timeout, stdoutLimit: stdoutLimit, stderrLimit: stderrLimit,
+          )) {
             Err(error) => Err(error),
-            Ok(stderrLimit) => match process.run(request: RunRequest(
-                command: command, environment: environment, workingDirectory: workingDirectory,
-                input: input, timeout: timeout, stdoutLimit: stdoutLimit, stderrLimit: stderrLimit,
-            )) {
-              Err(error) => Err(error),
-              Ok(=outcome) => process.completedCapture(outcome: outcome, operation: "tools command " + cmd),
-            },
+            Ok(=outcome) => process.completedCapture(outcome: outcome, operation: "tools command " + cmd),
           },
         },
       },
@@ -291,7 +290,25 @@ export function runCaptureBounded(
   }
 }
 
-/// Tool commands have a deliberate five-minute, 4 MiB diagnostic policy.
+/// A duration too long to express in milliseconds stays far above the limit
+/// that `process.runTimeout` accepts, so it is rejected there.
+function milliseconds(seconds: Int): Int {
+  return match seconds * 1000 {
+    Ok(value) => value,
+    Err(_) => seconds,
+  }
+}
+
+/// Exit status for a command that could not run at all, as shells report it.
+let notRun = 127
+
+function commandNotRun(message: String): Int {
+  io.eprint(message: "error: " + message)
+  return notRun
+}
+
+/// Tool commands have a deliberate five-minute, 4 MiB diagnostic policy. A
+/// command that cannot run is reported and counts as exit status 127.
 export function runExit(cmd: String, args: List<String>): Int {
   return runExitBounded(cmd: cmd, args: args, seconds: 300)
 }
@@ -302,7 +319,7 @@ export function runExitBounded(cmd: String, args: List<String>, seconds: Int): I
     environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
     stdoutBytes: 4194304, stderrBytes: 4194304,
   ) {
-    Err(error) => panic("cannot execute " + cmd + ": " + error.message),
+    Err(error) => commandNotRun(message: "cannot execute " + cmd + ": " + error.message),
     Ok(Capture(status, _, stderr)) => {
       let code = exitCode(status: status)
       if (code != 0) { io.eprint(message: cmd + " failed: " + inspect(status) + "; stderr=" + outputText(contents: stderr, operation: cmd + " stderr")) }
@@ -314,37 +331,49 @@ export function runExitBounded(cmd: String, args: List<String>, seconds: Int): I
 /// Inherited streams require an external timer because runInherited is unbounded.
 /// The timeout command is an explicit PATH program; missing installation is an error.
 export function runInheritBounded(cmd: String, args: List<String>, seconds: Int): Int {
-  let duration = match seconds * 1000 {
-    Err(_) => panic("inherited process duration overflow: " + inspect(seconds)),
-    Ok(milliseconds) => match process.runTimeout(milliseconds: milliseconds) {
-      Err(error) => panic("invalid inherited process duration: " + error.message),
-      Ok(_) => intStr(n: seconds) + "s",
-    },
+  let request = match process.runTimeout(milliseconds: milliseconds(seconds: seconds)) {
+    Err(error) => Err(error),
+    Ok(_) => process.command(program: "timeout", arguments: list.prepend(
+      item: "--kill-after=2s",
+      onto: list.prepend(item: intStr(n: seconds) + "s", onto: list.prepend(item: cmd, onto: args)),
+    )),
   }
-  let command = match process.command(program: "timeout", arguments: list.prepend(
-      item: "--kill-after=2s", onto: list.prepend(item: duration, onto: list.prepend(item: cmd, onto: args)),
-  )) {
-    Err(error) => panic("invalid inherited command " + cmd + ": " + error.message),
-    Ok(value) => value,
+  return match request {
+    Err(error) => commandNotRun(message: "invalid inherited command " + cmd + ": " + error.message),
+    Ok(command) => runInheritedCommand(cmd: cmd, command: command),
   }
+}
+
+function runInheritedCommand(cmd: String, command: Command): Int {
   return match process.runInherited(command: command, environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, family: ChildProcess) {
-    Err(error) => panic("cannot execute inherited command " + cmd + ": " + error.message),
+    Err(error) => commandNotRun(message: "cannot execute inherited command " + cmd + ": " + error.message),
     Ok(RunStatusFinished(status)) => exitCode(status: status),
-    Ok(RunStatusFinishedWithCleanupErrors(status, errors)) => panic(cmd + " completed with cleanup errors: " + inspect(status) + "; " + inspect(errors)),
+    Ok(RunStatusFinishedWithCleanupErrors(status, errors)) => commandNotRun(
+      message: cmd + " completed with cleanup errors: " + inspect(status) + "; " + inspect(errors),
+    ),
     Ok(RunStatusWaitFailed(=child, error)) => process.abortAfterCleanupFailure(process: child, errors: [error], operation: "tools inherited " + cmd),
     Ok(RunStatusWaitFailedWithCleanupErrors(=child, error, errors)) => process.abortAfterCleanupFailure(process: child, errors: list.prepend(item: error, onto: errors), operation: "tools inherited " + cmd),
   }
 }
 
+/// Trimmed standard output of a command that succeeded. A failure is reported
+/// on standard error and yields "", which callers treat as failure.
 export function runStdoutBounded(cmd: String, args: List<String>, seconds: Int): String {
   return match runCaptureBounded(
     cmd: cmd, args: args, seconds: seconds,
     environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
     stdoutBytes: 4194304, stderrBytes: 4194304,
   ) {
-    Err(error) => panic("cannot capture " + cmd + ": " + error.message),
+    Err(error) => {
+      io.eprint(message: "error: cannot capture " + cmd + ": " + error.message)
+      produce ""
+    },
     Ok(Capture(Exited(0), stdout, _)) => trim(s: outputText(contents: stdout, operation: cmd)),
-    Ok(Capture(status, stdout, stderr)) => panic(cmd + " failed: " + inspect(status) + "; stdout=" + inspect(stdout) + "; stderr=" + outputText(contents: stderr, operation: cmd + " stderr")),
+    Ok(Capture(status, stdout, stderr)) => {
+      io.eprint(message: cmd + " failed: " + inspect(status) + "; stdout=" + inspect(stdout)
+        + "; stderr=" + outputText(contents: stderr, operation: cmd + " stderr"))
+      produce ""
+    },
   }
 }
 
@@ -404,7 +433,7 @@ export function chmodX(path: String): Int {
   return runExit(cmd: "chmod", args: ["+x", path])
 }
 
-/// Create a unique temp directory or fail with the command diagnostics.
+/// Create a unique temp directory, or report why not and return "".
 export function tmpDir(prefix: String): String {
   return runStdoutBounded(cmd: "mktemp", args: ["-d", "-t", prefix + ".XXXXXX"], seconds: 10)
 }

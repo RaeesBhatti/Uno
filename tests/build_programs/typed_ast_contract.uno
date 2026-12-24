@@ -34,30 +34,33 @@ import {
   PBind,
   PAlias,
 } from "file:../../src/ast.uno"
+import "uno:log"
 
-function parsedModule(source: String): Module {
+type TestFailure = TestFailure(message: String)
+
+function parsedModule(source: String): Result<Module, TestFailure> {
   let lexed = lexer.lex(source: source)
-  return match lexed.diagnostics {
+  return Ok(match lexed.diagnostics {
     [] => {
       let parsed = parser.parse(tokens: lexed.tokens)
       produce match parsed.diagnostics {
         [] => parsed.module,
-        _ => panic("typed AST fixture has parser diagnostics"),
+        _ => try Err(TestFailure(message: "typed AST fixture has parser diagnostics")),
       }
     },
-    _ => panic("typed AST fixture has lexer diagnostics"),
-  }
+    _ => try Err(TestFailure(message: "typed AST fixture has lexer diagnostics")),
+  })
 }
 
-function expression(source: String): Expr {
-  return match parsedModule(source: source).decls {
+function expression(source: String): Result<Expr, TestFailure> {
+  return Ok(match (try parsedModule(source: source)).decls {
     [DLet(name: _, linear: _, ty: _, value: value, exported: _, span: _)] => value,
-    _ => panic("typed AST fixture must parse exactly one let declaration"),
-  }
+    _ => try Err(TestFailure(message: "typed AST fixture must parse exactly one let declaration")),
+  })
 }
 
-export function main(): Int {
-  let call = expression(source: "let x = f(second: 2, first: 1, bare)")
+function checks(): Result<Int, TestFailure> {
+  let call = try expression(source: "let x = f(second: 2, first: 1, bare)")
   if (!match call {
     ECall(callee: EVar(name: "f", span: _), args: [
       LabeledValue(label: Some("second"), value: EInt(value: 2, span: _)),
@@ -66,10 +69,10 @@ export function main(): Int {
     ], span: _) => true,
     _ => false,
   }) {
-    return 1
+    return Ok(1)
   }
 
-  let record = expression(source: "let x = { first: 1, second: 2 }")
+  let record = try expression(source: "let x = { first: 1, second: 2 }")
   if (!match record {
     ERecord(fields: [
       NamedValue(name: "first", value: EInt(value: 1, span: _)),
@@ -77,10 +80,10 @@ export function main(): Int {
     ], span: _) => true,
     _ => false,
   }) {
-    return 2
+    return Ok(2)
   }
 
-  let dictionary = expression(source: "let x = { 1: 2, 3: 4 }")
+  let dictionary = try expression(source: "let x = { 1: 2, 3: 4 }")
   if (!match dictionary {
     EDict(entries: [
       DictionaryEntry(key: EInt(value: 1, span: _), value: EInt(value: 2, span: _)),
@@ -88,10 +91,10 @@ export function main(): Int {
     ], span: _) => true,
     _ => false,
   }) {
-    return 3
+    return Ok(3)
   }
 
-  let template = expression(source: "let x = `before${1}middle${2}after`")
+  let template = try expression(source: "let x = `before${1}middle${2}after`")
   if (!match template {
     ETemplate(tag: None, head: "before", interpolations: [
       TemplateInterpolation(value: EInt(value: 1, span: _), followingText: "middle"),
@@ -99,18 +102,18 @@ export function main(): Int {
     ], span: _) => true,
     _ => false,
   }) {
-    return 4
+    return Ok(4)
   }
 
-  let tagged = expression(source: "let x = db.query`text`")
+  let tagged = try expression(source: "let x = db.query`text`")
   if (!match tagged {
     ETemplate(tag: Some(EField(base: EVar(name: "db", span: _), name: "query", span: _)), head: "text", interpolations: [], span: _) => true,
     _ => false,
   }) {
-    return 5
+    return Ok(5)
   }
 
-  let matched = expression(source: "let x = match value { Some(n) as whole if n > 0 => n, None => 0 }")
+  let matched = try expression(source: "let x = match value { Some(n) as whole if n > 0 => n, None => 0 }")
   if (!match matched {
     EMatch(scrut: EVar(name: "value", span: _), arms: [
       MatchArm(
@@ -122,10 +125,10 @@ export function main(): Int {
     ], span: _) => true,
     _ => false,
   }) {
-    return 6
+    return Ok(6)
   }
 
-  let labeled = expression(source: "let x = match value { Pair(right: b, left: a) => a, Other => 0 }")
+  let labeled = try expression(source: "let x = match value { Pair(right: b, left: a) => a, Other => 0 }")
   if (!match labeled {
     EMatch(scrut: _, arms: [MatchArm(pattern: PCtor(name: "Pair", args: [
       LabeledValue(label: Some("right"), value: PBind(name: "b", linear: Unrestricted)),
@@ -133,10 +136,10 @@ export function main(): Int {
     ]), guard: None, body: _), _], span: _) => true,
     _ => false,
   }) {
-    return 7
+    return Ok(7)
   }
 
-  let typed = parsedModule(source: "function f(value: { first: Int, second: String }): Int { return 0 }")
+  let typed = try parsedModule(source: "function f(value: { first: Int, second: String }): Int { return 0 }")
   if (!match typed.decls {
     [DFunction(name: "f", generics: _, params: [Param(name: "value", ty: TERecord(fields: [
       NamedValue(name: "first", value: TENamed(name: "Int", args: [], linear: Unrestricted)),
@@ -144,7 +147,7 @@ export function main(): Int {
     ]), span: _)], ret: _, body: _, exported: _, isAsync: _, span: _)] => true,
     _ => false,
   }) {
-    return 8
+    return Ok(8)
   }
 
   let signature = NamedValue(name: "Pair", value: [
@@ -156,26 +159,26 @@ export function main(): Int {
     fields: [ConstructorPatternField(index: 1, pattern: PWild)],
   )
   if (!match sparse {
-    Ok(PResolvedCtor(resolved)) => {
+    Ok(resolved) => {
       let layout = ast.resolvedConstructorLayout(resolved: resolved)
       let fields = ast.resolvedConstructorFields(resolved: resolved)
       produce layout.name == "Pair" && layout.value == [Some("left"), Some("right")]
         && match fields { [field] => field.index == 1, _ => false }
     },
-    _ => false,
+    Err(_) => false,
   }) {
-    return 9
+    return Ok(9)
   }
   let rewritten = match sparse {
-    Ok(PResolvedCtor(resolved)) => ast.mapResolvedConstructorFields(
+    Ok(resolved) => ast.mapResolvedConstructorFields(
       resolved: resolved,
       transform: (field: ConstructorPatternField) => if (field.index == 1) {
         produce PBind(name: "rewritten", linear: Unrestricted)
       } else {
-        produce panic("resolved field rewrite changed its source index")
+        produce PBind(name: "unexpected source index", linear: Unrestricted)
       },
     ),
-    _ => panic("sparse pattern did not resolve"),
+    Err(_) => try Err(TestFailure(message: "sparse pattern did not resolve")),
   }
   if (!match rewritten {
     PResolvedCtor(resolved) => {
@@ -189,7 +192,7 @@ export function main(): Int {
     },
     _ => false,
   }) {
-    return 12
+    return Ok(12)
   }
   let outside = ast.resolveConstructorPattern(
     constructor: signature,
@@ -199,7 +202,7 @@ export function main(): Int {
     Err(error) => error.message == "constructor pattern field index is outside its declared layout",
     Ok(_) => false,
   }) {
-    return 10
+    return Ok(10)
   }
   let duplicate = ast.resolveConstructorPattern(
     constructor: signature,
@@ -209,7 +212,17 @@ export function main(): Int {
     Err(error) => error.message == "constructor pattern fields must have unique ascending layout indices",
     Ok(_) => false,
   }) {
-    return 11
+    return Ok(11)
   }
-  return 0
+  return Ok(0)
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }

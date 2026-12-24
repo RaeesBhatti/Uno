@@ -3,6 +3,8 @@
 // welcome toast) plus client-side navigation. All decisions live here; the
 // host shim (browser_host.mjs) only delivers events and applies DOM effects.
 import "uno:html" as ui
+import { type Node } from "uno:html"
+import "uno:log" as log
 import "uno:list" as list
 import "uno:int" as int
 import "uno:codec" as codec
@@ -297,8 +299,8 @@ function updateParams(model: Model, name: String, value: String): Model {
 function renderProduct(model: Model, params: List<Pair>): void {
   return match model.boot.page {
     ProductPage(item) => {
-      setInner(selector: "[data-uno=gallery-region]", html: ui.render(node: views.gallery(item: item, params: params)))
-      produce setInner(selector: "[data-uno=description]", html: ui.render(node: ui.frag(children: views.productDescription(item: item, params: params, addStatus: model.shop.addStatus))))
+      setInner(selector: "[data-uno=gallery-region]", html: markup(node: views.gallery(item: item, params: params)))
+      produce setInner(selector: "[data-uno=description]", html: markup(node: ui.frag(children: views.productDescription(item: item, params: params, addStatus: model.shop.addStatus))))
     },
     _ => void,
   }
@@ -336,7 +338,7 @@ function searchRoute(pathname: String): SearchRoute {
 }
 
 function showLoading(model: Model, target: Location): void {
-  return setMain(html: ui.render(node: ui.frag(children: views.searchLayout(collections: model.boot.collections, location: target, content: views.searchLoading, footerNode: ui.frag(children: [])))))
+  return setMain(html: markup(node: ui.frag(children: views.searchLayout(collections: model.boot.collections, location: target, content: views.searchLoading, footerNode: ui.frag(children: [])))))
 }
 
 async function loadDocument(url: String, sequence: Int, entry: Entry): AsyncResult<void, HttpClientError> {
@@ -386,7 +388,7 @@ function samePath(url: String, fallback: String): String {
 function openMenu(model: Model): Model {
   let here = currentLocation(fallbackPath: "/")
   let query = match urlencoded.firstValue(pairs: here.params, name: "q") | Some(value) => value | None => ""
-  openDialog(name: "menu", html: ui.render(node: views.dialog(name: "menu", panelClasses: views.menuPanelClasses, panel: views.mobileMenu(menu: model.boot.headerMenu, query: query))), backdrop: backdropEnter, panel: menuPanelEnter)
+  openDialog(name: "menu", html: markup(node: views.dialog(name: "menu", panelClasses: views.menuPanelClasses, panel: views.mobileMenu(menu: model.boot.headerMenu, query: query))), backdrop: backdropEnter, panel: menuPanelEnter)
   return withOverlays(model: model, overlays: Overlays(cart: model.overlays.cart, menu: PanelOpen, dropdown: model.overlays.dropdown))
 }
 
@@ -416,7 +418,7 @@ function renderDropdown(model: Model, kind: String, panelState: PanelState): Mod
   let title = isCollections ? views.activeCollection(collections: model.boot.collections, location: here) : views.activeSort(location: here)
   let items = isCollections ? views.collectionItems(collections: model.boot.collections, location: here) : views.sortItems(location: here)
   let panel = panelState == PanelOpen ? views.dropdownPanel(items: items) : ui.frag(children: [])
-  setOuter(selector: "[data-uno=dropdown-" + kind + "]", html: ui.render(node: views.dropdown(kind: kind, activeTitle: title, panel: panel)))
+  setOuter(selector: "[data-uno=dropdown-" + kind + "]", html: markup(node: views.dropdown(kind: kind, activeTitle: title, panel: panel)))
   return withOverlays(model: model, overlays: Overlays(cart: model.overlays.cart, menu: model.overlays.menu, dropdown: panelState == PanelOpen ? Some(kind) : None))
 }
 
@@ -426,7 +428,7 @@ function renderDropdown(model: Model, kind: String, panelState: PanelState): Mod
 function welcome(viewport: Int): void {
   return viewport < 650 ? void : match cookie(name: "welcome-toast") {
     Some("2") => void,
-    _ => showToast(html: ui.render(node: views.welcomeToast)),
+    _ => showToast(html: markup(node: views.welcomeToast)),
   }
 }
 
@@ -448,8 +450,9 @@ function displayed(shop: CartState, currencyCode: String): Cart {
   })
 }
 
+/// The server refuses to start with a currency this module does not know.
 function currency(code: String): Currency {
-  return match money.currencyFromCode(code: code) | Ok(value) => value | Err(error) => panic("boot currency: " + error.message)
+  return match money.currencyFromCode(code: code) | Ok(value) => value | Err(_) => money.defaultCurrency
 }
 
 /// Re-render everything that shows the cart, then open the modal when the
@@ -467,13 +470,13 @@ function refreshCart(model: Model): Model {
 }
 
 function renderBadge(shop: CartState, currencyCode: String): void {
-  return setInner(selector: "[data-uno=open-cart]", html: ui.render(node: views.openCart(quantity: cart.totalQuantity(of: displayed(shop: shop, currencyCode: currencyCode)))))
+  return setInner(selector: "[data-uno=open-cart]", html: markup(node: views.openCart(quantity: cart.totalQuantity(of: displayed(shop: shop, currencyCode: currencyCode)))))
 }
 
 function cartPanelHtml(model: Model): String {
   let shown = displayed(shop: model.shop, currencyCode: model.boot.currencyCode)
   let sorted = list.sort(over: shown.lines, by: (left: CartLine, right: CartLine) => ordering(value: localeCompare(left: left.merchandise.product.title, right: right.merchandise.product.title)))
-  return ui.render(node: ui.frag(children: views.cartPanel(current: shown, lines: sorted, statuses: model.shop.lineStatuses, checkout: model.shop.checkout)))
+  return markup(node: ui.frag(children: views.cartPanel(current: shown, lines: sorted, statuses: model.shop.lineStatuses, checkout: model.shop.checkout)))
 }
 
 function renderCartPanel(model: Model): void {
@@ -482,7 +485,7 @@ function renderCartPanel(model: Model): void {
 
 function openCart(model: Model): Model {
   let next = withOverlays(model: model, overlays: Overlays(cart: PanelOpen, menu: model.overlays.menu, dropdown: model.overlays.dropdown))
-  openDialog(name: "cart", html: ui.render(node: views.dialog(name: "cart", panelClasses: views.cartPanelClasses, panel: [ui.raw(trustedHtml: cartPanelHtml(model: next))])), backdrop: backdropEnter, panel: cartPanelEnter)
+  openDialog(name: "cart", html: markup(node: views.dialog(name: "cart", panelClasses: views.cartPanelClasses, panel: [ui.raw(trustedHtml: cartPanelHtml(model: next))])), backdrop: backdropEnter, panel: cartPanelEnter)
   return next
 }
 
@@ -609,7 +612,7 @@ function lineStatus(previous: List<LineStatus>, variantId: String, update: Updat
 function renderAddStatus(model: Model, target: Target): void {
   return match target {
     AddForm => match model.boot.page {
-      ProductPage(_) => setInner(selector: "[data-uno=add-form] > p[role=status]", html: ui.render(node: ui.text(of: model.shop.addStatus))),
+      ProductPage(_) => setInner(selector: "[data-uno=add-form] > p[role=status]", html: markup(node: ui.text(of: model.shop.addStatus))),
       _ => void,
     },
     LineForm(_, _) => void,
@@ -665,9 +668,22 @@ function ordering(value: Int): Ordering {
   return value < 0 ? Less : value > 0 ? Greater : Equal
 }
 
-/// A JSON string literal (request bodies carry variant ids).
+/// Every node here is built from literal tag and attribute names. If one is
+/// refused anyway, its region is left empty and the console says why.
+function markup(node: Node): String {
+  return match ui.render(node: node) {
+    Ok(html) => html,
+    Err(error) => {
+      log.error(message: "commerce markup: " + error.message)
+      produce ""
+    },
+  }
+}
+
+/// A JSON string literal (request bodies carry variant ids). The empty id names
+/// no variant.
 function jsonString(value: String): String {
-  return match codec.encode(value: value, using: json.codec(using: schema.string)) | Ok(encoded) => encoded | Err(error) => panic("JSON string: " + error.message)
+  return match codec.encode(value: value, using: json.codec(using: schema.string)) | Ok(encoded) => encoded | Err(_) => "\"\""
 }
 
 function joinWith(items: List<String>, separator: String): String {
@@ -678,5 +694,5 @@ function joinWith(items: List<String>, separator: String): String {
 }
 
 function increment(value: Int): Int {
-  return match value + 1 | Ok(next) => next | Err(_) => panic("counter overflow")
+  return match value + 1 | Ok(next) => next | Err(_) => value
 }

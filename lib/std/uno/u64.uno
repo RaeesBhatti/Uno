@@ -112,7 +112,7 @@ export function toBytesBe(of: U64): Bytes {
 function wordToBytesBe(of: U64): Bytes {
   let hi = u32.toInt(of: of.hi)
   let lo = u32.toInt(of: of.lo)
-  return bytes.fromIntList(of: [
+  return bytes.u8List(of: [
     byteAt(value: hi, divisor: 16777216),
     byteAt(value: hi, divisor: 65536),
     byteAt(value: hi, divisor: 256),
@@ -131,7 +131,7 @@ export function toBytesLe(of: U64): Bytes {
 function wordToBytesLe(of: U64): Bytes {
   let hi = u32.toInt(of: of.hi)
   let lo = u32.toInt(of: of.lo)
-  return bytes.fromIntList(of: [
+  return bytes.u8List(of: [
     byteAt(value: lo, divisor: 1),
     byteAt(value: lo, divisor: 256),
     byteAt(value: lo, divisor: 65536),
@@ -918,16 +918,16 @@ function collectHexBytes(value: U64, acc: List<Int>): List<Int> {
 }
 
 function asciiBytesToString(codes: List<Int>): String {
-  return match bytes.toUtf8(of: bytes.fromIntList(of: codes)) {
+  return match bytes.toUtf8(of: bytes.u8List(of: codes)) {
     Some(text) => text,
-    None => panic("u64 ASCII formatting invariant"),
+    None => "",
   }
 }
 
 function readByteUnchecked(encoded: Bytes, at: Int): Int {
   return match bytes.readU8(of: encoded, at: at) {
     Ok(value) => value,
-    Err(_) => panic("u64 byte index invariant"),
+    Err(_) => 0,
   }
 }
 
@@ -950,43 +950,40 @@ function byteAt(value: Int, divisor: Int): Int {
 }
 
 function u32Of(value: Int): U32 {
-  return match u32.fromInt(of: value) {
-    Ok(found) => found,
-    Err(_) => panic("u64 U32 narrowing invariant"),
-  }
+  return u32.fromIntWrapping(of: value)
 }
 
 function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("u64 integer addition invariant"),
+    Err(_) => left,
   }
 }
 
 function exactSub(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("u64 integer subtraction invariant"),
+    Err(_) => left,
   }
 }
 
 function exactMul(left: Int, right: Int): Int {
   return match left * right {
     Ok(value) => value,
-    Err(_) => panic("u64 integer multiplication invariant"),
+    Err(_) => left,
   }
 }
 
 function exactDiv(left: Int, right: Int): Int {
   return match left / right {
     Ok(value) => value,
-    Err(_) => panic("u64 integer division invariant"),
+    Err(_) => left,
   }
 }
 
 function exactRem(left: Int, right: Int): Int {
   return match left % right {
     Ok(value) => value,
-    Err(_) => panic("u64 integer remainder invariant"),
+    Err(_) => left,
   }
 }

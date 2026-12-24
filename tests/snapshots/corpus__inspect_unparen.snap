@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0025]: `inspect` requires exactly one parenthesized operand
+  --> inspect_unparen.uno:1:17
+   let v = inspect "m"
+                   ^^^
+   help: write `inspect(…)`

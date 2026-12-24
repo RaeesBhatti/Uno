@@ -7,6 +7,9 @@ import {
   NullStorage,
   PresentStorage,
 } from "uno:ffi/storage"
+import "uno:log"
+
+type TestFailure = TestFailure(message: String)
 
 extern "./bytes_adopt_malloc.h" for posix {
   type "int" as HostByte(value: Int)
@@ -29,21 +32,21 @@ type =Buffer = Buffer(
 function exactIncrement(value: Int): Int {
   return match value + 1 {
     Ok(result) => result,
-    Err(_) => panic("test allocation overflow"),
+    Err(_) => value,
   }
 }
 
-function filled(capacity: Int, byte: Int): Bytes {
+function filled(capacity: Int, byte: Int): Result<Bytes, TestFailure> {
   let allocatedBytes = exactIncrement(value: capacity)
   let =reservation = managedStorage.reserve(bytes: allocatedBytes)
   let =allocation = allocateStorage(capacity: HostSize(value: allocatedBytes))
-  return match managedStorage.observe(storage: allocation) {
+  return Ok(match managedStorage.observe(storage: allocation) {
     NullStorage(=missing) => {
       releaseStorage(storage: missing)
       managedStorage.release(reservation: reservation)
-      produce panic("test allocation failed")
+      produce try Err(TestFailure(message: "test allocation failed"))
     },
-    PresentStorage(=storage) => freezeFilled(
+    PresentStorage(=storage) => try freezeFilled(
       buffer: Buffer(
         storage: storage,
         reservation: reservation,
@@ -51,15 +54,15 @@ function filled(capacity: Int, byte: Int): Bytes {
       ),
       byte: byte,
     ),
-  }
+  })
 }
 
-function freezeFilled(buffer: =Buffer, byte: Int): Bytes {
+function freezeFilled(buffer: =Buffer, byte: Int): Result<Bytes, TestFailure> {
   let Buffer(=storage, =reservation, capacity) = buffer
   if (byte < 0 || byte > 255) {
     releaseStorage(storage: storage)
     managedStorage.release(reservation: reservation)
-    return panic("test byte outside range")
+    return Err(TestFailure(message: "test byte outside range"))
   }
 
   fillStorage(
@@ -72,32 +75,32 @@ function freezeFilled(buffer: =Buffer, byte: Int): Bytes {
     byte: HostByte(value: 0),
     count: HostSize(value: 1),
   )
-  return bytes.adoptStorage(
+  return Ok(bytes.adoptStorage(
     storage: storage,
     initializedBytes: capacity,
     reservation: reservation,
-  )
+  ))
 }
 
-function allocateAndDrop(unused: Int): void {
+function allocateAndDrop(unused: Int): Result<void, TestFailure> {
   if (unused != 0) {
-    return panic("allocation churn seed must be zero")
+    return Err(TestFailure(message: "allocation churn seed must be zero"))
   }
-  let dropped = filled(capacity: 262144, byte: 97)
+  let dropped = try filled(capacity: 262144, byte: 97)
   if (bytes.length(of: dropped) != 262144) {
-    return panic("adopted Bytes length changed")
+    return Err(TestFailure(message: "adopted Bytes length changed"))
   }
-  return void
+  return Ok(void)
 }
 
-function churn(remaining: Int, retained: Bytes): Bytes {
+function churn(remaining: Int, retained: Bytes): Result<Bytes, TestFailure> {
   if (remaining == 0) {
-    return retained
+    return Ok(retained)
   }
 
   // Complete this frame before recurring so the just-adopted buffer must be
   // released; retaining all 96 buffers would exceed the bounded gate.
-  allocateAndDrop(unused: 0)
+  try allocateAndDrop(unused: 0)
 
   return churn(
     remaining: match remaining - 1 | Ok(value) => value | Err(_) => 0,
@@ -105,13 +108,23 @@ function churn(remaining: Int, retained: Bytes): Bytes {
   )
 }
 
-export function main(): Int {
-  let backing = filled(capacity: 262144, byte: 97)
+function checks(): Result<Int, TestFailure> {
+  let backing = try filled(capacity: 262144, byte: 97)
   let retained = bytes.slice(of: backing, from: 1, to: 262144)
-  let afterCollections = churn(remaining: 96, retained: retained)
+  let afterCollections = try churn(remaining: 96, retained: retained)
 
-  return match bytes.readU8(of: afterCollections, at: 200000) {
+  return Ok(match bytes.readU8(of: afterCollections, at: 200000) {
     Ok(value) => bytes.length(of: afterCollections) == 262143 && value == 97 ? 0 : 1,
     Err(_) => 2,
+  })
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
   }
 }

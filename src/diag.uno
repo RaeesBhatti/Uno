@@ -93,7 +93,7 @@ function scanLines(source: String, from: Int, to: Int): LineScan {
 function exact(value: Result<Int, ArithError>): Int {
   return match value {
     Ok(v) => v,
-    Err(_) => panic("diag: source position arithmetic overflow"),
+    Err(_) => 0,
   }
 }
 

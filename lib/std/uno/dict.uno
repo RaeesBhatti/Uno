@@ -15,11 +15,18 @@ export type Entry<K, V> = Entry(key: K, value: V)
 /// Representation is private: use the operations in this module.
 export type Dict<K, V> = Dict(private entries: List<Entry<K, V>>)
 
-/// Build a dict from entries. Duplicate keys are rejected loudly: allowing one
-/// entry to silently win would make collection identity depend on input order.
-/// Empty dict: `from(entries: [])`.
-export function from<K, V>(entries: List<Entry<K, V>>): Dict<K, V> {
-  return foldUnique(entries, into: Dict(entries: []))
+/// Why `from` could not build a dict.
+export type DictError = | DuplicateKey
+
+/// The dict with no entries.
+export function empty<K, V>(): Dict<K, V> {
+  return Dict(entries: [])
+}
+
+/// Build a dict from entries. A repeated key is an error: letting one entry win
+/// would make collection identity depend on input order.
+export function from<K, V>(entries: List<Entry<K, V>>): Result<Dict<K, V>, DictError> {
+  return foldUnique(entries, into: empty())
 }
 
 export function get<K, V>(dict: Dict<K, V>, key: K): Option<V> {
@@ -131,14 +138,12 @@ export function toList<K, V>(dict: Dict<K, V>): List<Entry<K, V>> {
   return dict.entries
 }
 
-function foldUnique<K, V>(entries: List<Entry<K, V>>, into: Dict<K, V>): Dict<K, V> {
+function foldUnique<K, V>(entries: List<Entry<K, V>>, into: Dict<K, V>): Result<Dict<K, V>, DictError> {
   return match entries {
-    [] => into,
-    [e, ...rest] => {
-      if (has(dict: into, key: e.key)) {
-        panic("dict.from: duplicate key")
-      }
-
+    [] => Ok(into),
+    [e, ...rest] => if (has(dict: into, key: e.key)) {
+      produce Err(DuplicateKey)
+    } else {
       produce foldUnique(
         entries: rest,
         into: insert(dict: into, key: e.key, value: e.value),
@@ -150,7 +155,7 @@ function foldUnique<K, V>(entries: List<Entry<K, V>>, into: Dict<K, V>): Dict<K,
 // POSIX walks the same entry list directly. `from` checks its keys through a
 // hash table, and an update copies the list at most once.
 extern "rt:uno/dict" for posix implements {
-  from as from
+  fromChecked as from
   get as get
   has as has
   insert as insert

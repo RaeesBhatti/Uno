@@ -1249,21 +1249,18 @@ function scanUnicodeEscape(
   } else {
     let ch = util.charAt(s: source, i: pos)
     if (ch == "}") {
-      let scalar = digits > 0 && digits <= 6 && value <= 1114111
-        && !(value >= 55296 && value <= 57343)
-      if (valid == Yes && scalar) {
-        return UnicodeEscape(
+      return match string.fromCodePoint(of: value) {
+        Ok(piece) if valid == Yes && digits > 0 && digits <= 6 => UnicodeEscape(
           next: inc(p: pos),
-          piece: string.fromCodePoint(of: value),
+          piece: piece,
           diagnostics: diags,
-        )
-      } else {
-        return malformedUnicodeEscape(
+        ),
+        _ => malformedUnicodeEscape(
           slash: slash,
           end: inc(p: pos),
           next: inc(p: pos),
           diags: diags,
-        )
+        ),
       }
     } else if (ch == "\"" || ch == "\n") {
       return malformedUnicodeEscape(

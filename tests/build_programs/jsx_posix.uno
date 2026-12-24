@@ -9,7 +9,7 @@ export function main(): Int {
   let tree = <main id="app">${greeting(name: "<&")}</main>
   return if (
     ui.render(node: tree)
-      == "<main id=\"app\"><p class=\"hello\" data-name=\"&lt;&amp;\">Hello &lt;&amp;</p></main>"
+      == Ok("<main id=\"app\"><p class=\"hello\" data-name=\"&lt;&amp;\">Hello &lt;&amp;</p></main>")
   ) {
     produce 0
   } else {

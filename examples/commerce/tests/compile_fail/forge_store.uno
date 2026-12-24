@@ -4,5 +4,5 @@ import { Store } from "file:../../cart_store.uno"
 import "uno:dict" as dict
 
 export function main(): Int {
-  return inspect(Store(carts: dict.from(entries: []))) == "" ? 1 : 0
+  return inspect(Store(carts: dict.empty())) == "" ? 1 : 0
 }

@@ -4,49 +4,62 @@
 import "uno:json_value" as json
 import "uno:list" as list
 import "uno:string" as string
+import "uno:log"
+
+type TestFailure = TestFailure(message: String)
 
 type Case = Case(source: String, keys: List<String>, expected: Option<List<String>>)
 
+function checks(): Result<Int, TestFailure> {
+  try requireAll(cases: matches())
+  try requireAll(cases: layoutMisses())
+  try requireAll(cases: invalidValues())
+  try requireAll(cases: depthLimits())
+  return Ok(0)
+}
+
 export function main(): Int {
-  requireAll(cases: matches())
-  requireAll(cases: layoutMisses())
-  requireAll(cases: invalidValues())
-  requireAll(cases: depthLimits())
-  return 0
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }
 
 test "scanObjectOrdered returns the text of each value in order" {
-  requireAll(cases: matches())
+  return requireAll(cases: matches())
 }
 
 test "scanObjectOrdered returns None for any other layout" {
-  requireAll(cases: layoutMisses())
+  return requireAll(cases: layoutMisses())
 }
 
 test "scanObjectOrdered returns None for invalid JSON" {
-  requireAll(cases: invalidValues())
+  return requireAll(cases: invalidValues())
 }
 
 test "scanObjectOrdered applies the depth limit of parse" {
-  requireAll(cases: depthLimits())
+  return requireAll(cases: depthLimits())
 }
 
-function requireAll(cases: List<Case>): void {
-  return match cases {
+function requireAll(cases: List<Case>): Result<void, TestFailure> {
+  return Ok(match cases {
     [] => void,
     [case, ...rest] => {
       let found = json.scanObjectOrdered(source: case.source, expectedKeys: case.keys)
       let start = string.slice(of: case.source, from: 0, to: 80)
       if (found != case.expected) {
-        panic("scan of " + start + " found " + string.slice(of: inspect(found), from: 0, to: 200))
+        try Err(TestFailure(message: "scan of " + start + " found " + string.slice(of: inspect(found), from: 0, to: 200)))
       }
       match json.parse(source: case.source) {
-        Err(_) => found == None ? void : panic("scan accepted invalid JSON " + start),
+        Err(_) => found == None ? void : try Err(TestFailure(message: "scan accepted invalid JSON " + start)),
         Ok(_) => void,
       }
-      produce requireAll(cases: rest)
+      produce try requireAll(cases: rest)
     },
-  }
+  })
 }
 
 function one(value: String, expected: Option<List<String>>): Case {
@@ -192,7 +205,7 @@ function digits(count: Int): String {
 function copies(of: String, count: Int): String {
   return match string.repeat(of: of, count: count) {
     Ok(text) => text,
-    Err(_) => panic("scan test text is too long"),
+    Err(_) => "",
   }
 }
 

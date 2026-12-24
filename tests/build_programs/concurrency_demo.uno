@@ -25,6 +25,13 @@ import { type Bytes } from "uno:bytes"
 import "uno:http" as http
 import { type Response, Close } from "uno:http"
 import "uno:list" as list
+import "posix:process"
+
+/// Report a failed expectation and end the test program with status 1.
+function fail(message: String): Never {
+  io.eprint(message: message)
+  return process.exit(code: 1)
+}
 
 extern "<dirent.h>" for posix {
   type "DIR *" as Directory
@@ -81,10 +88,10 @@ function cancelWakesReactors(): Check {
 function waitForCancel(token: CancelToken, ready: SendTicket<Int>): Check {
   let =stream = match sync.cancelWakeupStream(token: token) {
     Ok(=opened) => opened,
-    Err(error) => panic(inspect(error)),
+    Err(error) => fail(message: inspect(error)),
   }
   return match net.adoptRead(reactor: newReactor(), stream: stream) {
-    ReadChannelAdoptFailed(reactor: =unused, stream: =unadopted, error: error) => panic(inspect(error)),
+    ReadChannelAdoptFailed(reactor: =unused, stream: =unadopted, error: error) => fail(message: inspect(error)),
     ReadChannelAdopted(reactor: =reactor, channel: input) => {
       notify(ticket: ready, value: 1)
       produce match net.wait(reactor: reactor, timeout: expect(result: net.waitTimeout(milliseconds: 20000))) {
@@ -99,7 +106,7 @@ function waitForCancel(token: CancelToken, ready: SendTicket<Int>): Check {
           stopReactor(reactor: next, input: input)
           produce Failed
         },
-        ReactorWaitFailed(reactor: =unused, error: error) => panic(inspect(error)),
+        ReactorWaitFailed(reactor: =unused, error: error) => fail(message: inspect(error)),
       }
     },
   }
@@ -112,7 +119,7 @@ type Version = Version(number: Int, copies: List<Int>, text: String)
 function snapshotsStayWhole(): Check {
   let SnapshotPair(writer: =writer, reader: reader) = match sync.createSnapshot(initial: version(number: 0)) {
     Ok(=pair) => pair,
-    Err(error) => panic(inspect(error)),
+    Err(error) => fail(message: inspect(error)),
   }
   let =readyPair: =ChannelPair<Int> = newChannel(capacity: 4)
   let ChannelPair(sender: =ready, receiver: =started) = readyPair
@@ -317,9 +324,9 @@ function sendRange(sender: =Sender<Int>, from: Int, to: Int): =Sender<Int> {
 function sendOne<T>(sender: =Sender<T>, value: T): =Sender<T> {
   return match channel.send(sender: sender, value: value, timeout: waitFor(milliseconds: 20000)) {
     Sent(sender: =next) => next,
-    SendFull(sender: =unused) => panic("send reported a full channel instead of waiting"),
-    SendTimedOut(sender: =unused) => panic("no space within 20 seconds"),
-    SendClosed(sender: =unused) => panic("the receiver closed early"),
+    SendFull(sender: =unused) => fail(message: "send reported a full channel instead of waiting"),
+    SendTimedOut(sender: =unused) => fail(message: "no space within 20 seconds"),
+    SendClosed(sender: =unused) => fail(message: "the receiver closed early"),
   }
 }
 
@@ -329,8 +336,8 @@ function total(receiver: =Receiver<Int>, sum: Int, count: Int): Total {
     Received(receiver: =next, value: value) => total(
       receiver: next, sum: expect(result: sum + value), count: expect(result: count + 1),
     ),
-    ReceiveEmpty(receiver: =unused) => panic("receive reported an empty channel instead of waiting"),
-    ReceiveTimedOut(receiver: =unused) => panic("no value within 20 seconds"),
+    ReceiveEmpty(receiver: =unused) => fail(message: "receive reported an empty channel instead of waiting"),
+    ReceiveTimedOut(receiver: =unused) => fail(message: "no value within 20 seconds"),
     ReceiveClosed(receiver: =done) => {
       channel.closeReceiver(receiver: done)
       produce Total(sum: sum, count: count)
@@ -368,11 +375,11 @@ function pingPong(messages: =Sender<Stamped>, answered: =Receiver<Int>, index: I
     Received(receiver: =rest, value: reply) => if (reply == index) {
       produce pingPong(messages: next, answered: rest, index: expect(result: index + 1))
     } else {
-      produce panic("the reply does not match its message")
+      produce fail(message: "the reply does not match its message")
     },
-    ReceiveEmpty(receiver: =unused) => panic("receive reported an empty channel instead of waiting"),
-    ReceiveTimedOut(receiver: =unused) => panic("no reply within 20 seconds"),
-    ReceiveClosed(receiver: =unused) => panic("the reactor thread stopped replying"),
+    ReceiveEmpty(receiver: =unused) => fail(message: "receive reported an empty channel instead of waiting"),
+    ReceiveTimedOut(receiver: =unused) => fail(message: "no reply within 20 seconds"),
+    ReceiveClosed(receiver: =unused) => fail(message: "the reactor thread stopped replying"),
   }
 }
 
@@ -390,11 +397,11 @@ type Arrivals = Arrivals(count: Int, slow: Int)
 function reactOn(inbox: ReceiveTicket<Stamped>, replies: SendTicket<Int>): Arrivals {
   let =replier = claimSender(ticket: replies)
   return match channel.wakeupStream(receiver: claimReceiver(ticket: inbox)) {
-    WakeupStreamFailed(receiver: =unused, error: error) => panic(inspect(error)),
+    WakeupStreamFailed(receiver: =unused, error: error) => fail(message: inspect(error)),
     WakeupStreamOpened(receiver: =receiver, stream: =stream) => match net.adoptRead(
       reactor: newReactor(), stream: stream,
     ) {
-      ReadChannelAdoptFailed(reactor: =unused, stream: =unadopted, error: error) => panic(inspect(error)),
+      ReadChannelAdoptFailed(reactor: =unused, stream: =unadopted, error: error) => fail(message: inspect(error)),
       ReadChannelAdopted(reactor: =reactor, channel: input) => react(
         reactor: reactor, input: input, receiver: receiver, replier: replier, arrivals: Arrivals(count: 0, slow: 0),
       ),
@@ -410,8 +417,8 @@ function react(
   arrivals: Arrivals,
 ): Arrivals {
   return match net.wait(reactor: reactor, timeout: expect(result: net.waitTimeout(milliseconds: 20000))) {
-    ReactorWaitFailed(reactor: =unused, error: error) => panic(inspect(error)),
-    WaitTimedOut(reactor: =unused) => panic("the reactor missed a wakeup"),
+    ReactorWaitFailed(reactor: =unused, error: error) => fail(message: inspect(error)),
+    WaitTimedOut(reactor: =unused) => fail(message: "the reactor missed a wakeup"),
     Ready(reactor: =next, event: _) => match drain(receiver: receiver, replier: replier, arrivals: arrivals) {
       Drained(receiver: =rest, replier: =kept, arrivals: seen) => react(
         reactor: next, input: input, receiver: rest, replier: kept, arrivals: seen,
@@ -434,7 +441,7 @@ function drain(receiver: =Receiver<Stamped>, replier: =Sender<Int>, arrivals: Ar
       let count = expect(result: arrivals.count + 1)
       let late = expect(result: now() - message.sentAt) >= 50
       produce if (message.index != count) {
-        produce panic("messages arrived out of order")
+        produce fail(message: "messages arrived out of order")
       } else {
         produce drain(
         receiver: next,
@@ -444,7 +451,7 @@ function drain(receiver: =Receiver<Stamped>, replier: =Sender<Int>, arrivals: Ar
       }
     },
     ReceiveEmpty(receiver: =next) => Drained(receiver: next, replier: replier, arrivals: arrivals),
-    ReceiveTimedOut(receiver: =unused) => panic("tryReceive waited"),
+    ReceiveTimedOut(receiver: =unused) => fail(message: "tryReceive waited"),
     ReceiveClosed(receiver: =done) => {
       channel.closeReceiver(receiver: done)
       channel.closeSender(sender: replier)
@@ -513,7 +520,7 @@ function droppedTicketsClose(): Check {
 
 /// A ticket nobody claims: only its rendering outlives it.
 function dropped(ticket: String): void {
-  return ticket == "" ? panic("ticket has no rendering") : void
+  return ticket == "" ? fail(message: "ticket has no rendering") : void
 }
 
 function dropSender(sender: =Sender<String>): void {
@@ -553,7 +560,7 @@ function openServer(port: Int): =Server {
     backlog: expect(result: net.backlog(maximumPending: 32)),
   ) {
     Ok(=listener) => listener,
-    Err(error) => panic(inspect(error)),
+    Err(error) => fail(message: inspect(error)),
   }
 }
 
@@ -629,7 +636,7 @@ function poolRunsBatches(): Check {
   let items = numbers(count: 16, into: [])
   let started = now()
   let pooled = match parallel.openPool(workers: 4) {
-    Err(error) => panic(inspect(error)),
+    Err(error) => fail(message: inspect(error)),
     Ok(=pool) => repeatOn(pool: pool, items: items, remaining: 50),
   }
   let poolEnded = now()
@@ -642,12 +649,12 @@ function poolRunsBatches(): Check {
 function repeatOn(pool: =ThreadPool, items: List<Int>, remaining: Int): Check {
   if (remaining == 0) {
     return match parallel.mapOn(pool: pool, items: [], run: (n: Int) => n) {
-      PoolMapFailed(pool: =unused, error: error) => panic(inspect(error)),
+      PoolMapFailed(pool: =unused, error: error) => fail(message: inspect(error)),
       PoolMapped(pool: =last, values: values) => closePool(pool: last, outcome: values == [] ? Passed : Failed),
     }
   }
   return match parallel.mapOn(pool: pool, items: items, run: (n) => version(number: expect(result: n + remaining))) {
-    PoolMapFailed(pool: =unused, error: error) => panic(inspect(error)),
+    PoolMapFailed(pool: =unused, error: error) => fail(message: inspect(error)),
     PoolMapped(pool: =next, values: values) => if (values == expected(items: items, offset: remaining)) {
       produce repeatOn(pool: next, items: items, remaining: expect(result: remaining - 1))
     } else {
@@ -679,13 +686,13 @@ function numbers(count: Int, into: List<Int>): List<Int> {
 }
 
 function expect<T, E>(result: Result<T, E>): T {
-  return match result | Ok(value) => value | Err(error) => panic(inspect(error))
+  return match result | Ok(value) => value | Err(error) => fail(message: inspect(error))
 }
 
 function newCancel(): =CancelPair {
   return match sync.createCancel() {
     Ok(=pair) => pair,
-    Err(error) => panic(inspect(error)),
+    Err(error) => fail(message: inspect(error)),
   }
 }
 
@@ -693,23 +700,23 @@ function newChannel<T>(capacity: Int): =ChannelPair<T> {
   let =opened: Result<=ChannelPair<T>, SystemError> = channel.create(capacity: capacity)
   return match opened {
     Ok(=pair) => pair,
-    Err(error) => panic(inspect(error)),
+    Err(error) => fail(message: inspect(error)),
   }
 }
 
 function newReactor(): =Reactor {
   return match net.create(capacity: expect(result: net.capacity(maximumRegistrations: 4))) {
     Ok(=reactor) => reactor,
-    Err(error) => panic(inspect(error)),
+    Err(error) => fail(message: inspect(error)),
   }
 }
 
 function stopReactor(reactor: =Reactor, input: ReadChannel): void {
   return match net.closeReadChannel(reactor: reactor, channel: input) {
-    RegistrationCloseFailed(reactor: =unused, error: error) => panic(inspect(error)),
+    RegistrationCloseFailed(reactor: =unused, error: error) => fail(message: inspect(error)),
     RegistrationClosed(reactor: =idle) => match net.close(reactor: idle) {
       Ok(_) => void,
-      Err(error) => panic(inspect(error)),
+      Err(error) => fail(message: inspect(error)),
     },
   }
 }
@@ -717,14 +724,14 @@ function stopReactor(reactor: =Reactor, input: ReadChannel): void {
 function claimSender<T>(ticket: SendTicket<T>): =Sender<T> {
   return match channel.claimSender(ticket: ticket) {
     Ok(=sender) => sender,
-    Err(error) => panic(inspect(error)),
+    Err(error) => fail(message: inspect(error)),
   }
 }
 
 function claimReceiver<T>(ticket: ReceiveTicket<T>): =Receiver<T> {
   return match channel.claimReceiver(ticket: ticket) {
     Ok(=receiver) => receiver,
-    Err(error) => panic(inspect(error)),
+    Err(error) => fail(message: inspect(error)),
   }
 }
 
@@ -736,7 +743,7 @@ function notify(ticket: SendTicket<Int>, value: Int): void {
 function start<T>(name: String, run: () => T): =Thread<T> {
   return match osThread.spawn(name: name, run: run) {
     Ok(=started) => started,
-    Err(error) => panic(inspect(error)),
+    Err(error) => fail(message: inspect(error)),
   }
 }
 
@@ -766,9 +773,9 @@ function descriptorCount(): Int {
   } else {
     produce opened
   }
-  if (directory == noDirectory) { return panic("cannot inspect open descriptors") }
+  if (directory == noDirectory) { return fail(message: "cannot inspect open descriptors") }
   let count = entries(directory: directory, count: 0)
-  if (closeDirectory(directory: directory).value != 0) { return panic("closedir failed") }
+  if (closeDirectory(directory: directory).value != 0) { return fail(message: "closedir failed") }
   return count
 }
 

@@ -165,7 +165,10 @@ test("wire, JSON values, Bytes and Dict boundaries recognize canonical Lists", (
   assert.equal(JsonValue.stringify(parsed.value).value, "[1,{\"x\":[2,3]}]");
   const jsonArray = runtime.payloadCtor("JsonArray", List.append(runtime.payloadCtor("JsonInt", 2), list([runtime.payloadCtor("JsonInt", 1)])));
   assert.equal(JsonValue.stringify(jsonArray).value, "[1,2]");
-  assert.deepEqual(Bytes.fromIntList(list([0, 255, 256, -1])), Uint8Array.of(0, 255, 0, 255));
+  assert.deepEqual(Bytes.fromIntList(list([0, 255])).value, Uint8Array.of(0, 255));
+  assert.ok(runtime.isErr(Bytes.fromIntList(list([0, 256]))));
+  assert.ok(runtime.isErr(Bytes.fromIntList(list([-1]))));
+  assert.deepEqual(Bytes.u8List(list([0, 255, 256, -1])), Uint8Array.of(0, 255, 0, 255));
   assert.ok(eq(Bytes.toIntList(Uint8Array.of(1, 2, 3)), [1, 2, 3]));
   assert.equal(Array.isArray(Bytes.toIntList(Uint8Array.of(1))), false);
   assert.deepEqual(Bytes.concatAll(List.append(Uint8Array.of(3), list([Uint8Array.of(1, 2)]))), Uint8Array.of(1, 2, 3));
@@ -176,11 +179,11 @@ test("wire, JSON values, Bytes and Dict boundaries recognize canonical Lists", (
   const set = SetValue.from(List.append(2, list([1, 1])));
   assert.ok(eq(SetValue.toList(set), [1, 2]));
   assert.equal(Array.isArray(SetValue.toList(set)), false);
-  const dict = Dict.from(List.append(Dict.Entry(list([3]), "right"), list([Dict.Entry(values, "left")])));
+  const dict = Dict.from(List.append(Dict.Entry(list([3]), "right"), list([Dict.Entry(values, "left")]))).value;
   assert.deepEqual(Dict.get(dict, list([Some(1), Some(2), Some(3)])), Some("left"));
   assert.ok(runtime.isList(Dict.toList(dict)));
   assert.equal(Array.isArray(Dict.toList(dict)), false);
-  assert.throws(() => Dict.from(list([Dict.Entry(list([1]), 1), Dict.Entry([1], 2)])), /duplicate key/);
+  assert.equal(runtime.ctorName(Dict.from(list([Dict.Entry(list([1]), 1), Dict.Entry([1], 2)])).value), "DuplicateKey");
 });
 
 test("reactive projections track List numeric reads, iteration and pattern suffixes", () => {
@@ -289,7 +292,7 @@ test("latest List owns current storage without retaining consumed history", (t) 
 
 
 test("opaque DOM bindings remain live when VNodes enter immutable Lists", async () => {
-  const store = createStore({ name: "before", items: Dict.from([Dict.Entry(1, "one")]) });
+  const store = createStore({ name: "before", items: Dict.literal([[1, "one"]]) });
   const label = textSignal(selectStore(store, (model) => model.name), (value) => value);
   const repeated = eachSignal(selectStore(store, (model) => model.items), (_key, row) =>
     runtime.shapeCtor("Text", { value: snapshotStore(row) }));
@@ -302,7 +305,7 @@ test("opaque DOM bindings remain live when VNodes enter immutable Lists", async 
   await Promise.resolve();
   assert.equal(label.binding.current, "after");
   assert.equal(updates, 1);
-  repeated.repeat.reconcile(Dict.from([Dict.Entry(2, "new row")]));
+  repeated.repeat.reconcile(Dict.literal([[2, "new row"]]));
   assert.equal(repeated.repeat.rows.length, 1);
   detach();
 });

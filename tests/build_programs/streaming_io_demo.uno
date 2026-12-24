@@ -41,6 +41,12 @@ import {
   IoInvalidArgument,
 } from "posix:io/stream"
 
+/// Report a failed expectation and end the test program with status 1.
+function fail(message: String): Never {
+  io.eprint(message: message)
+  return process.exit(code: 1)
+}
+
 type Outcome = Pass(summary: String) | Fail(message: String)
 
 // Shared helpers
@@ -48,37 +54,37 @@ type Outcome = Pass(summary: String) | Fail(message: String)
 function plus(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("test arithmetic overflow"),
+    Err(_) => left,
   }
 }
 
 function minus(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("test arithmetic overflow"),
+    Err(_) => left,
   }
 }
 
 function pathOf(value: String): Path {
   return match path.fromString(value: value) {
     Ok(found) => found,
-    Err(error) => panic("invalid test path " + value + ": " + error.message),
+    Err(error) => fail(message: "invalid test path " + value + ": " + error.message),
   }
 }
 
 function runHelper(program: String, arguments: List<String>): Int {
   return match process.command(program: program, arguments: arguments) {
-    Err(error) => panic("invalid helper command: " + error.message),
+    Err(error) => fail(message: "invalid helper command: " + error.message),
     Ok(command) => match process.runInherited(
       command: command,
       environment: InheritEnvironment,
       workingDirectory: InheritWorkingDirectory,
       family: ChildProcess,
     ) {
-      Err(error) => panic("helper spawn failed: " + error.message),
+      Err(error) => fail(message: "helper spawn failed: " + error.message),
       Ok(RunStatusFinished(Exited(code))) => code,
-      Ok(RunStatusFinished(Signaled(signal))) => panic("helper signaled " + inspect(signal)),
-      Ok(RunStatusFinishedWithCleanupErrors(_, errors)) => panic("helper cleanup failed: " + inspect(errors)),
+      Ok(RunStatusFinished(Signaled(signal))) => fail(message: "helper signaled " + inspect(signal)),
+      Ok(RunStatusFinishedWithCleanupErrors(_, errors)) => fail(message: "helper cleanup failed: " + inspect(errors)),
       Ok(RunStatusWaitFailed(=child, error)) => process.abortAfterCleanupFailure(
         process: child,
         errors: [error],
@@ -101,7 +107,7 @@ function withScratch(label: String, scenario: (root: String) => Outcome): Outcom
   }
   let suffix = match crypto.randomHex(byteCount: 8) {
     Ok(value) => value,
-    Err(error) => panic("randomHex failed: " + error.message),
+    Err(error) => fail(message: "randomHex failed: " + error.message),
   }
   let root = base + "/uno-streaming-io-" + label + "-" + suffix
   if (runHelper(program: "mkdir", arguments: ["-p", root]) != 0) {
@@ -119,7 +125,7 @@ function withScratch(label: String, scenario: (root: String) => Outcome): Outcom
 function patterned(length: Int): Bytes {
   let seed = match crypto.randomBytes(count: 4093) {
     Ok(value) => value,
-    Err(error) => panic("randomBytes failed: " + error.message),
+    Err(error) => fail(message: "randomBytes failed: " + error.message),
   }
   return bytes.slice(of: grow(value: seed, length: length), from: 0, to: length)
 }
@@ -135,7 +141,7 @@ function grow(value: Bytes, length: Int): Bytes {
 function digest(of: Bytes): String {
   return match crypto.sha256Sync(of: of) {
     Ok(value) => crypto.encodeHex(of: value),
-    Err(error) => panic("sha256 failed: " + error.message),
+    Err(error) => fail(message: "sha256 failed: " + error.message),
   }
 }
 
@@ -223,28 +229,28 @@ function verdict(failures: List<String>, summary: String): Outcome {
 function closeRead(file: =ReadFile): void {
   return match fs.close(file: file) {
     Ok(_) => void,
-    Err(error) => panic("closeRead: " + error.message),
+    Err(error) => fail(message: "closeRead: " + error.message),
   }
 }
 
 function closeWrite(file: =WriteFile): void {
   return match fs.close(file: file) {
     Ok(_) => void,
-    Err(error) => panic("closeWrite: " + error.message),
+    Err(error) => fail(message: "closeWrite: " + error.message),
   }
 }
 
 function closeReadStream(stream: =ReadStream): void {
   return match streams.close(stream: stream) {
     StreamClosed => void,
-    StreamCloseFailed(error) => panic("closeReadStream: " + error.message),
+    StreamCloseFailed(error) => fail(message: "closeReadStream: " + error.message),
   }
 }
 
 function closeWriteStream(stream: =WriteStream): void {
   return match streams.close(stream: stream) {
     StreamClosed => void,
-    StreamCloseFailed(error) => panic("closeWriteStream: " + error.message),
+    StreamCloseFailed(error) => fail(message: "closeWriteStream: " + error.message),
   }
 }
 
@@ -277,7 +283,7 @@ function streamSource(stream: =ReadStream, milliseconds: Int): =ByteSource {
     stream: stream,
     timeout: match streams.waitTimeout(milliseconds: milliseconds) {
       Ok(value) => value,
-      Err(error) => panic("waitTimeout: " + error.message),
+      Err(error) => fail(message: "waitTimeout: " + error.message),
     },
   )
 }
@@ -287,7 +293,7 @@ function streamSink(stream: =WriteStream, milliseconds: Int): =ByteSink {
     stream: stream,
     timeout: match streams.waitTimeout(milliseconds: milliseconds) {
       Ok(value) => value,
-      Err(error) => panic("waitTimeout: " + error.message),
+      Err(error) => fail(message: "waitTimeout: " + error.message),
     },
   )
 }
@@ -1287,7 +1293,7 @@ function closeListenerAndReactor(reactor: =Reactor, listener: Listener): void {
   }
   return match net.close(reactor: afterListener) {
     Ok(_) => void,
-    Err(error) => panic("closeListenerAndReactor: " + error.message),
+    Err(error) => fail(message: "closeListenerAndReactor: " + error.message),
   }
 }
 
@@ -2187,7 +2193,7 @@ function limitsAndErrors(root: String): Outcome {
 
 
 function zeroed(length: Int): Bytes {
-  return bytes.slice(of: grow(value: bytes.fromIntList(of: [0]), length: length), from: 0, to: length)
+  return bytes.slice(of: grow(value: bytes.u8(of: 0), length: length), from: 0, to: length)
 }
 
 function freshBufferIsZeroed(): Outcome {
@@ -2449,91 +2455,91 @@ let scenarios: List<String> = [
 test "IoBuffer reuse across 10,000+ file reads" {
   return match scenario(name: "file-buffer-reuse") {
     Pass(_) => true,
-    Fail(message) => panic(message),
+    Fail(message) => fail(message: message),
   }
 }
 
 test "IoBuffer bounds, short reads, EOF and copyOut" {
   return match scenario(name: "file-buffer-contracts") {
     Pass(_) => true,
-    Fail(message) => panic(message),
+    Fail(message) => fail(message: message),
   }
 }
 
 test "stream.writeChunks and stream.readInto over a pipe" {
   return match scenario(name: "pipe-writev-readinto") {
     Pass(_) => true,
-    Fail(message) => panic(message),
+    Fail(message) => fail(message: message),
   }
 }
 
 test "stream.writeBuffer echoes an IoBuffer range" {
   return match scenario(name: "pipe-writebuffer") {
     Pass(_) => true,
-    Fail(message) => panic(message),
+    Fail(message) => fail(message: message),
   }
 }
 
 test "fs.writeChunks with empty and large chunks" {
   return match scenario(name: "file-writechunks") {
     Pass(_) => true,
-    Fail(message) => panic(message),
+    Fail(message) => fail(message: message),
   }
 }
 
 test "net.writePair over loopback TCP" {
   return match scenario(name: "socket-writepair") {
     Pass(_) => true,
-    Fail(message) => panic(message),
+    Fail(message) => fail(message: message),
   }
 }
 
 test "fs.sendFile multi-megabyte transfer into a pipe" {
   return match scenario(name: "sendfile-pipe") {
     Pass(_) => true,
-    Fail(message) => panic(message),
+    Fail(message) => fail(message: message),
   }
 }
 
 test "fs.sendFile offset and count bounds" {
   return match scenario(name: "sendfile-bounds") {
     Pass(_) => true,
-    Fail(message) => panic(message),
+    Fail(message) => fail(message: message),
   }
 }
 
 test "io_stream.copy File to Pipe to File" {
   return match scenario(name: "copy-file-pipe-file") {
     Pass(_) => true,
-    Fail(message) => panic(message),
+    Fail(message) => fail(message: message),
   }
 }
 
 test "io_stream.copy Bytes to File" {
   return match scenario(name: "copy-bytes-file") {
     Pass(_) => true,
-    Fail(message) => panic(message),
+    Fail(message) => fail(message: message),
   }
 }
 
 test "io_stream.foldChunks over File, Bytes and Pipe" {
   return match scenario(name: "fold-sources") {
     Pass(_) => true,
-    Fail(message) => panic(message),
+    Fail(message) => fail(message: message),
   }
 }
 
 test "review regressions: zeroed buffer, sticky limit, lossless copy" {
   return match scenario(name: "review-regressions") {
     Pass(_) => true,
-    Fail(message) => panic(message),
+    Fail(message) => fail(message: message),
   }
 }
 
 test "io_stream limits and error paths" {
   return match scenario(name: "limits-and-errors") {
     Pass(_) => true,
-    Fail(message) => panic(message),
+    Fail(message) => fail(message: message),
   }
 }
 

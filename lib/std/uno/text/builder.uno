@@ -11,10 +11,10 @@ import "uno:ffi/storage" as managedStorage
 import {
   type =Reservation,
   type =Storage,
-  NullStorage,
-  PresentStorage,
+  ReservedStorage,
 } from "uno:ffi/storage"
 import "uno:string" as string
+import "uno:u8" as u8
 
 type =Allocation = Allocation(
   private storage: =Storage,
@@ -40,9 +40,10 @@ export type =AppendResult =
 /// its initialized byte length. The two values therefore cannot disagree.
 export type =Measured = Measured(builder: =Builder, length: Int)
 
+/// The appended octets are not UTF-8 text.
+export type InvalidUtf8 = | InvalidUtf8
+
 extern "<stdlib.h>" for posix {
-  type "size_t" as AllocationSize(value: Int)
-  function "malloc" as hostAllocate(capacity: AllocationSize): =Storage
   function "free" as hostRelease(storage: =Storage): void
 }
 
@@ -75,15 +76,9 @@ export function create(
   maximumBytes: Int,
   firstAllocationBytes: Int,
 ): =Builder {
-  if (maximumBytes < 0 || maximumBytes > largestLength) {
-    return panic("text builder maximum must be between 0 and Int.max - 1")
-  }
-  if (firstAllocationBytes <= 0) {
-    return panic("text builder initial capacity must be positive")
-  }
   return EmptyBuilder(
-    maximumLength: maximumBytes,
-    initialCapacity: firstAllocationBytes,
+    maximumLength: clamp(of: maximumBytes, minimum: 0, maximum: largestLength),
+    initialCapacity: clamp(of: firstAllocationBytes, minimum: 1, maximum: largestLength),
   )
 }
 
@@ -91,12 +86,8 @@ export function create(
 /// String, so callers may append a multi-byte scalar over several steps.
 export function appendByte(
   builder: =Builder,
-  byte: Int,
+  byte: U8,
 ): =AppendResult {
-  if (byte < 0 || byte > 255) {
-    discard(builder: builder)
-    return panic("bounded text byte must be between 0 and 255")
-  }
   return match builder {
     EmptyBuilder(maximumLength, initialCapacity) => if (maximumLength == 0) {
       produce LimitExceeded(builder: EmptyBuilder(
@@ -122,7 +113,7 @@ export function appendByte(
 
 function appendByteTo(
   allocation: =Allocation,
-  byte: Int,
+  byte: U8,
 ): =AppendResult {
   let Allocation(
     =storage,
@@ -145,7 +136,6 @@ function appendByteTo(
   let nextLength = exactAdd(
     left: length,
     right: 1,
-    message: "text builder length overflow",
   )
   let =ready = ensureCapacity(
     allocation: Allocation(
@@ -159,7 +149,6 @@ function appendByteTo(
     required: exactAdd(
       left: nextLength,
       right: 1,
-      message: "text builder capacity overflow",
     ),
   )
   let Allocation(
@@ -172,7 +161,7 @@ function appendByteTo(
   ) = ready
   hostFill(
     destination: *readyStorage atBytes length,
-    value: CInt(value: byte),
+    value: CInt(value: u8.toInt(of: byte)),
     count: CopySize(value: 1),
   )
   hostFill(
@@ -190,73 +179,39 @@ function appendByteTo(
   )))
 }
 
-/// Append a UTF-8 byte range from an immutable Uno String.
+/// Append a UTF-8 byte range from an immutable Uno String. Offsets are clamped
+/// to the source, as in `bytes.slice`.
 export function appendSlice(
   builder: =Builder,
   source: String,
   from: Int,
   to: Int,
 ): =AppendResult {
-  let sourceLength = string.utf8ByteLength(of: source)
-  if (from < 0 || to < from || to > sourceLength) {
-    discard(builder: builder)
-    return panic("bounded text slice is outside the source string")
-  }
-  let extra = exactSubtract(
-    left: to,
-    right: from,
-    message: "text builder slice length overflow",
-  )
+  let start = clamp(of: from, minimum: 0, maximum: string.utf8ByteLength(of: source))
+  let end = clamp(of: to, minimum: start, maximum: string.utf8ByteLength(of: source))
   return appendStringSlice(
     builder: builder,
     source: source,
-    sourceOffset: from,
-    extra: extra,
+    sourceOffset: start,
+    extra: exactSubtract(left: end, right: start),
   )
 }
 
 /// Insert one complete String at a byte boundary. The compiler records LLVM
 /// insertion locations in bytes, so this intentionally does not reinterpret
-/// `at` as a Unicode scalar index.
+/// `at` as a Unicode scalar index. `at` is clamped to the text built so far.
 export function insert(
   builder: =Builder,
   at: Int,
   text: String,
 ): =AppendResult {
   return match builder {
-    EmptyBuilder(maximumLength, initialCapacity) => {
-      if (at != 0) {
-        produce panic("compiler text builder insertion outside bounds")
-      } else {
-        let extra = string.utf8ByteLength(of: text)
-        produce if (extra > maximumLength) {
-          produce LimitExceeded(builder: EmptyBuilder(
-            maximumLength: maximumLength,
-            initialCapacity: initialCapacity,
-          ))
-        } else if (extra == 0) {
-          produce Appended(builder: EmptyBuilder(
-            maximumLength: maximumLength,
-            initialCapacity: initialCapacity,
-          ))
-        } else {
-          produce insertInto(
-            allocation: allocateFirst(
-              maximumLength: maximumLength,
-              initialCapacity: initialCapacity,
-              required: exactAdd(
-                left: extra,
-                right: 1,
-                message: "compiler text builder overflow",
-              ),
-            ),
-            at: 0,
-            text: text,
-            extra: extra,
-          )
-        }
-      }
-    },
+    EmptyBuilder(maximumLength, initialCapacity) => appendStringSlice(
+      builder: EmptyBuilder(maximumLength: maximumLength, initialCapacity: initialCapacity),
+      source: text,
+      sourceOffset: 0,
+      extra: string.utf8ByteLength(of: text),
+    ),
     AllocatedBuilder(=allocation) => insertAllocated(
       allocation: allocation,
       at: at,
@@ -278,15 +233,10 @@ function insertAllocated(
     maximumLength,
     initialCapacity,
   ) = allocation
-  if (at < 0 || at > length) {
-    discardParts(storage: storage, reservation: reservation)
-    return panic("compiler text builder insertion outside bounds")
-  }
   let extra = string.utf8ByteLength(of: text)
   if (extra > exactSubtract(
     left: maximumLength,
     right: length,
-    message: "text builder remaining capacity overflow",
   )) {
     return LimitExceeded(builder: AllocatedBuilder(allocation: Allocation(
       storage: storage,
@@ -310,7 +260,6 @@ function insertAllocated(
   let nextLength = exactAdd(
     left: length,
     right: extra,
-    message: "compiler text builder overflow",
   )
   let =ready = ensureCapacity(
     allocation: Allocation(
@@ -324,12 +273,11 @@ function insertAllocated(
     required: exactAdd(
       left: nextLength,
       right: 1,
-      message: "compiler text builder overflow",
     ),
   )
   return insertInto(
     allocation: ready,
-    at: at,
+    at: clamp(of: at, minimum: 0, maximum: length),
     text: text,
     extra: extra,
   )
@@ -352,12 +300,10 @@ function insertInto(
   let nextLength = exactAdd(
     left: length,
     right: extra,
-    message: "compiler text builder overflow",
   )
   let moveTo = exactAdd(
     left: at,
     right: extra,
-    message: "compiler text builder insertion overflow",
   )
   hostMove(
     destination: *readyStorage atBytes moveTo,
@@ -366,10 +312,8 @@ function insertInto(
       left: exactSubtract(
         left: length,
         right: at,
-        message: "compiler text builder insertion overflow",
       ),
       right: 1,
-      message: "compiler text builder insertion overflow",
     )),
   )
   hostCopyString(
@@ -389,9 +333,9 @@ function insertInto(
 
 /// Consume the builder and transfer its allocation and existing reservation
 /// directly into an immutable String. No payload copy occurs.
-export function finish(builder: =Builder): String {
+export function finish(builder: =Builder): Result<String, InvalidUtf8> {
   return match builder {
-    EmptyBuilder(_, _) => "",
+    EmptyBuilder(_, _) => Ok(""),
     AllocatedBuilder(=allocation) => {
       let Allocation(=storage, =reservation, length, _, _, _) = allocation
       let adopted = bytes.adoptStorage(
@@ -400,8 +344,8 @@ export function finish(builder: =Builder): String {
         reservation: reservation,
       )
       produce match bytes.toUtf8(of: adopted) {
-        Some(text) => text,
-        None => panic("text builder produced invalid UTF-8"),
+        Some(text) => Ok(text),
+        None => Err(InvalidUtf8),
       }
     },
   }
@@ -463,7 +407,6 @@ function appendStringSlice(
           required: exactAdd(
             left: extra,
             right: 1,
-            message: "text builder capacity overflow",
           ),
         ),
         source: source,
@@ -497,7 +440,6 @@ function appendStringSliceTo(
   if (extra > exactSubtract(
     left: maximumLength,
     right: length,
-    message: "text builder remaining capacity overflow",
   )) {
     return LimitExceeded(builder: AllocatedBuilder(allocation: Allocation(
       storage: storage,
@@ -511,7 +453,6 @@ function appendStringSliceTo(
   let nextLength = exactAdd(
     left: length,
     right: extra,
-    message: "text builder length overflow",
   )
   let =ready = ensureCapacity(
     allocation: Allocation(
@@ -525,7 +466,6 @@ function appendStringSliceTo(
     required: exactAdd(
       left: nextLength,
       right: 1,
-      message: "text builder capacity overflow",
     ),
   )
   let Allocation(
@@ -556,6 +496,8 @@ function appendStringSliceTo(
   )))
 }
 
+/// `required` is at most `maximumLength + 1`, here and in `ensureCapacity`:
+/// every caller first compares what it adds with the remaining length.
 function allocateFirst(
   maximumLength: Int,
   initialCapacity: Int,
@@ -564,41 +506,27 @@ function allocateFirst(
   let maximumCapacity = exactAdd(
     left: maximumLength,
     right: 1,
-    message: "text builder capacity overflow",
   )
-  if (required <= 0 || required > maximumCapacity) {
-    return panic("text builder first allocation exceeds its declared maximum")
-  }
   let capacity = growCapacity(
     capacity: 0,
     required: required,
     maximum: maximumCapacity,
     initial: initialCapacity,
   )
-  let =reservation = managedStorage.reserve(bytes: capacity)
-  let =allocation = hostAllocate(capacity: AllocationSize(value: capacity))
-  return match managedStorage.observe(storage: allocation) {
-    NullStorage(=missing) => {
-      hostRelease(storage: missing)
-      managedStorage.release(reservation: reservation)
-      produce panic("text builder allocation failed")
-    },
-    PresentStorage(=storage) => {
-      hostFill(
-        destination: *storage,
-        value: CInt(value: 0),
-        count: CopySize(value: 1),
-      )
-      produce Allocation(
-        storage: storage,
-        reservation: reservation,
-        length: 0,
-        capacity: capacity,
-        maximumLength: maximumLength,
-        initialCapacity: initialCapacity,
-      )
-    },
-  }
+  let ReservedStorage(=storage, =reservation) = managedStorage.allocate(bytes: capacity)
+  hostFill(
+    destination: *storage,
+    value: CInt(value: 0),
+    count: CopySize(value: 1),
+  )
+  return Allocation(
+    storage: storage,
+    reservation: reservation,
+    length: 0,
+    capacity: capacity,
+    maximumLength: maximumLength,
+    initialCapacity: initialCapacity,
+  )
 }
 
 function ensureCapacity(allocation: =Allocation, required: Int): =Allocation {
@@ -623,51 +551,31 @@ function ensureCapacity(allocation: =Allocation, required: Int): =Allocation {
   let maximumCapacity = exactAdd(
     left: maximumLength,
     right: 1,
-    message: "text builder capacity overflow",
   )
-  if (required > maximumCapacity) {
-    discardParts(storage: storage, reservation: reservation)
-    return panic("text builder capacity exceeds its declared maximum")
-  }
   let nextCapacity = growCapacity(
     capacity: capacity,
     required: required,
     maximum: maximumCapacity,
     initial: initialCapacity,
   )
-  // Reserve before malloc. Until old storage is freed both complete
-  // allocations are deliberately charged, matching peak live memory.
-  let =nextReservation = managedStorage.reserve(bytes: nextCapacity)
-  let =rawAllocation = hostAllocate(capacity: AllocationSize(value: nextCapacity))
-  return match managedStorage.observe(storage: rawAllocation) {
-    NullStorage(=missing) => {
-      hostRelease(storage: missing)
-      managedStorage.release(reservation: nextReservation)
-      discardParts(storage: storage, reservation: reservation)
-      produce panic("text builder allocation failed")
-    },
-    PresentStorage(=nextStorage) => {
-      hostMove(
-        destination: *nextStorage,
-        source: *storage,
-        count: CopySize(value: exactAdd(
-          left: length,
-          right: 1,
-          message: "text builder copy length overflow",
-        )),
-      )
-      hostRelease(storage: storage)
-      managedStorage.release(reservation: reservation)
-      produce Allocation(
-        storage: nextStorage,
-        reservation: nextReservation,
-        length: length,
-        capacity: nextCapacity,
-        maximumLength: maximumLength,
-        initialCapacity: initialCapacity,
-      )
-    },
-  }
+  // Until old storage is freed both complete allocations are deliberately
+  // charged, matching peak live memory.
+  let ReservedStorage(=nextStorage, =nextReservation) = managedStorage.allocate(bytes: nextCapacity)
+  hostMove(
+    destination: *nextStorage,
+    source: *storage,
+    count: CopySize(value: exactAdd(left: length, right: 1)),
+  )
+  hostRelease(storage: storage)
+  managedStorage.release(reservation: reservation)
+  return Allocation(
+    storage: nextStorage,
+    reservation: nextReservation,
+    length: length,
+    capacity: nextCapacity,
+    maximumLength: maximumLength,
+    initialCapacity: initialCapacity,
+  )
 }
 
 function growCapacity(
@@ -678,7 +586,7 @@ function growCapacity(
 ): Int {
   let halfMaximum = match maximum / 2 {
     Ok(value) => value,
-    Err(_) => panic("text builder growth division failed"),
+    Err(_) => maximum,
   }
   let candidate = if (capacity == 0) {
     produce if (initial > maximum) { produce maximum } else { produce initial }
@@ -688,7 +596,6 @@ function growCapacity(
     produce exactAdd(
       left: capacity,
       right: capacity,
-      message: "text builder growth overflow",
     )
   }
   if (candidate < required) {
@@ -724,17 +631,23 @@ function discardParts(
   return void
 }
 
-function exactAdd(left: Int, right: Int, message: String): Int {
+function clamp(of: Int, minimum: Int, maximum: Int): Int {
+  return of < minimum ? minimum : (of > maximum ? maximum : of)
+}
+
+// Builder lengths and capacities are bounded by `largestLength` and by host
+// memory, so this arithmetic never overflows.
+function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic(message),
+    Err(_) => left,
   }
 }
 
-function exactSubtract(left: Int, right: Int, message: String): Int {
+function exactSubtract(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic(message),
+    Err(_) => left,
   }
 }
 

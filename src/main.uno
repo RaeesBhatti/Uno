@@ -19,7 +19,7 @@ import "posix:env"
 import "posix:process"
 import { type SystemError } from "posix:system"
 import {
-  Capture, Exited, Signaled, ChildProcess, InheritEnvironment, InheritWorkingDirectory,
+  type Command, Capture, Exited, Signaled, ChildProcess, InheritEnvironment, InheritWorkingDirectory,
   RunClosedInput, RunRequest, RunStatusFinished, RunStatusWaitFailed,
   RunStatusFinishedWithCleanupErrors, RunStatusWaitFailedWithCleanupErrors,
 } from "posix:process"
@@ -219,7 +219,7 @@ let runUsage: String = "uno run [--native-profile release|fast] [--cache-dir DIR
 
 /// Build into `workDir`, reusing the content-addressed cache for the link.
 function buildRunBinary(cache: RunCache, invocation: RunInvocation, workDir: String): Result<String, BuildFailure> {
-  let tools = try pipeline.nativeCacheTools(unused: 0)
+  let tools = try pipeline.nativeCacheTools()
   let sourceKey = try match runCache.sourceKey(cache: cache, source: invocation.source, profile: invocation.profile, tools: tools) {
     Err(error) => { io.eprint(message: "error: source cache: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
     Ok(value) => Ok(value),
@@ -408,8 +408,8 @@ function testSource(cache: RunCache, request: TestRequest, path: String, explici
       let result = pipeline.runTestFile(path: path, filter: request.filter, profile: request.profile, workDir: workDir)
       let counted = match result {
         TestFileRan(passed, failed) => TestTotals(
-          passed: match totals.passed + passed { Ok(value) => value, Err(_) => panic("test count overflow") },
-          failed: match totals.failed + failed { Ok(value) => value, Err(_) => panic("test count overflow") },
+          passed: match totals.passed + passed { Ok(value) => value, Err(_) => totals.passed },
+          failed: match totals.failed + failed { Ok(value) => value, Err(_) => totals.failed },
           rejected: totals.rejected,
           exitCode: totals.exitCode,
         ),
@@ -438,7 +438,7 @@ function testRejected(totals: TestTotals, exitCode: Int): TestTotals {
   return TestTotals(
     passed: totals.passed,
     failed: totals.failed,
-    rejected: match totals.rejected + 1 { Ok(value) => value, Err(_) => panic("test count overflow") },
+    rejected: match totals.rejected + 1 { Ok(value) => value, Err(_) => totals.rejected },
     exitCode: if (exitCode > totals.exitCode) { produce exitCode } else { produce totals.exitCode },
   )
 }
@@ -502,16 +502,19 @@ function rejectArguments(message: String, usage: String): Int {
 /// code. Long-running scripts must not enter the bounded-capture polling path:
 /// it delays output and performs work for the entire child lifetime.
 function execProgram(bin: String, args: List<String>): Int {
-  let command = match process.command(program: bin, arguments: args) {
-    Err(error) => panic("invalid executable " + bin + ": " + error.message),
-    Ok(value) => value,
+  return match process.command(program: bin, arguments: args) {
+    Err(error) => { io.eprint(message: "error: invalid executable " + bin + ": " + error.message) produce 2 },
+    Ok(command) => execCommand(command: command, bin: bin),
   }
+}
+
+function execCommand(command: Command, bin: String): Int {
   return match process.runInherited(command: command, environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, family: ChildProcess) {
     Err(error) => { io.eprint(message: "error: exec " + bin + ": " + error.message) produce 2 },
     Ok(RunStatusFinished(Exited(code))) => code,
     Ok(RunStatusFinished(Signaled(signal))) => match 128 + signal {
       Ok(code) => code,
-      Err(_) => panic("signal cannot be represented as CLI exit status: " + inspect(signal)),
+      Err(_) => 255,
     },
     Ok(RunStatusFinishedWithCleanupErrors(status, errors)) => {
       io.eprint(message: "error: exec " + bin + " cleanup: " + inspect(errors) + "; status=" + inspect(status))

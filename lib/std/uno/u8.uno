@@ -85,6 +85,15 @@ export function fromInt(of: Int): Result<U8, OutOfRange> {
   return Ok(narrowUnchecked(of: of))
 }
 
+/// The low 8 bits of `of`: its value modulo 256, as in `bytes.u8`.
+export function fromIntWrapping(of: Int): U8 {
+  if (of >= 0 && of <= 255) {
+    return narrowUnchecked(of: of)
+  }
+  let remainder = match of % 256 { Ok(value) => value, Err(_) => 0 }
+  return narrowUnchecked(of: remainder < 0 ? match remainder + 256 { Ok(value) => value, Err(_) => 0 } : remainder)
+}
+
 export function toInt(of: U8): Int {
   return widenToInt(of: of)
 }
@@ -108,6 +117,7 @@ extern "./u8_shim.mjs" for web implements {
   gt as gt
   ge as ge
   fromInt as fromInt
+  fromIntWrapping as fromIntWrapping
   toInt as toInt
   toString as toString
 }

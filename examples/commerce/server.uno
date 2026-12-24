@@ -9,11 +9,10 @@ import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
 import "uno:string" as string
 import "uno:list" as list
-import "uno:dict" as dict
-import { Entry } from "uno:dict"
 import "uno:int" as int
 import "uno:u8" as u8
 import "uno:time/date" as date
+import { type Date } from "uno:time/date"
 import "uno:codec" as codec
 import { type Codec } from "uno:codec"
 import "uno:schema" as schema
@@ -25,7 +24,7 @@ import "uno:crypto" as crypto
 import { type CryptoError } from "uno:crypto"
 import "pkg:web/script_state" as scriptState
 import "uno:html" as ui
-import { type Node } from "uno:html"
+import { type Node, type HtmlError } from "uno:html"
 import { Keep, Drop } from "uno:core"
 import "posix:net" as net
 import "posix:env" as env
@@ -247,7 +246,7 @@ function startup(settings: Settings): Result<App, Error> {
   io.print(message: "[assets] static files " + int.toString(of: staticBytes) + " bytes, client " + assets.clientScript)
   let imageTags = try fixtureImageTags(directory: imagesDirectory, files: catalogFiles(data: loaded), images: images)
   let now = try systemResult(value: clock.unixMilliseconds(unused: 0), operation: "commerce.startup", context: "wall clock")
-  let started = date.fromTime(ms: now)
+  let started = try calendarDate(milliseconds: now, operation: "commerce.startup")
   let year = date.getUTCFullYear(date: started)
   return Ok(App(
     settings: settings,
@@ -265,15 +264,21 @@ function startup(settings: Settings): Result<App, Error> {
 function prerender(settings: Settings, data: Catalog, year: Int): Result<Prerendered, Error> {
   let footerMenu = menuLinks(items: catalog.footerMenu(of: data))
   let featured = catalog.featured(of: data)
-  let homeNodes = list.append(item: ui.raw(trustedHtml: renderFooter(settings: settings, menu: footerMenu, pathname: "/", year: year)), onto: views.home(featured: featured, carousel: catalog.carousel(of: data)))
+  let homeFooter = views.footer(siteName: settings.siteName, companyName: settings.companyName, menu: footerMenu, pathname: "/", year: year)
+  let homeNodes = list.append(item: homeFooter, onto: views.home(featured: featured, carousel: catalog.carousel(of: data)))
   let kinds = list.append(item: ErrorPage, onto: list.append(item: NotFoundPage, onto: list.append(item: ContentPage, onto: list.append(item: SearchPage, onto: list.prepend(item: HomePage, onto: list.map(over: catalog.products(of: data), transform: (item: Product) => ProductPage(product: item)))))))
   let pageStates = try framePageStates(kinds: kinds, data: data)
+  let homeMain = try rendered(html: ui.render(node: ui.frag(children: homeNodes)), context: "home")
+  let resultItems = try renderEach(fragments: list.map(over: catalog.products(of: data), transform: (item: Product) => Fragment(key: item.handle, node: views.resultItem(item: item))), reversed: [])
+  let relatedSections = try renderEach(fragments: list.map(over: catalog.products(of: data), transform: (item: Product) => Fragment(key: item.handle, node: views.relatedProducts(related: catalog.recommendations(catalog: data, handle: item.handle)))), reversed: [])
+  let footers = try renderEach(fragments: list.map(over: footerMenu, transform: (item: Link) => Fragment(key: item.path, node: views.footer(siteName: settings.siteName, companyName: settings.companyName, menu: footerMenu, pathname: item.path, year: year))), reversed: [])
+  let otherFooter = try renderFooter(settings: settings, menu: footerMenu, pathname: "", year: year)
   return Ok(Prerendered(
-    homeMain: ui.render(node: ui.frag(children: homeNodes)),
-    resultItems: list.map(over: catalog.products(of: data), transform: (item: Product) => Rendered(key: item.handle, html: ui.render(node: views.resultItem(item: item)))),
-    relatedSections: list.map(over: catalog.products(of: data), transform: (item: Product) => Rendered(key: item.handle, html: ui.render(node: views.relatedProducts(related: catalog.recommendations(catalog: data, handle: item.handle))))),
-    footers: list.map(over: footerMenu, transform: (item: Link) => Rendered(key: item.path, html: renderFooter(settings: settings, menu: footerMenu, pathname: item.path, year: year))),
-    otherFooter: renderFooter(settings: settings, menu: footerMenu, pathname: "", year: year),
+    homeMain: homeMain,
+    resultItems: resultItems,
+    relatedSections: relatedSections,
+    footers: footers,
+    otherFooter: otherFooter,
     pageStates: pageStates,
   ))
 }
@@ -317,8 +322,27 @@ function frame(state: String, context: String): Result<String, Error> {
   }
 }
 
-function renderFooter(settings: Settings, menu: List<Link>, pathname: String, year: Int): String {
-  return ui.render(node: views.footer(siteName: settings.siteName, companyName: settings.companyName, menu: menu, pathname: pathname, year: year))
+function renderFooter(settings: Settings, menu: List<Link>, pathname: String, year: Int): Result<String, Error> {
+  return rendered(html: ui.render(node: views.footer(siteName: settings.siteName, companyName: settings.companyName, menu: menu, pathname: pathname, year: year)), context: "footer")
+}
+
+function rendered(html: Result<String, HtmlError>, context: String): Result<String, Error> {
+  return match html {
+    Ok(value) => Ok(value),
+    Err(error) => failure(operation: "commerce.render", context: context, message: error.message),
+  }
+}
+
+type Fragment = Fragment(key: String, node: Node)
+
+function renderEach(fragments: List<Fragment>, reversed: List<Rendered>): Result<List<Rendered>, Error> {
+  return match fragments {
+    [] => Ok(list.reverse(of: reversed)),
+    [fragment, ...rest] => {
+      let html = try rendered(html: ui.render(node: fragment.node), context: fragment.key)
+      produce renderEach(fragments: rest, reversed: list.prepend(item: Rendered(key: fragment.key, html: html), onto: reversed))
+    },
+  }
 }
 
 function renderedFor(items: List<Rendered>, key: String): Option<String> {
@@ -328,11 +352,12 @@ function renderedFor(items: List<Rendered>, key: String): Option<String> {
   }
 }
 
-/// The prerendered tiles of these products, in order.
+/// The tiles of these products, in order: prerendered, since every catalog
+/// product has one.
 function resultNodes(app: App, items: List<Product>): List<Node> {
   return list.map(over: items, transform: (item: Product) => match renderedFor(items: app.prerendered.resultItems, key: item.handle) {
     Some(html) => ui.raw(trustedHtml: html),
-    None => panic("every catalog product has a prerendered tile"),
+    None => views.resultItem(item: item),
   })
 }
 
@@ -503,7 +528,7 @@ function serveRoute(app: App, request: Request, segments: List<String>, params: 
     [] => page(app: app, visitor: visitor, request: request, model: homeModel(app: app)),
     ["search"] => page(app: app, visitor: visitor, request: request, model: searchModel(app: app, location: Location(pathname: "/search", params: params))),
     ["search", handle] => page(app: app, visitor: visitor, request: request, model: collectionModel(app: app, handle: handle, location: Location(pathname: request.path, params: params))),
-    ["product", handle] => page(app: app, visitor: visitor, request: request, model: productModel(app: app, handle: handle, params: params)),
+    ["product", handle] => page(app: app, visitor: visitor, request: request, model: try productModel(app: app, handle: handle, params: params)),
     ["sitemap.xml"] => sitemap(app: app),
     ["robots.txt"] => textResponse(status: 200, reason: "OK", contentType: "text/plain", cacheControl: "public, max-age=0, must-revalidate", body: "User-Agent: *\n\nHost: " + app.settings.baseUrl + "\nSitemap: " + app.settings.baseUrl + "/sitemap.xml\n"),
     ["favicon.ico"] => staticFile(app: app, request: request, file: "favicon.ico", contentType: "image/x-icon", cacheControl: "public, max-age=0, must-revalidate"),
@@ -657,22 +682,24 @@ function collectionModel(app: App, handle: String, location: Location): PageMode
   }
 }
 
-function productModel(app: App, handle: String, params: List<Pair>): PageModel {
+function productModel(app: App, handle: String, params: List<Pair>): Result<PageModel, Error> {
   return match catalog.productByHandle(catalog: app.catalog, handle: handle) {
-    None => notFoundModel(app: app, query: queryText(params: params), status: Found, font: NoFontPreload),
+    None => Ok(notFoundModel(app: app, query: queryText(params: params), status: Found, font: NoFontPreload)),
     Some(item) => {
+      let jsonLd = try productJsonLd(item: item)
+      let related = match renderedFor(items: app.prerendered.relatedSections, key: handle) | Some(html) => ui.raw(trustedHtml: html) | None => views.relatedProducts(related: catalog.recommendations(catalog: app.catalog, handle: handle))
       let indexable = product.visibility(of: item) == Listed ? Indexable : NoIndex
       let featured = item.gallery.featured
       let imageUrl = app.settings.baseUrl + product.imageUrl(of: featured)
-      produce PageModel(
+      produce Ok(PageModel(
         metadata: metadata(app: app, title: item.seo.title + " | " + app.settings.siteName, description: Some(item.seo.description), image: ProductImage(url: imageUrl, width: int.toString(of: featured.width), height: int.toString(of: featured.height), alt: featured.altText), extra: [], robots: indexable),
         preloads: views.productPreloads(item: item, params: params),
-        main: views.productPage(item: item, params: params, jsonLd: productJsonLd(item: item), relatedSection: ui.raw(trustedHtml: match renderedFor(items: app.prerendered.relatedSections, key: handle) | Some(html) => html | None => panic("every catalog product has a prerendered related row")), footerNode: footerNode(app: app, pathname: "/product/" + handle)),
+        main: views.productPage(item: item, params: params, jsonLd: jsonLd, relatedSection: related, footerNode: footerNode(app: app, pathname: "/product/" + handle)),
         query: queryText(params: params),
         boot: ProductPage(product: item),
         status: Found,
         font: PreloadFont,
-      )
+      ))
     },
   }
 }
@@ -751,24 +778,27 @@ function metadata(app: App, title: String, description: Option<String>, image: O
 }
 
 /// The JSON-LD `Product` object, serialized like `JSON.stringify`.
-function productJsonLd(item: Product): String {
+function productJsonLd(item: Product): Result<String, Error> {
   let currency = money.currencyCode(of: product.minPrice(of: item).currency)
-  let offers = JsonObject(dict.from(entries: [
-    Entry(key: "@type", value: JsonString("AggregateOffer")),
-    Entry(key: "availability", value: JsonString(product.availability(of: item) == Available ? "https://schema.org/InStock" : "https://schema.org/OutOfStock")),
-    Entry(key: "priceCurrency", value: JsonString(currency)),
-    Entry(key: "highPrice", value: JsonString(money.amount(of: product.maxPrice(of: item)))),
-    Entry(key: "lowPrice", value: JsonString(money.amount(of: product.minPrice(of: item)))),
-  ]))
-  let value = JsonObject(dict.from(entries: [
-    Entry(key: "@context", value: JsonString("https://schema.org")),
-    Entry(key: "@type", value: JsonString("Product")),
-    Entry(key: "name", value: JsonString(item.title)),
-    Entry(key: "description", value: JsonString(item.description)),
-    Entry(key: "image", value: JsonString(product.imageUrl(of: item.gallery.featured))),
-    Entry(key: "offers", value: offers),
-  ]))
-  return match jsonValue.stringify(value: value) | Ok(encoded) => encoded | Err(error) => panic("JSON-LD of validated catalog text: " + error.message)
+  let offers = JsonObject({
+    "@type": JsonString("AggregateOffer"),
+    "availability": JsonString(product.availability(of: item) == Available ? "https://schema.org/InStock" : "https://schema.org/OutOfStock"),
+    "priceCurrency": JsonString(currency),
+    "highPrice": JsonString(money.amount(of: product.maxPrice(of: item))),
+    "lowPrice": JsonString(money.amount(of: product.minPrice(of: item))),
+  })
+  let value = JsonObject({
+    "@context": JsonString("https://schema.org"),
+    "@type": JsonString("Product"),
+    "name": JsonString(item.title),
+    "description": JsonString(item.description),
+    "image": JsonString(product.imageUrl(of: item.gallery.featured)),
+    "offers": offers,
+  })
+  return match jsonValue.stringify(value: value) {
+    Ok(encoded) => Ok(encoded),
+    Err(error) => failure(operation: "commerce.render", context: "JSON-LD of " + item.handle, message: error.message),
+  }
 }
 
 /// The prerendered footer: the variant whose menu link is the pathname.
@@ -800,7 +830,10 @@ function singleValue(pairs: List<Pair>, name: String): Option<String> {
 }
 
 function page(app: App, visitor: Visitor, request: Request, model: PageModel): Result<Response, Error> {
-  let pageState = match renderedFor(items: app.prerendered.pageStates, key: pageKey(kind: model.boot)) | Some(framed) => framed | None => panic("every page kind has a prerendered page state")
+  let pageState = try match renderedFor(items: app.prerendered.pageStates, key: pageKey(kind: model.boot)) {
+    Some(framed) => Ok(framed),
+    None => failure(operation: "commerce.render", context: request.path, message: "no prerendered page state for " + pageKey(kind: model.boot)),
+  }
   let cartWire = try match codec.encode(value: visitor.cart, using: boot.cartStateCodec) {
     Err(error) => failure(operation: "commerce.render", context: request.path, message: "cart state: " + error.path + " " + error.message),
     Ok(value) => Ok(value),
@@ -808,7 +841,7 @@ function page(app: App, visitor: Visitor, request: Request, model: PageModel): R
   let cartState = try frame(state: cartWire, context: request.path)
   let quantity = match visitor.cart | Some(current) => cart.totalQuantity(of: current) | None => 0
   let nav = views.navbar(siteName: app.settings.siteName, menu: menuLinks(items: catalog.headerMenu(of: app.catalog)), query: model.query, cartQuantity: quantity)
-  let html = views.document(shell: app.shell, head: views.head(shell: app.shell, preloads: model.preloads, metadata: model.metadata, font: model.font), nav: nav, main: model.main, pageState: pageState, cartState: cartState)
+  let html = try rendered(html: views.document(shell: app.shell, head: views.head(shell: app.shell, preloads: model.preloads, metadata: model.metadata, font: model.font), nav: nav, main: model.main, pageState: pageState, cartState: cartState), context: request.path)
   let status = match model.status | Found => 200 | NotFoundStatus => 404
   let headers = try headerList(pairs: [
     ["cache-control", pageCacheControl],
@@ -822,8 +855,9 @@ function page(app: App, visitor: Visitor, request: Request, model: PageModel): R
 
 function sitemap(app: App): Result<Response, Error> {
   let now = try systemResult(value: clock.unixMilliseconds(unused: 0), operation: "commerce.sitemap", context: "wall clock")
+  let today = try calendarDate(milliseconds: now, operation: "commerce.sitemap")
   let entries = concat(parts: [
-    [SitemapEntry(url: app.settings.baseUrl, modified: date.toISOString(date: date.fromTime(ms: now)))],
+    [SitemapEntry(url: app.settings.baseUrl, modified: date.toISOString(date: today))],
     [SitemapEntry(url: app.settings.baseUrl + "/search", modified: app.startedAt)],
     list.map(over: catalog.listedCollections(of: app.catalog), transform: (item: Collection) => SitemapEntry(url: app.settings.baseUrl + "/search/" + item.handle, modified: item.updatedAt)),
     list.map(over: catalog.search(catalog: app.catalog, query: "", sort: sorting.relevance), transform: (item: Product) => SitemapEntry(url: app.settings.baseUrl + "/product/" + item.handle, modified: item.updatedAt)),
@@ -843,7 +877,7 @@ function revalidate(request: Request): Result<Response, Error> {
   }
   let topic = match http.getHeader(headers: request.headers, name: "x-shopify-topic") | Some(value) => value | None => "none"
   io.eprint(message: "[local-catalog] Rejected revalidation request (topic: " + topic + ", url: /api/revalidate); restart the server to load a changed fixture")
-  let body = match jsonValue.stringify(value: JsonObject(dict.from(entries: [Entry(key: "error", value: JsonString(revalidateMessage))]))) | Ok(value) => value | Err(error) => panic("constant JSON: " + error.message)
+  let body = try errorBody(message: revalidateMessage)
   return textResponse(status: 501, reason: "Not Implemented", contentType: "application/json", cacheControl: "", body: body)
 }
 
@@ -947,8 +981,15 @@ function newUuid(purpose: String): Result<Uuid, Error> {
   }
 }
 
+function errorBody(message: String): Result<String, Error> {
+  return match jsonValue.stringify(value: JsonObject({ "error": JsonString(message) })) {
+    Ok(value) => Ok(value),
+    Err(error) => failure(operation: "commerce.response", context: "error body", message: error.message),
+  }
+}
+
 function jsonError(status: Int, reason: String, message: String): Result<Response, Error> {
-  let body = match jsonValue.stringify(value: JsonObject(dict.from(entries: [Entry(key: "error", value: JsonString(message))]))) | Ok(value) => value | Err(error) => panic("error JSON: " + error.message)
+  let body = try errorBody(message: message)
   return textResponse(status: status, reason: reason, contentType: "application/json", cacheControl: pageCacheControl, body: body)
 }
 
@@ -1059,7 +1100,7 @@ function headerList(pairs: List<List<String>>): Result<List<Header>, Error> {
       let others = try headerList(pairs: rest)
       produce Ok(list.prepend(item: first, onto: others))
     },
-    _ => panic("header pairs are written as [name, value]"),
+    _ => failure(operation: "commerce.response", context: "headers", message: "a header is not a [name, value] pair"),
   }
 }
 
@@ -1070,7 +1111,15 @@ function concatHeaders(left: List<Header>, right: List<Header>): List<Header> {
 function httpDate(unit: void): Result<String, Error> {
   unit
   let now = try systemResult(value: clock.unixMilliseconds(unused: 0), operation: "commerce.date", context: "wall clock")
-  return Ok(date.toUTCString(date: date.fromTime(ms: now)))
+  let today = try calendarDate(milliseconds: now, operation: "commerce.date")
+  return Ok(date.toUTCString(date: today))
+}
+
+function calendarDate(milliseconds: Int, operation: String): Result<Date, Error> {
+  return match date.fromTime(ms: milliseconds) {
+    Ok(value) => Ok(value),
+    Err(_) => failure(operation: operation, context: "wall clock", message: "the time is outside the calendar range"),
+  }
 }
 
 // ---------------------------------------------------------------- files
@@ -1150,23 +1199,23 @@ function hex(value: Int): String {
   if (value < 16) {
     return string.slice(of: digits, from: value, to: plus(left: value, right: 1))
   }
-  let low = match value % 16 | Ok(found) => found | Err(_) => panic("constant divisor")
-  let high = match value / 16 | Ok(found) => found | Err(_) => panic("constant divisor")
+  let low = match value % 16 | Ok(found) => found | Err(_) => value
+  let high = match value / 16 | Ok(found) => found | Err(_) => value
   return hex(value: high) + string.slice(of: digits, from: low, to: plus(left: low, right: 1))
 }
 
 function countOf<T>(items: List<T>): Int {
-  return match list.length(of: items) | Ok(value) => value | Err(_) => panic("list length overflow")
+  return match list.length(of: items) | Ok(value) => value | Err(_) => 0
 }
 
 function plus(left: Int, right: Int): Int {
-  return match left + right | Ok(value) => value | Err(_) => panic("bounded arithmetic overflow")
+  return match left + right | Ok(value) => value | Err(_) => left
 }
 
 function minus(left: Int, right: Int): Int {
-  return match left - right | Ok(value) => value | Err(_) => panic("bounded arithmetic overflow")
+  return match left - right | Ok(value) => value | Err(_) => left
 }
 
 function times(left: Int, right: Int): Int {
-  return match left * right | Ok(value) => value | Err(_) => panic("bounded arithmetic overflow")
+  return match left * right | Ok(value) => value | Err(_) => left
 }

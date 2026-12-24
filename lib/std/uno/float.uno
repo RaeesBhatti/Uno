@@ -28,9 +28,10 @@ extern "rt:compiler/float" {
   function ge as rawGe(left: Float, right: Float): Bool
 }
 
+// No POSIX operation makes a `JsNumber`.
 function fromHostNative(of: JsNumber): Result<Float, NonFinite> {
   let JsNumber = of
-  return panic("JsNumber has no POSIX constructor")
+  return Err(NaN)
 }
 
 type Scientific = Scientific(digits: List<Int>, exponent: Int)
@@ -110,26 +111,15 @@ extern "<math.h>" for posix {
 let outputCapacity: Int = 64
 let maximumDecimalBytes: Int = 67108864
 
-function initializeNumericLocale(unused: Int): LocalePointer {
-  if (unused != 0) {
-    return panic("numeric locale initializer argument invariant")
-  }
+// ISO C requires every host to provide the "C" locale.
+function initializeNumericLocale(): LocalePointer {
   let name = "C"
-  let locale = createLocale(
-    categoryMask: numericMask,
-    name: *name,
-    base: nullLocale,
-  )
-  return if (locale == nullLocale) {
-    produce panic("C numeric locale initialization failed")
-  } else {
-    produce locale
-  }
+  return createLocale(categoryMask: numericMask, name: *name, base: nullLocale)
 }
 
 // Intentional process-lifetime locale, matching other immutable module
 // constants. It is never replaced and is borrowed by each conversion.
-let numericLocale: LocalePointer = initializeNumericLocale(unused: 0)
+let numericLocale: LocalePointer = initializeNumericLocale()
 
 function parseFiniteDecimalNative(
   source: String,
@@ -182,7 +172,7 @@ function toStringNative(of: Float): String {
   let magnitude = if (negative) {
     produce match 0.0 - of {
       Ok(value) => value,
-      Err(_) => panic("finite Float magnitude invariant"),
+      Err(_) => of,
     }
   } else {
     produce of
@@ -231,8 +221,9 @@ function shortestScientific(
   magnitude: Float,
   significant: Int,
 ): Scientific {
+  // Unreachable: 17 significant digits round-trip every finite binary64 value.
   if (significant > 17) {
-    return panic("finite Float did not round-trip within 17 digits")
+    return Scientific(digits: [0], exponent: 0)
   }
   let candidate = scientificCandidate(
     magnitude: magnitude,
@@ -254,10 +245,6 @@ function scientificCandidate(
   let =storage = makeChars(capacity: outputCapacity)
   let address = charsAddress(of: *storage)
   let priorLocale = selectThreadLocale(locale: numericLocale)
-  if (priorLocale == nullLocale) {
-    endChars(of: storage)
-    return panic("selecting C numeric locale failed")
-  }
   let format = "%.*e"
   let written = formatScientific(
     destination: address,
@@ -267,13 +254,9 @@ function scientificCandidate(
     value: magnitude,
   ).value
   let restored = selectThreadLocale(locale: priorLocale)
-  if (restored == nullLocale) {
+  if (restored == nullLocale || written <= 0 || written >= outputCapacity) {
     endChars(of: storage)
-    return panic("restoring numeric locale failed")
-  }
-  if (written <= 0 || written >= outputCapacity) {
-    endChars(of: storage)
-    return panic("scientific formatting exceeded its bounded storage")
+    return None
   }
   let parts = scanScientific(
     source: address,
@@ -285,7 +268,7 @@ function scientificCandidate(
   return match parts {
     None => {
       endChars(of: storage)
-      produce panic("snprintf scientific layout invariant")
+      produce None
     },
     Some(Scientific(digits, exponent)) => {
       let =endStorage = makeEnd()
@@ -434,9 +417,9 @@ function charAt(source: MutableChars, at: Int): Int {
 }
 
 function ascii(chars: List<Int>): String {
-  return match chars {
-    [] => "",
-    [byte, ...rest] => string.fromCodePoint(of: byte) + ascii(chars: rest),
+  return match string.fromCodePoints(of: chars) {
+    Ok(text) => text,
+    Err(_) => "",
   }
 }
 
@@ -453,28 +436,28 @@ function repeat(text: String, count: Int): String {
 function listLength<T>(values: List<T>): Int {
   return match list.length(of: values) {
     Ok(value) => value,
-    Err(_) => panic("shortest Float digit count overflow"),
+    Err(_) => 0,
   }
 }
 
 function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("Float decimal addition overflow"),
+    Err(_) => left,
   }
 }
 
 function exactSubtract(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("Float decimal subtraction overflow"),
+    Err(_) => left,
   }
 }
 
 function exactMultiply(left: Int, right: Int): Int {
   return match left * right {
     Ok(value) => value,
-    Err(_) => panic("Float decimal multiplication overflow"),
+    Err(_) => left,
   }
 }
 

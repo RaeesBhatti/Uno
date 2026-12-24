@@ -56,43 +56,43 @@ export function lowercaseScalar(of: Int): Int {
                   return of
                 }
                 if (of <= 90) {
-                  return match of + (32) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+                  return match of + (32) { Ok(value) => value, Err(_) => of }
                 }
                 return of
               }
               if (of <= 214) {
-                return match of + (32) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+                return match of + (32) { Ok(value) => value, Err(_) => of }
               }
               return of
             }
             if (of <= 222) {
-              return match of + (32) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (32) { Ok(value) => value, Err(_) => of }
             }
             if (of < 306) {
               if (of < 256) {
                 return of
               }
               if (of <= 302) {
-                let offset = match of - 256 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-                let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+                let offset = match of - 256 { Ok(value) => value, Err(_) => of }
+                let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
                 if (parity != 0) { return of }
-                return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+                return match of + (1) { Ok(value) => value, Err(_) => of }
               }
               return of
             }
             if (of <= 310) {
-              let offset = match of - 306 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-              let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+              let offset = match of - 306 { Ok(value) => value, Err(_) => of }
+              let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
               if (parity != 0) { return of }
-              return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (1) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 327) {
-            let offset = match of - 313 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-            let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+            let offset = match of - 313 { Ok(value) => value, Err(_) => of }
+            let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
             if (parity != 0) { return of }
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           if (of < 377) {
             if (of < 376) {
@@ -100,43 +100,43 @@ export function lowercaseScalar(of: Int): Int {
                 return of
               }
               if (of <= 374) {
-                let offset = match of - 330 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-                let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+                let offset = match of - 330 { Ok(value) => value, Err(_) => of }
+                let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
                 if (parity != 0) { return of }
-                return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+                return match of + (1) { Ok(value) => value, Err(_) => of }
               }
               return of
             }
             if (of <= 376) {
-              return match of + (-121) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (-121) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 381) {
-            let offset = match of - 377 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-            let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+            let offset = match of - 377 { Ok(value) => value, Err(_) => of }
+            let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
             if (parity != 0) { return of }
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           if (of < 386) {
             if (of < 385) {
               return of
             }
             if (of <= 385) {
-              return match of + (210) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (210) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 388) {
-            let offset = match of - 386 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-            let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+            let offset = match of - 386 { Ok(value) => value, Err(_) => of }
+            let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
             if (parity != 0) { return of }
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 390) {
-          return match of + (206) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (206) { Ok(value) => value, Err(_) => of }
         }
         if (of < 400) {
           if (of < 395) {
@@ -145,34 +145,34 @@ export function lowercaseScalar(of: Int): Int {
                 return of
               }
               if (of <= 391) {
-                return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+                return match of + (1) { Ok(value) => value, Err(_) => of }
               }
               return of
             }
             if (of <= 394) {
-              return match of + (205) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (205) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 395) {
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           if (of < 399) {
             if (of < 398) {
               return of
             }
             if (of <= 398) {
-              return match of + (79) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (79) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 399) {
-            return match of + (202) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (202) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 400) {
-          return match of + (203) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (203) { Ok(value) => value, Err(_) => of }
         }
         if (of < 404) {
           if (of < 403) {
@@ -180,34 +180,34 @@ export function lowercaseScalar(of: Int): Int {
               return of
             }
             if (of <= 401) {
-              return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (1) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 403) {
-            return match of + (205) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (205) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 404) {
-          return match of + (207) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (207) { Ok(value) => value, Err(_) => of }
         }
         if (of < 407) {
           if (of < 406) {
             return of
           }
           if (of <= 406) {
-            return match of + (211) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (211) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 407) {
-          return match of + (209) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (209) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 408) {
-        return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (1) { Ok(value) => value, Err(_) => of }
       }
       if (of < 435) {
         if (of < 423) {
@@ -217,37 +217,37 @@ export function lowercaseScalar(of: Int): Int {
                 return of
               }
               if (of <= 412) {
-                return match of + (211) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+                return match of + (211) { Ok(value) => value, Err(_) => of }
               }
               return of
             }
             if (of <= 413) {
-              return match of + (213) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (213) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 415) {
-            return match of + (214) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (214) { Ok(value) => value, Err(_) => of }
           }
           if (of < 422) {
             if (of < 416) {
               return of
             }
             if (of <= 420) {
-              let offset = match of - 416 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-              let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+              let offset = match of - 416 { Ok(value) => value, Err(_) => of }
+              let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
               if (parity != 0) { return of }
-              return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (1) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 422) {
-            return match of + (218) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (218) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 423) {
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         if (of < 430) {
           if (of < 428) {
@@ -255,37 +255,37 @@ export function lowercaseScalar(of: Int): Int {
               return of
             }
             if (of <= 425) {
-              return match of + (218) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (218) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 428) {
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 430) {
-          return match of + (218) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (218) { Ok(value) => value, Err(_) => of }
         }
         if (of < 433) {
           if (of < 431) {
             return of
           }
           if (of <= 431) {
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 434) {
-          return match of + (217) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (217) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 437) {
-        let offset = match of - 435 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-        let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+        let offset = match of - 435 { Ok(value) => value, Err(_) => of }
+        let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
         if (parity != 0) { return of }
-        return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (1) { Ok(value) => value, Err(_) => of }
       }
       if (of < 455) {
         if (of < 444) {
@@ -294,34 +294,34 @@ export function lowercaseScalar(of: Int): Int {
               return of
             }
             if (of <= 439) {
-              return match of + (219) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (219) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 440) {
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 444) {
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         if (of < 453) {
           if (of < 452) {
             return of
           }
           if (of <= 452) {
-            return match of + (2) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (2) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 453) {
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 455) {
-        return match of + (2) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (2) { Ok(value) => value, Err(_) => of }
       }
       if (of < 459) {
         if (of < 458) {
@@ -329,34 +329,34 @@ export function lowercaseScalar(of: Int): Int {
             return of
           }
           if (of <= 456) {
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 458) {
-          return match of + (2) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (2) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 475) {
-        let offset = match of - 459 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-        let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+        let offset = match of - 459 { Ok(value) => value, Err(_) => of }
+        let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
         if (parity != 0) { return of }
-        return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (1) { Ok(value) => value, Err(_) => of }
       }
       if (of < 478) {
         return of
       }
       if (of <= 494) {
-        let offset = match of - 478 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-        let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+        let offset = match of - 478 { Ok(value) => value, Err(_) => of }
+        let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
         if (parity != 0) { return of }
-        return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (1) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 497) {
-      return match of + (2) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (2) { Ok(value) => value, Err(_) => of }
     }
     if (of < 913) {
       if (of < 579) {
@@ -367,43 +367,43 @@ export function lowercaseScalar(of: Int): Int {
                 return of
               }
               if (of <= 500) {
-                let offset = match of - 498 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-                let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+                let offset = match of - 498 { Ok(value) => value, Err(_) => of }
+                let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
                 if (parity != 0) { return of }
-                return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+                return match of + (1) { Ok(value) => value, Err(_) => of }
               }
               return of
             }
             if (of <= 502) {
-              return match of + (-97) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (-97) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 503) {
-            return match of + (-56) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (-56) { Ok(value) => value, Err(_) => of }
           }
           if (of < 544) {
             if (of < 504) {
               return of
             }
             if (of <= 542) {
-              let offset = match of - 504 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-              let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+              let offset = match of - 504 { Ok(value) => value, Err(_) => of }
+              let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
               if (parity != 0) { return of }
-              return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (1) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 544) {
-            return match of + (-130) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (-130) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 562) {
-          let offset = match of - 546 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-          let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+          let offset = match of - 546 { Ok(value) => value, Err(_) => of }
+          let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
           if (parity != 0) { return of }
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         if (of < 573) {
           if (of < 571) {
@@ -411,34 +411,34 @@ export function lowercaseScalar(of: Int): Int {
               return of
             }
             if (of <= 570) {
-              return match of + (10795) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (10795) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 571) {
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 573) {
-          return match of + (-163) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-163) { Ok(value) => value, Err(_) => of }
         }
         if (of < 577) {
           if (of < 574) {
             return of
           }
           if (of <= 574) {
-            return match of + (10792) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (10792) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 577) {
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 579) {
-        return match of + (-195) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-195) { Ok(value) => value, Err(_) => of }
       }
       if (of < 895) {
         if (of < 582) {
@@ -447,40 +447,40 @@ export function lowercaseScalar(of: Int): Int {
               return of
             }
             if (of <= 580) {
-              return match of + (69) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (69) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 581) {
-            return match of + (71) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (71) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 590) {
-          let offset = match of - 582 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-          let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+          let offset = match of - 582 { Ok(value) => value, Err(_) => of }
+          let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
           if (parity != 0) { return of }
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         if (of < 886) {
           if (of < 880) {
             return of
           }
           if (of <= 882) {
-            let offset = match of - 880 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-            let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+            let offset = match of - 880 { Ok(value) => value, Err(_) => of }
+            let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
             if (parity != 0) { return of }
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 886) {
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 895) {
-        return match of + (116) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (116) { Ok(value) => value, Err(_) => of }
       }
       if (of < 908) {
         if (of < 904) {
@@ -488,28 +488,28 @@ export function lowercaseScalar(of: Int): Int {
             return of
           }
           if (of <= 902) {
-            return match of + (38) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (38) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 906) {
-          return match of + (37) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (37) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 908) {
-        return match of + (64) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (64) { Ok(value) => value, Err(_) => of }
       }
       if (of < 910) {
         return of
       }
       if (of <= 911) {
-        return match of + (63) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (63) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 929) {
-      return match of + (32) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (32) { Ok(value) => value, Err(_) => of }
     }
     if (of < 1162) {
       if (of < 1017) {
@@ -519,37 +519,37 @@ export function lowercaseScalar(of: Int): Int {
               return of
             }
             if (of <= 939) {
-              return match of + (32) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (32) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 975) {
-            return match of + (8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (8) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 1006) {
-          let offset = match of - 984 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-          let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+          let offset = match of - 984 { Ok(value) => value, Err(_) => of }
+          let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
           if (parity != 0) { return of }
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         if (of < 1015) {
           if (of < 1012) {
             return of
           }
           if (of <= 1012) {
-            return match of + (-60) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (-60) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 1015) {
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 1017) {
-        return match of + (-7) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-7) { Ok(value) => value, Err(_) => of }
       }
       if (of < 1024) {
         if (of < 1021) {
@@ -557,40 +557,40 @@ export function lowercaseScalar(of: Int): Int {
             return of
           }
           if (of <= 1018) {
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 1023) {
-          return match of + (-130) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-130) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 1039) {
-        return match of + (80) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (80) { Ok(value) => value, Err(_) => of }
       }
       if (of < 1120) {
         if (of < 1040) {
           return of
         }
         if (of <= 1071) {
-          return match of + (32) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (32) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 1152) {
-        let offset = match of - 1120 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-        let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+        let offset = match of - 1120 { Ok(value) => value, Err(_) => of }
+        let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
         if (parity != 0) { return of }
-        return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (1) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 1214) {
-      let offset = match of - 1162 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-      let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+      let offset = match of - 1162 { Ok(value) => value, Err(_) => of }
+      let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
       if (parity != 0) { return of }
-      return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (1) { Ok(value) => value, Err(_) => of }
     }
     if (of < 4295) {
       if (of < 1232) {
@@ -599,40 +599,40 @@ export function lowercaseScalar(of: Int): Int {
             return of
           }
           if (of <= 1216) {
-            return match of + (15) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (15) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 1229) {
-          let offset = match of - 1217 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-          let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+          let offset = match of - 1217 { Ok(value) => value, Err(_) => of }
+          let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
           if (parity != 0) { return of }
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 1326) {
-        let offset = match of - 1232 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-        let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+        let offset = match of - 1232 { Ok(value) => value, Err(_) => of }
+        let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
         if (parity != 0) { return of }
-        return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (1) { Ok(value) => value, Err(_) => of }
       }
       if (of < 4256) {
         if (of < 1329) {
           return of
         }
         if (of <= 1366) {
-          return match of + (48) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (48) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 4293) {
-        return match of + (7264) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (7264) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 4295) {
-      return match of + (7264) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (7264) { Ok(value) => value, Err(_) => of }
     }
     if (of < 5104) {
       if (of < 5024) {
@@ -640,28 +640,28 @@ export function lowercaseScalar(of: Int): Int {
           return of
         }
         if (of <= 4301) {
-          return match of + (7264) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (7264) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 5103) {
-        return match of + (38864) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (38864) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 5109) {
-      return match of + (8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (8) { Ok(value) => value, Err(_) => of }
     }
     if (of < 7305) {
       return of
     }
     if (of <= 7305) {
-      return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (1) { Ok(value) => value, Err(_) => of }
     }
     return of
   }
   if (of <= 7354) {
-    return match of + (-3008) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+    return match of + (-3008) { Ok(value) => value, Err(_) => of }
   }
   if (of < 11390) {
     if (of < 8172) {
@@ -673,40 +673,40 @@ export function lowercaseScalar(of: Int): Int {
                 return of
               }
               if (of <= 7359) {
-                return match of + (-3008) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+                return match of + (-3008) { Ok(value) => value, Err(_) => of }
               }
               return of
             }
             if (of <= 7828) {
-              let offset = match of - 7680 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-              let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+              let offset = match of - 7680 { Ok(value) => value, Err(_) => of }
+              let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
               if (parity != 0) { return of }
-              return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (1) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 7838) {
-            return match of + (-7615) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (-7615) { Ok(value) => value, Err(_) => of }
           }
           if (of < 7944) {
             if (of < 7840) {
               return of
             }
             if (of <= 7934) {
-              let offset = match of - 7840 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-              let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+              let offset = match of - 7840 { Ok(value) => value, Err(_) => of }
+              let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
               if (parity != 0) { return of }
-              return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (1) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 7951) {
-            return match of + (-8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (-8) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 7965) {
-          return match of + (-8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-8) { Ok(value) => value, Err(_) => of }
         }
         if (of < 8008) {
           if (of < 7992) {
@@ -714,37 +714,37 @@ export function lowercaseScalar(of: Int): Int {
               return of
             }
             if (of <= 7983) {
-              return match of + (-8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (-8) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 7999) {
-            return match of + (-8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (-8) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 8013) {
-          return match of + (-8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-8) { Ok(value) => value, Err(_) => of }
         }
         if (of < 8040) {
           if (of < 8025) {
             return of
           }
           if (of <= 8031) {
-            let offset = match of - 8025 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-            let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+            let offset = match of - 8025 { Ok(value) => value, Err(_) => of }
+            let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
             if (parity != 0) { return of }
-            return match of + (-8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (-8) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 8047) {
-          return match of + (-8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-8) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 8079) {
-        return match of + (-8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-8) { Ok(value) => value, Err(_) => of }
       }
       if (of < 8136) {
         if (of < 8120) {
@@ -753,34 +753,34 @@ export function lowercaseScalar(of: Int): Int {
               return of
             }
             if (of <= 8095) {
-              return match of + (-8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (-8) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 8111) {
-            return match of + (-8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (-8) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 8121) {
-          return match of + (-8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-8) { Ok(value) => value, Err(_) => of }
         }
         if (of < 8124) {
           if (of < 8122) {
             return of
           }
           if (of <= 8123) {
-            return match of + (-74) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (-74) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 8124) {
-          return match of + (-9) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-9) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 8139) {
-        return match of + (-86) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-86) { Ok(value) => value, Err(_) => of }
       }
       if (of < 8154) {
         if (of < 8152) {
@@ -788,34 +788,34 @@ export function lowercaseScalar(of: Int): Int {
             return of
           }
           if (of <= 8140) {
-            return match of + (-9) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (-9) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 8153) {
-          return match of + (-8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-8) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 8155) {
-        return match of + (-100) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-100) { Ok(value) => value, Err(_) => of }
       }
       if (of < 8170) {
         if (of < 8168) {
           return of
         }
         if (of <= 8169) {
-          return match of + (-8) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-8) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 8171) {
-        return match of + (-112) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-112) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 8172) {
-      return match of + (-7) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (-7) { Ok(value) => value, Err(_) => of }
     }
     if (of < 11360) {
       if (of < 8491) {
@@ -825,34 +825,34 @@ export function lowercaseScalar(of: Int): Int {
               return of
             }
             if (of <= 8185) {
-              return match of + (-128) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (-128) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 8187) {
-            return match of + (-126) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (-126) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 8188) {
-          return match of + (-9) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-9) { Ok(value) => value, Err(_) => of }
         }
         if (of < 8490) {
           if (of < 8486) {
             return of
           }
           if (of <= 8486) {
-            return match of + (-7517) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (-7517) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 8490) {
-          return match of + (-8383) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-8383) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 8491) {
-        return match of + (-8262) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-8262) { Ok(value) => value, Err(_) => of }
       }
       if (of < 8579) {
         if (of < 8544) {
@@ -860,34 +860,34 @@ export function lowercaseScalar(of: Int): Int {
             return of
           }
           if (of <= 8498) {
-            return match of + (28) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (28) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 8559) {
-          return match of + (16) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (16) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 8579) {
-        return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (1) { Ok(value) => value, Err(_) => of }
       }
       if (of < 11264) {
         if (of < 9398) {
           return of
         }
         if (of <= 9423) {
-          return match of + (26) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (26) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 11311) {
-        return match of + (48) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (48) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 11360) {
-      return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (1) { Ok(value) => value, Err(_) => of }
     }
     if (of < 11374) {
       if (of < 11364) {
@@ -896,37 +896,37 @@ export function lowercaseScalar(of: Int): Int {
             return of
           }
           if (of <= 11362) {
-            return match of + (-10743) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (-10743) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 11363) {
-          return match of + (-3814) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-3814) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 11364) {
-        return match of + (-10727) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-10727) { Ok(value) => value, Err(_) => of }
       }
       if (of < 11373) {
         if (of < 11367) {
           return of
         }
         if (of <= 11371) {
-          let offset = match of - 11367 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-          let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+          let offset = match of - 11367 { Ok(value) => value, Err(_) => of }
+          let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
           if (parity != 0) { return of }
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 11373) {
-        return match of + (-10780) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-10780) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 11374) {
-      return match of + (-10749) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (-10749) { Ok(value) => value, Err(_) => of }
     }
     if (of < 11378) {
       if (of < 11376) {
@@ -934,28 +934,28 @@ export function lowercaseScalar(of: Int): Int {
           return of
         }
         if (of <= 11375) {
-          return match of + (-10783) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-10783) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 11376) {
-        return match of + (-10782) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-10782) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 11378) {
-      return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (1) { Ok(value) => value, Err(_) => of }
     }
     if (of < 11381) {
       return of
     }
     if (of <= 11381) {
-      return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (1) { Ok(value) => value, Err(_) => of }
     }
     return of
   }
   if (of <= 11391) {
-    return match of + (-10815) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+    return match of + (-10815) { Ok(value) => value, Err(_) => of }
   }
   if (of < 42931) {
     if (of < 42893) {
@@ -966,49 +966,49 @@ export function lowercaseScalar(of: Int): Int {
               return of
             }
             if (of <= 11490) {
-              let offset = match of - 11392 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-              let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+              let offset = match of - 11392 { Ok(value) => value, Err(_) => of }
+              let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
               if (parity != 0) { return of }
-              return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+              return match of + (1) { Ok(value) => value, Err(_) => of }
             }
             return of
           }
           if (of <= 11501) {
-            let offset = match of - 11499 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-            let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+            let offset = match of - 11499 { Ok(value) => value, Err(_) => of }
+            let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
             if (parity != 0) { return of }
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 11506) {
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         if (of < 42624) {
           if (of < 42560) {
             return of
           }
           if (of <= 42604) {
-            let offset = match of - 42560 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-            let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+            let offset = match of - 42560 { Ok(value) => value, Err(_) => of }
+            let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
             if (parity != 0) { return of }
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 42650) {
-          let offset = match of - 42624 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-          let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+          let offset = match of - 42624 { Ok(value) => value, Err(_) => of }
+          let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
           if (parity != 0) { return of }
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 42798) {
-        let offset = match of - 42786 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-        let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+        let offset = match of - 42786 { Ok(value) => value, Err(_) => of }
+        let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
         if (parity != 0) { return of }
-        return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (1) { Ok(value) => value, Err(_) => of }
       }
       if (of < 42877) {
         if (of < 42873) {
@@ -1016,43 +1016,43 @@ export function lowercaseScalar(of: Int): Int {
             return of
           }
           if (of <= 42862) {
-            let offset = match of - 42802 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-            let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+            let offset = match of - 42802 { Ok(value) => value, Err(_) => of }
+            let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
             if (parity != 0) { return of }
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 42875) {
-          let offset = match of - 42873 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-          let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+          let offset = match of - 42873 { Ok(value) => value, Err(_) => of }
+          let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
           if (parity != 0) { return of }
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 42877) {
-        return match of + (-35332) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-35332) { Ok(value) => value, Err(_) => of }
       }
       if (of < 42891) {
         if (of < 42878) {
           return of
         }
         if (of <= 42886) {
-          let offset = match of - 42878 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-          let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+          let offset = match of - 42878 { Ok(value) => value, Err(_) => of }
+          let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
           if (parity != 0) { return of }
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 42891) {
-        return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (1) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 42893) {
-      return match of + (-42280) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (-42280) { Ok(value) => value, Err(_) => of }
     }
     if (of < 42925) {
       if (of < 42922) {
@@ -1061,40 +1061,40 @@ export function lowercaseScalar(of: Int): Int {
             return of
           }
           if (of <= 42898) {
-            let offset = match of - 42896 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-            let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+            let offset = match of - 42896 { Ok(value) => value, Err(_) => of }
+            let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
             if (parity != 0) { return of }
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 42920) {
-          let offset = match of - 42902 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-          let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+          let offset = match of - 42902 { Ok(value) => value, Err(_) => of }
+          let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
           if (parity != 0) { return of }
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 42922) {
-        return match of + (-42308) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-42308) { Ok(value) => value, Err(_) => of }
       }
       if (of < 42924) {
         if (of < 42923) {
           return of
         }
         if (of <= 42923) {
-          return match of + (-42319) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-42319) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 42924) {
-        return match of + (-42315) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-42315) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 42925) {
-      return match of + (-42305) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (-42305) { Ok(value) => value, Err(_) => of }
     }
     if (of < 42929) {
       if (of < 42928) {
@@ -1102,28 +1102,28 @@ export function lowercaseScalar(of: Int): Int {
           return of
         }
         if (of <= 42926) {
-          return match of + (-42308) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-42308) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 42928) {
-        return match of + (-42258) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-42258) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 42929) {
-      return match of + (-42282) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (-42282) { Ok(value) => value, Err(_) => of }
     }
     if (of < 42930) {
       return of
     }
     if (of <= 42930) {
-      return match of + (-42261) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (-42261) { Ok(value) => value, Err(_) => of }
     }
     return of
   }
   if (of <= 42931) {
-    return match of + (928) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+    return match of + (928) { Ok(value) => value, Err(_) => of }
   }
   if (of < 66736) {
     if (of < 42955) {
@@ -1133,40 +1133,40 @@ export function lowercaseScalar(of: Int): Int {
             return of
           }
           if (of <= 42946) {
-            let offset = match of - 42932 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-            let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+            let offset = match of - 42932 { Ok(value) => value, Err(_) => of }
+            let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
             if (parity != 0) { return of }
-            return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+            return match of + (1) { Ok(value) => value, Err(_) => of }
           }
           return of
         }
         if (of <= 42948) {
-          return match of + (-48) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-48) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 42949) {
-        return match of + (-42307) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-42307) { Ok(value) => value, Err(_) => of }
       }
       if (of < 42951) {
         if (of < 42950) {
           return of
         }
         if (of <= 42950) {
-          return match of + (-35384) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (-35384) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 42953) {
-        let offset = match of - 42951 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-        let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+        let offset = match of - 42951 { Ok(value) => value, Err(_) => of }
+        let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
         if (parity != 0) { return of }
-        return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (1) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 42955) {
-      return match of + (-42343) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (-42343) { Ok(value) => value, Err(_) => of }
     }
     if (of < 42997) {
       if (of < 42972) {
@@ -1174,37 +1174,37 @@ export function lowercaseScalar(of: Int): Int {
           return of
         }
         if (of <= 42970) {
-          let offset = match of - 42956 { Ok(value) => value, Err(_) => panic("Case table offset invariant") }
-          let parity = match offset % 2 { Ok(value) => value, Err(_) => panic("Case table parity invariant") }
+          let offset = match of - 42956 { Ok(value) => value, Err(_) => of }
+          let parity = match offset % 2 { Ok(value) => value, Err(_) => 1 }
           if (parity != 0) { return of }
-          return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (1) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 42972) {
-        return match of + (-42561) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (-42561) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 42997) {
-      return match of + (1) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (1) { Ok(value) => value, Err(_) => of }
     }
     if (of < 66560) {
       if (of < 65313) {
         return of
       }
       if (of <= 65338) {
-        return match of + (32) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (32) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 66599) {
-      return match of + (40) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (40) { Ok(value) => value, Err(_) => of }
     }
     return of
   }
   if (of <= 66771) {
-    return match of + (40) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+    return match of + (40) { Ok(value) => value, Err(_) => of }
   }
   if (of < 68944) {
     if (of < 66956) {
@@ -1213,34 +1213,34 @@ export function lowercaseScalar(of: Int): Int {
           return of
         }
         if (of <= 66938) {
-          return match of + (39) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+          return match of + (39) { Ok(value) => value, Err(_) => of }
         }
         return of
       }
       if (of <= 66954) {
-        return match of + (39) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (39) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 66962) {
-      return match of + (39) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (39) { Ok(value) => value, Err(_) => of }
     }
     if (of < 68736) {
       if (of < 66964) {
         return of
       }
       if (of <= 66965) {
-        return match of + (39) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (39) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 68786) {
-      return match of + (64) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (64) { Ok(value) => value, Err(_) => of }
     }
     return of
   }
   if (of <= 68965) {
-    return match of + (32) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+    return match of + (32) { Ok(value) => value, Err(_) => of }
   }
   if (of < 93856) {
     if (of < 93760) {
@@ -1248,23 +1248,23 @@ export function lowercaseScalar(of: Int): Int {
         return of
       }
       if (of <= 71871) {
-        return match of + (32) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+        return match of + (32) { Ok(value) => value, Err(_) => of }
       }
       return of
     }
     if (of <= 93791) {
-      return match of + (32) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+      return match of + (32) { Ok(value) => value, Err(_) => of }
     }
     return of
   }
   if (of <= 93880) {
-    return match of + (27) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+    return match of + (27) { Ok(value) => value, Err(_) => of }
   }
   if (of < 125184) {
     return of
   }
   if (of <= 125217) {
-    return match of + (34) { Ok(value) => value, Err(_) => panic("Case table delta invariant") }
+    return match of + (34) { Ok(value) => value, Err(_) => of }
   }
   return of
 }

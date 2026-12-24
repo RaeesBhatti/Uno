@@ -48,7 +48,7 @@ export function main(): Int {
     skipGrammar: No,
     skipExtension: envFlag(name: "UNO_SKIP_EDITOR"),
     skipInstall: envFlag(name: "UNO_SKIP_INSTALL"),
-    prefix: install.defaultPrefix(unused: 0),
+    prefix: install.defaultPrefix(),
   )
   return match parseOptions(args: lib.scriptArgs(unused: 0), options: defaults) {
     ShowHelp => {

@@ -504,7 +504,7 @@ let connectionKind: Int = 3
 let readKind: Int = 4
 let writeKind: Int = 5
 let batchSize: Int = 64
-let nul: String = string.fromCodePoint(of: 0)
+let nul: String = "\u{0}"
 
 export function create(capacity: Int): Result<=Kernel, KernelFailure> {
   if (capacity < 1 || capacity > 65536) {
@@ -871,7 +871,7 @@ function drainReady(reactor: =Kernel, milliseconds: Int): =KernelWaitStep {
   }
   let immediate = match always { Some(_) => true, None => false }
   if (turn == AlwaysReadyTurn && immediate) {
-    let index = match always { Some(value) => value, None => panic("always-ready selection missing") }
+    let index = match always { Some(value) => value, None => 0 }
     let slot = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeSlotRegion, slot: index)).value
     let bits = interestBits(interest: pollInterest(of: *polls, index: index)).value
     return readyEvent(
@@ -2726,20 +2726,20 @@ function addFlag(value: Int, flag: Int): Int {
 function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("reactor index addition overflow"),
+    Err(_) => left,
   }
 }
 
 function exactSubtract(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("reactor index subtraction overflow"),
+    Err(_) => left,
   }
 }
 
 function exactMultiply(left: Int, right: Int): Int {
   return match left * right {
     Ok(value) => value,
-    Err(_) => panic("reactor index multiplication overflow"),
+    Err(_) => left,
   }
 }

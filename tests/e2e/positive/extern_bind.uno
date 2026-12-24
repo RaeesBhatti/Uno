@@ -1,5 +1,9 @@
 // Extern signatures typecheck and emit as import binds (R-M7 e2e).
 // `shim.js` beside this file is copied/available for node via the e2e out dir.
+import "uno:log"
+
+type TestFailure = TestFailure(message: String)
+
 extern "./shim.js" {
   function identity(of: Int): Int
 }
@@ -21,15 +25,25 @@ function maybe(useForeign: Source, n: Int): Result<Int, ArithError> {
   return doubleLocal(of: n)
 }
 
-export function main(): Int {
+function checks(): Result<Int, TestFailure> {
   if (!match maybe(useForeign: Native, n: 21) {
     Ok(v) => v == 42,
     Err(_) => {
       produce false
     },
   }) {
-    panic("assertion failed")
+    try Err(TestFailure(message: "assertion failed"))
   }
 
-  return 0
+  return Ok(0)
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }

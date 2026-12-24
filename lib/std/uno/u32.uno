@@ -121,6 +121,15 @@ export function fromInt(of: Int): Result<U32, OutOfRange> {
   return Ok(narrowUnchecked(of: of))
 }
 
+/// The low 32 bits of `of`: its value modulo 2^32.
+export function fromIntWrapping(of: Int): U32 {
+  if (of >= 0 && of <= 4294967295) {
+    return narrowUnchecked(of: of)
+  }
+  let remainder = match of % 4294967296 { Ok(value) => value, Err(_) => 0 }
+  return narrowUnchecked(of: remainder < 0 ? match remainder + 4294967296 { Ok(value) => value, Err(_) => 0 } : remainder)
+}
+
 export function toInt(of: U32): Int {
   return widenToInt(of: of)
 }
@@ -142,6 +151,7 @@ extern "./u32_shim.mjs" for web implements {
   gt as gt
   ge as ge
   fromInt as fromInt
+  fromIntWrapping as fromIntWrapping
   toInt as toInt
   toString as toString
   wrappingAdd as wrappingAdd

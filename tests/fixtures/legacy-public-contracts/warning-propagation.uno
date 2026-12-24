@@ -7,7 +7,7 @@ export function nested(value: Int): Result<Int, Failure> {
   return Ok(try outcome(value: value))
 }
 export function main(): Int {
-  if (!match nested(value: 7) { Ok(7) => true, _ => false }) { panic("propagation success changed") }
-  if (!match nested(value: -1) { Err(Failure) => true, _ => false }) { panic("propagation error changed") }
+  if (!match nested(value: 7) { Ok(7) => true, _ => false }) { return 1 }
+  if (!match nested(value: -1) { Err(Failure) => true, _ => false }) { return 1 }
   return 0
 }

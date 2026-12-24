@@ -72,33 +72,43 @@ import "uno:string" as string
 
 export function main(): Int {
   let arguments = env.args(unused: 0)
-  let mode = match arguments { [_, mode, _] => mode, _ => panic("usage: snapshots <mode> <entry>") }
-  let entry = match arguments { [_, _, entry] => entry, _ => panic("missing graph entry") }
+  return match arguments {
+    [_, mode, entry] => snapshot(mode: mode, entry: entry),
+    _ => failed(message: "usage: snapshots <mode> <entry>"),
+  }
+}
+
+function failed(message: String): Int {
+  io.eprint(message: message)
+  return 1
+}
+
+function snapshot(mode: String, entry: String): Int {
   let captured = modules.loadGraphForEmit(entryPath: entry)
-  if (captured.diagnostics != []) { return panic("source capture failed") }
+  if (captured.diagnostics != []) { return failed(message: "source capture failed") }
   let overlays = list.map(over: captured.modules, transform: (loaded: LoadedModule) => SourceOverlay(path: loaded.path, source: loaded.source))
   let selectedPath = modules.libraryPath(relative: "std/uno/list.uno")
   let before = if (mode == "runtime") {
     produce implementation(path: selectedPath, loaded: captured.modules)
   } else { produce "overlay" }
   io.print(message: "CAPTURED")
-  let resumed = match io.readStdin(maximumBytes: 16) { Ok(value) => value, Err(error) => panic(error.message) }
-  if (resumed != "resume") { return panic("invalid snapshot continuation") }
+  let resumed = match io.readStdin(maximumBytes: 16) { Ok(value) => value, Err(error) => error.message }
+  if (resumed != "resume") { return failed(message: "invalid snapshot continuation: " + resumed) }
   return if (mode == "overlay") {
     let checked = modules.loadGraphWithOverlays(entryPath: entry, overlays: overlays)
-    produce if (has(diagnostics: checked.diagnostics)) { produce 0 } else { produce panic("captured dependency error was skipped after deletion") }
+    produce if (has(diagnostics: checked.diagnostics)) { produce 0 } else { produce failed(message: "captured dependency error was skipped after deletion") }
   } else {
     let after = implementation(path: selectedPath, loaded: captured.modules)
-    produce if (before == after && before == "optimized:std/uno/list.web.mjs") { produce 0 } else { produce panic("runtime implementation changed after graph capture") }
+    produce if (before == after && before == "optimized:std/uno/list.web.mjs") { produce 0 } else { produce failed(message: "runtime implementation changed after graph capture") }
   }
 }
 
 function implementation(path: String, loaded: List<LoadedModule>): String {
-  let selected = match modules.webImplementationFor(path: path, loaded: loaded) { Ok(value) => value, Err(error) => panic(error.message) }
-  return match selected {
-    SourceImplementation => "source",
-    CanonicalRuntime(path) => "canonical:" + path,
-    OptimizedWebRuntime(path) => "optimized:" + path,
+  return match modules.webImplementationFor(path: path, loaded: loaded) {
+    Err(error) => error.message,
+    Ok(SourceImplementation) => "source",
+    Ok(CanonicalRuntime(path)) => "canonical:" + path,
+    Ok(OptimizedWebRuntime(path)) => "optimized:" + path,
   }
 }
 

@@ -19,7 +19,8 @@ export function main(): Result<Int, ArithError> {
       },
     )
   if (!(sum == 6)) {
-    panic("assertion failed")
+    log.error(message: "assertion failed")
+    return Ok(1)
   }
 
   log.info(message: "pipes labels ok")

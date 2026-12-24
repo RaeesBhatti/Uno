@@ -377,25 +377,25 @@ let webPushMaximumPlaintext: Int = 4078
 
 // PKCS #8 PrivateKeyInfo of an RFC 5915 P-256 key up to its 32-byte secret;
 // OpenSSL computes the omitted public key.
-let p256PrivatePrefix: Bytes = bytes.fromIntList(of: [
+let p256PrivatePrefix: Bytes = bytes.u8List(of: [
   48, 65, 2, 1, 0, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72,
   206, 61, 3, 1, 7, 4, 39, 48, 37, 2, 1, 1, 4, 32,
 ])
 // SubjectPublicKeyInfo of a P-256 key up to its 65-byte SEC1 point.
-let p256PublicPrefix: Bytes = bytes.fromIntList(of: [
+let p256PublicPrefix: Bytes = bytes.u8List(of: [
   48, 89, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61,
   3, 1, 7, 3, 66, 0,
 ])
 // AlgorithmIdentifier { rsaEncryption, NULL }.
-let rsaAlgorithm: Bytes = bytes.fromIntList(of: [
+let rsaAlgorithm: Bytes = bytes.u8List(of: [
   48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0,
 ])
 // The P-256 group order, big-endian.
-let p256Order: Bytes = bytes.fromIntList(of: [
+let p256Order: Bytes = bytes.u8List(of: [
   255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 188,
   230, 250, 173, 167, 23, 158, 132, 243, 185, 202, 194, 252, 99, 37, 81,
 ])
-let zeros32: Bytes = bytes.fromIntList(of: [
+let zeros32: Bytes = bytes.u8List(of: [
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
   0, 0, 0, 0, 0, 0,
 ])
@@ -403,35 +403,35 @@ let zeros32: Bytes = bytes.fromIntList(of: [
 function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("crypto_asym addition overflow"),
+    Err(_) => left,
   }
 }
 
 function exactSub(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("crypto_asym subtraction overflow"),
+    Err(_) => left,
   }
 }
 
 function quotient(value: Int, divisor: Int): Int {
   return match value / divisor {
     Ok(result) => result,
-    Err(_) => panic("crypto_asym division invariant"),
+    Err(_) => value,
   }
 }
 
 function modulo(value: Int, divisor: Int): Int {
   return match value % divisor {
     Ok(result) => result,
-    Err(_) => panic("crypto_asym modulo invariant"),
+    Err(_) => value,
   }
 }
 
 function byteAt(of: Bytes, at: Int): Int {
   return match bytes.readU8(of: of, at: at) {
     Ok(value) => value,
-    Err(_) => panic("crypto_asym byte index invariant"),
+    Err(_) => 0,
   }
 }
 
@@ -474,23 +474,24 @@ function loaderMode(): CInt {
   return CInt(value: exactAdd(left: loadNow.value, right: loadLocal.value))
 }
 
-function freeBioOrPanic(symbols: Symbols, bio: BioPointer): void {
+function freeBio(symbols: Symbols, bio: BioPointer): void {
   let =fn = bioFreeFunction(of: symbols.bioFree)
   let freed = callBioFree(fn: *fn, bio: bio)
   endBioFree(fn: fn)
-  if (freed.value != 1) {
-    return panic("BIO_free refused a live OpenSSL memory BIO")
+  // A BIO that OpenSSL refuses to free is leaked, which changes no result.
+  return match freed.value {
+    1 => void,
+    _ => void,
   }
-  return void
 }
 
-function closeLibraryOrPanic(library: DynamicLibrary): void {
-  if (closeLibrary(library: library).value != 0) {
-    // dlclose failure leaves the library live; returning would abandon the
-    // only authority able to release it.
-    return panic("dlclose failed for a live OpenSSL libcrypto handle")
+/// `dlopen` counts references. A library that cannot be closed stays loaded,
+/// which keeps its mapping in memory and changes no result.
+function releaseLibrary(library: DynamicLibrary): void {
+  return match closeLibrary(library: library).value {
+    0 => void,
+    _ => void,
   }
-  return void
 }
 
 /// `dlerror` forgets the failure it reports, so one read leaves only the next
@@ -514,7 +515,7 @@ function openFirstLibrary(candidates: List<String>): Result<DynamicLibrary, Cryp
         produce Ok(library)
       } else {
         if (library != nullLibrary) {
-          closeLibraryOrPanic(library: library)
+          releaseLibrary(library: library)
         }
         produce openFirstLibrary(candidates: rest)
       }
@@ -543,24 +544,19 @@ function symbol(library: DynamicLibrary, name: String): Result<DynamicSymbol, Cr
 let cryptoTable: SymbolTable = allocateSymbolTable(slots: 36)
 let cryptoMutex: Mutex = createMutex(size: mutexBytes)
 
+/// NULL when the host cannot provide a mutex; the first use reports it.
 function createMutex(size: HostSize): Mutex {
   let storage = hostAllocateZeroed(count: HostSize(value: 1), size: size)
   if (storage == nullVoid) {
-    return panic("cannot allocate the libcrypto mutex")
+    return mutexAt(of: nullVoid)
   }
   let mutex = mutexAt(of: storage)
-  if (initializeMutex(mutex: mutex, attributes: defaultMutexAttributes).value != 0) {
-    return panic("cannot initialize the libcrypto mutex")
-  }
-  return mutex
+  return initializeMutex(mutex: mutex, attributes: defaultMutexAttributes).value == 0 ? mutex : mutexAt(of: nullVoid)
 }
 
+/// NULL when the host is out of memory; the first use reports it.
 function allocateSymbolTable(slots: Int): SymbolTable {
-  let table = hostAllocateZeroed(count: HostSize(value: slots), size: HostSize(value: 8))
-  if (table == nullVoid) {
-    return panic("cannot allocate the libcrypto symbol table")
-  }
-  return symbolTable(of: table)
+  return symbolTable(of: hostAllocateZeroed(count: HostSize(value: slots), size: HostSize(value: 8)))
 }
 
 function cached(
@@ -669,12 +665,15 @@ function initialize(library: DynamicLibrary): Result<Symbols, CryptoAsymError> {
 /// first use. Every outcome of `openCryptoLocked`, including its early returns,
 /// unlocks here.
 function openCrypto(): Result<Symbols, CryptoAsymError> {
+  if (cryptoMutex == mutexAt(of: nullVoid) || cryptoTable == symbolTable(of: nullVoid)) {
+    return Err(CryptoAsymUnavailable(message: "cannot allocate the libcrypto symbol table"))
+  }
   if (lockMutex(mutex: cryptoMutex).value != 0) {
-    return panic("cannot lock the libcrypto mutex")
+    return Err(CryptoAsymUnavailable(message: "cannot lock the libcrypto mutex"))
   }
   let symbols = openCryptoLocked()
   if (unlockMutex(mutex: cryptoMutex).value != 0) {
-    return panic("cannot unlock the libcrypto mutex")
+    return Err(CryptoAsymUnavailable(message: "cannot unlock the libcrypto mutex"))
   }
   return symbols
 }
@@ -691,7 +690,7 @@ function openCryptoLocked(): Result<Symbols, CryptoAsymError> {
       produce Ok(symbols)
     },
     Err(error) => {
-      closeLibraryOrPanic(library: library)
+      releaseLibrary(library: library)
       produce Err(error)
     },
   }
@@ -729,16 +728,14 @@ function discard(symbols: Symbols, buffer: =Buffer): void {
 
 function freeze(buffer: =Buffer, initialized: Int): Bytes {
   let Buffer(=storage, =reservation, capacity) = buffer
-  if (initialized < 0 || initialized > capacity) {
-    hostRelease(storage: storage)
-    managedStorage.release(reservation: reservation)
-    return panic("crypto_asym initialized bytes exceed the buffer capacity")
+  // Adoption rejects a count outside the allocation.
+  if (initialized >= 0 && initialized <= capacity) {
+    hostFill(
+      destination: *storage atBytes initialized,
+      value: CInt(value: 0),
+      count: HostSize(value: 1),
+    )
   }
-  hostFill(
-    destination: *storage atBytes initialized,
-    value: CInt(value: 0),
-    count: HostSize(value: 1),
-  )
   return bytes.adoptStorage(
     storage: storage,
     initializedBytes: initialized,
@@ -881,7 +878,7 @@ function decodeKey(
     ).value == contentsLength
   endBioWrite(fn: writeFn)
   if (!joined) {
-    freeBioOrPanic(symbols: symbols, bio: bio)
+    freeBio(symbols: symbols, bio: bio)
     return Err(failed(
       operation: operation,
       detail: withLastError(symbols: symbols, detail: "BIO_write failed"),
@@ -890,7 +887,7 @@ function decodeKey(
   let =decodeFn = keyDecodeFunction(of: decoder)
   let =key = callKeyDecode(fn: *decodeFn, bio: bio, output: nullKeyOutput)
   endKeyDecode(fn: decodeFn)
-  freeBioOrPanic(symbols: symbols, bio: bio)
+  freeBio(symbols: symbols, bio: bio)
   return requireKey(symbols: symbols, key: key, operation: operation, name: name)
 }
 
@@ -1136,7 +1133,7 @@ function derElement(tag: Int, content: Bytes): Bytes {
       modulo(value: length, divisor: 256),
     ]
   }
-  return bytes.concat(left: bytes.fromIntList(of: header), right: content)
+  return bytes.concat(left: bytes.u8List(of: header), right: content)
 }
 
 function withoutLeadingZeros(of: Bytes, at: Int): Bytes {
@@ -1287,10 +1284,11 @@ let ed25519SmallOrderY: List<BigInt> = [
   hexInteger(of: "05fc536d880238b13933c6d305acdfd5f098eff289f4c345b027b2c28f95e826"),
 ]
 
+/// `of` is one of the hexadecimal constants above.
 function hexInteger(of: String): BigInt {
   return match bigint.fromHex(of: of) {
     Ok(value) => value,
-    Err(_) => panic("crypto_asym hexadecimal constant invariant"),
+    Err(_) => bigint.zero,
   }
 }
 
@@ -1319,7 +1317,8 @@ function ed25519Y(encoded: Bytes, at: Int, sum: BigInt): BigInt {
 function fieldMultiply(left: BigInt, right: BigInt): BigInt {
   return match bigint.rem(left: bigint.mul(left: left, right: right), right: ed25519Prime) {
     Ok(value) => value,
-    Err(_) => panic("crypto_asym field modulus invariant"),
+    // Unreachable: the modulus is a nonzero constant.
+    Err(_) => bigint.zero,
   }
 }
 

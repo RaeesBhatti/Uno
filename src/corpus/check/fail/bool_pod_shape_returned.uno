@@ -1,4 +1,6 @@
 // An exported function would let other modules read the `Bool` field that C chose.
+import "posix:process"
+
 type Status = Status(regular: Bool)
 
 extern "./status.h" for posix {
@@ -12,5 +14,5 @@ extern "./status.h" for posix {
 }
 
 export function leak(): Status {
-  return match inspectFile(descriptor: 0) | Ok(status) => status | Err(_) => panic("inspect failed")
+  return match inspectFile(descriptor: 0) | Ok(status) => status | Err(_) => process.exit(code: 1)
 }

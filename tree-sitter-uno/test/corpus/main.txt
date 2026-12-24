@@ -936,7 +936,7 @@ extern "./json-shim.mjs" for web implements {
 
 test "inactive users are excluded" {
   if (!(out == ["ana"])) {
-    panic("assertion failed")
+    return Err(inspect(out))
   }
   let _ = pad
 }
@@ -1004,9 +1004,12 @@ test "inactive users are excluded" {
                 element: (string
                   (string_content))))))
         consequence: (block
-          (panic_expression
-            argument: (string
-              (string_content)))))
+          (return_expression
+            argument: (call_expression
+              function: (type_identifier)
+              arguments: (arguments
+                value: (inspect_expression
+                  argument: (identifier)))))))
       (let_statement
         pattern: (wildcard_pattern
           (discard))

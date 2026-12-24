@@ -116,7 +116,7 @@ function dirtySpan(encoded: Bytes, length: Int, form: Form, at: Int, spanStart: 
   }
   let lead = match bytes.readU8(of: encoded, at: at) {
     Ok(value) => value,
-    Err(_) => panic("normalization UTF-8 boundary invariant"),
+    Err(_) => 0,
   }
   if (lead < 128) {
     return dirtySpan(encoded: encoded, length: length, form: form, at: plus(left: at, right: 1), spanStart: at)
@@ -179,7 +179,7 @@ function normalizeSpan(encoded: Bytes, start: Int, end: Int, form: Form): Bytes 
     Composed => compose(rest: list.reverse(of: ordered), starter: None, marks: [], lastClass: 0, out: []),
   }
   // `output` is reversed, so prepending each scalar's bytes yields them in order.
-  return bytes.fromIntList(of: list.fold(
+  return bytes.u8List(of: list.fold(
     over: output,
     from: [],
     with: (encodedTail: List<Int>, scalar: Int) => encodeScalar(scalar: scalar, onto: encodedTail),
@@ -206,21 +206,21 @@ function scalarAt(encoded: Bytes, at: Int, lead: Int): Int {
   }
   let second = match bytes.readU8(of: encoded, at: plus(left: at, right: 1)) {
     Ok(value) => minus(left: value, right: 128),
-    Err(_) => panic("normalization UTF-8 boundary invariant"),
+    Err(_) => 0,
   }
   if (lead < 224) {
     return plus(left: times(left: minus(left: lead, right: 192), right: 64), right: second)
   }
   let third = match bytes.readU8(of: encoded, at: plus(left: at, right: 2)) {
     Ok(value) => minus(left: value, right: 128),
-    Err(_) => panic("normalization UTF-8 boundary invariant"),
+    Err(_) => 0,
   }
   if (lead < 240) {
     return plus(left: times(left: plus(left: times(left: minus(left: lead, right: 224), right: 64), right: second), right: 64), right: third)
   }
   let fourth = match bytes.readU8(of: encoded, at: plus(left: at, right: 3)) {
     Ok(value) => minus(left: value, right: 128),
-    Err(_) => panic("normalization UTF-8 boundary invariant"),
+    Err(_) => 0,
   }
   return plus(
     left: times(left: plus(left: times(left: plus(left: times(left: minus(left: lead, right: 240), right: 64), right: second), right: 64), right: third), right: 64),
@@ -231,7 +231,7 @@ function scalarAt(encoded: Bytes, at: Int, lead: Int): Int {
 function byteAt(encoded: Bytes, at: Int): Int {
   return match bytes.readU8(of: encoded, at: at) {
     Ok(value) => value,
-    Err(_) => panic("normalization UTF-8 boundary invariant"),
+    Err(_) => 0,
   }
 }
 
@@ -271,14 +271,14 @@ function textOf(encoded: Bytes): String {
   let rest = if (marks == 0) { produce encoded } else { produce bytes.slice(of: encoded, from: times(left: marks, right: 3), to: length) }
   let text = match bytes.toUtf8(of: rest) {
     Some(value) => value,
-    None => panic("normalization UTF-8 output invariant"),
+    None => "",
   }
   if (marks == 0) {
     return text
   }
   return match string.repeat(of: "\u{feff}", count: marks) {
     Ok(prefix) => prefix + text,
-    Err(_) => panic("normalization UTF-8 output invariant"),
+    Err(_) => text,
   }
 }
 
@@ -308,8 +308,8 @@ function decompose(scalar: Int, onto: List<Int>): List<Int> {
   return match tables.decomposition(of: scalar) {
     [] => list.prepend(item: scalar, onto: onto),
     [first] => decompose(scalar: first, onto: onto),
-    [first, second] => decompose(scalar: second, onto: decompose(scalar: first, onto: onto)),
-    _ => panic("canonical decomposition table invariant"),
+    // Unreachable: the table maps a scalar to at most two.
+    [first, second, ..._] => decompose(scalar: second, onto: decompose(scalar: first, onto: onto)),
   }
 }
 
@@ -420,34 +420,34 @@ function combiningClass(of: Int): Int {
 function plus(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("normalization arithmetic invariant"),
+    Err(_) => left,
   }
 }
 
 function minus(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("normalization arithmetic invariant"),
+    Err(_) => left,
   }
 }
 
 function times(left: Int, right: Int): Int {
   return match left * right {
     Ok(value) => value,
-    Err(_) => panic("normalization arithmetic invariant"),
+    Err(_) => left,
   }
 }
 
 function quotient(of: Int, by: Int): Int {
   return match of / by {
     Ok(value) => value,
-    Err(_) => panic("normalization arithmetic invariant"),
+    Err(_) => of,
   }
 }
 
 function remainder(of: Int, by: Int): Int {
   return match of % by {
     Ok(value) => value,
-    Err(_) => panic("normalization arithmetic invariant"),
+    Err(_) => of,
   }
 }

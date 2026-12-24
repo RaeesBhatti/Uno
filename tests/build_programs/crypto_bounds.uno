@@ -15,7 +15,7 @@ function xorOutcome(unused: Int): Outcome {
     return Accepted
   }
 
-  return match crypto.xor(left: bytes.fromIntList(of: [1]), right: bytes.fromIntList(of: [1, 2])) {
+  return match crypto.xor(left: bytes.u8(of: 1), right: bytes.u8List(of: [1, 2])) {
     Ok(_) => Accepted,
     Err(_) => Rejected,
   }
@@ -30,9 +30,9 @@ export async function main(): AsyncResult<Int, CryptoError> {
     message: bytes.empty,
     signature: bytes.empty,
   )
-  let invalidAesKey = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] |> bytes.fromIntList |> crypto.aes256GcmKey
-  let invalidNonce = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] |> bytes.fromIntList |> crypto.gcmNonce
-  let invalidTag = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] |> bytes.fromIntList |> crypto.aes256GcmSealed
+  let invalidAesKey = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] |> bytes.u8List |> crypto.aes256GcmKey
+  let invalidNonce = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] |> bytes.u8List |> crypto.gcmNonce
+  let invalidTag = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] |> bytes.u8List |> crypto.aes256GcmSealed
 
   return Ok(
     randomOutcome(count: -1) == Rejected && randomOutcome(count: 67108865) == Rejected && xorOutcome(unused: 0) == Rejected && (match invalidIterations | Err(_) => true | Ok(_) => false) && (match invalidLength | Err(_) => true | Ok(_) => false) && (match invalidSignature | Err(_) => true | Ok(_) => false) && (match invalidAesKey | Err(_) => true | Ok(_) => false) && (match invalidNonce | Err(_) => true | Ok(_) => false) && (match invalidTag | Err(_) => true | Ok(_) => false) ? 0 : 1,

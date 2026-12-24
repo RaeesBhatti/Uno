@@ -26,7 +26,7 @@ type Installed = Installed(prefix: String, bundle: String)
 
 export function main(): Int {
   return match lib.scriptArgs(unused: 0) {
-    [] => install(from: lib.resolveUno(arg: None), prefix: defaultPrefix(unused: 0)),
+    [] => install(from: lib.resolveUno(arg: None), prefix: defaultPrefix()),
     [prefix] => install(from: lib.resolveUno(arg: None), prefix: prefix),
     _ => {
       io.eprint(message: "usage: tools/install.uno [prefix]")
@@ -54,6 +54,9 @@ export function install(from: String, prefix: String): Int {
 }
 
 function installDistribution(from: String, prefix: String): Result<Installed, InstallError> {
+  if (prefix == "") {
+    return Err(InstallError(message: "HOME is unset or empty; supply an install prefix", failure: PreparationFailure))
+  }
   let compiler = try canonicalPath(value: from, subject: "compiler")
   let actual = try command(cmd: compiler, args: ["version"])
   if (actual != "uno " + version.release + " (selfhost llvm)") {
@@ -169,10 +172,11 @@ function command(cmd: String, args: List<String>): Result<String, InstallError> 
   }
 }
 
-export function defaultPrefix(unused: Int): String {
-  if (unused != 0) { return panic("defaultPrefix unused must be 0") }
+/// The per-user prefix, or "" without a home directory; `install` rejects "".
+export function defaultPrefix(): String {
   return match env.get(name: "HOME") {
-    Some(home) => if (home == "") { produce panic("HOME must not be empty; supply an install prefix") } else { produce home + "/.local" },
-    None => panic("HOME is unset; supply an install prefix"),
+    Some("") => "",
+    Some(home) => home + "/.local",
+    None => "",
   }
 }

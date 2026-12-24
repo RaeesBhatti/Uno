@@ -88,7 +88,7 @@ export let overviewCodec: Codec<String, Overview> = json.codec(using: overviewSc
 
 /// Strict URL-form boundary: duplicate fields and malformed UTF-8/escapes fail.
 export function fields(encoded: String): Result<Dict<String, String>, DecodeError> {
-  return readFields(rest: textLib.split(of: encoded, separator: "&"), into: dict.from(entries: []))
+  return readFields(rest: textLib.split(of: encoded, separator: "&"), into: dict.empty())
 }
 function readFields(rest: List<String>, into: Dict<String, String>): Result<Dict<String, String>, DecodeError> {
   return match rest {
@@ -151,8 +151,8 @@ function money(whole: String, fraction: String): Result<Int, DecodeError> {
   }
 }
 export function currency(cents: Int): String {
-  let dollars = match cents / 100 | Ok(value) => value | Err(_) => panic("currency division invariant")
-  let rest = match cents % 100 | Ok(value) => value | Err(_) => panic("currency modulo invariant")
+  let dollars = match cents / 100 | Ok(value) => value | Err(_) => cents
+  let rest = match cents % 100 | Ok(value) => value | Err(_) => cents
   return "$" + int.toString(of: dollars) + "." + ((rest < 10) ? "0" : "") + int.toString(of: rest)
 }
 

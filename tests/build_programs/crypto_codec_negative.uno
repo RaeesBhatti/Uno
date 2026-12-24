@@ -10,9 +10,9 @@ function decodeOutcome(value: String): DecodeOutcome {
 }
 
 export function main(): Int {
-  let one = bytes.fromIntList(of: [102])
-  let two = bytes.fromIntList(of: [102, 111])
-  let three = bytes.fromIntList(of: [102, 111, 111])
+  let one = bytes.u8(of: 102)
+  let two = bytes.u8List(of: [102, 111])
+  let three = bytes.u8List(of: [102, 111, 111])
 
   return crypto.encodeBase64(of: one) == "Zg==" && crypto.encodeBase64(of: two) == "Zm8=" && crypto.encodeBase64(of: three) == "Zm9v" && decodeOutcome(value: "A") == Rejected && decodeOutcome(value: "=AAA") == Rejected && decodeOutcome(value: "AA=A") == Rejected && decodeOutcome(value: "AAAA====") == Rejected ? 0 : 1
 }

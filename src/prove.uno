@@ -75,7 +75,6 @@ import {
   ELetPattern,
   EReturn,
   EProduce,
-  EPanic,
   EAwait,
   EList,
   ERecord,
@@ -193,19 +192,26 @@ export function prove(
   entryRoot: String,
 ): ProofReport {
   let inventory = collectInventory(lawModules: lawModules, proofModules: proofModules, backend: backend)
-  return if (inventory.report != "") {
-    produce ProofReport(
-      report: proofFailureMessage(feedback: match inventory.failure {
-        Some(failure) => failure,
-        None => panic("proof inventory report is missing its structured diagnostic"),
-      }),
-      proved: 0,
-      feedback: match inventory.failure {
-        Some(failure) => [failure],
-        None => panic("proof inventory report is missing its structured diagnostic"),
-      },
-    )
-  } else if (findLoaded(path: entryRoot, modules: entryModules) == None) {
+  return match inventory.failure {
+    Some(failure) => ProofReport(report: proofFailureMessage(feedback: failure), proved: 0, feedback: [failure]),
+    None => proveInventory(
+      inventory: inventory, backend: backend, entryModules: entryModules, lawModules: lawModules, proofModules: proofModules,
+      lawRoot: lawRoot, proofRoot: proofRoot, entryRoot: entryRoot,
+    ),
+  }
+}
+
+function proveInventory(
+  inventory: Inventory,
+  backend: ProofBackend,
+  entryModules: List<LoadedModule>,
+  lawModules: List<LoadedModule>,
+  proofModules: List<LoadedModule>,
+  lawRoot: String,
+  proofRoot: String,
+  entryRoot: String,
+): ProofReport {
+  return if (findLoaded(path: entryRoot, modules: entryModules) == None) {
     produce preflightFailure(
       path: entryRoot,
       lawPath: lawRoot,
@@ -310,7 +316,6 @@ function makeFailureFeedback(
 type Inventory = Inventory(
   laws: List<Law>,
   proofs: List<Proof>,
-  report: String,
   failure: Option<ProofFeedback>,
 )
 type CoverageFailure = CoverageFailure(report: String, feedback: ProofFeedback)
@@ -330,7 +335,6 @@ function collectInventory(
       produce Inventory(
         laws: laws,
         proofs: proofs,
-        report: message,
         failure: Some(makeFailureFeedback(
           sourcePath: law.path,
           span: law.span,
@@ -358,7 +362,6 @@ function collectInventory(
         produce Inventory(
           laws: laws,
           proofs: proofs,
-          report: message,
           failure: Some(makeFailureFeedback(
             sourcePath: proof.path,
             span: proof.span,
@@ -371,7 +374,7 @@ function collectInventory(
           )),
         )
       },
-      None => Inventory(laws: laws, proofs: proofs, report: "", failure: None),
+      None => Inventory(laws: laws, proofs: proofs, failure: None),
     },
   }
 }
@@ -853,13 +856,13 @@ function verifyLaws(
 function proofFailureMessage(feedback: ProofFeedback): String {
   return match feedback {
     ProofFailure(sourcePath: _, span: _, lawPath: _, lawName: _, hypotheses: _, diagnostic: diagnostic, expected: _, established: _) => diagnostic.message,
-    ProofGoal(sourcePath: _, span: _, lawPath: _, lawName: _, hypotheses: _, expected: _) => panic("proof rejection carried a discharged goal"),
+    ProofGoal(sourcePath: _, span: _, lawPath: _, lawName: _, hypotheses: _, expected: _) => "error: internal prover error: a rejected proof carries a discharged goal",
   }
 }
 
 function proofFailureMessageAtEnd(feedback: List<ProofFeedback>): String {
   return match feedback {
-    [] => panic("proof rejection is missing its failure record"),
+    [] => "error: internal prover error: a rejected proof has no failure record",
     [item] => proofFailureMessage(feedback: item),
     [_, ...rest] => proofFailureMessageAtEnd(feedback: rest),
   }
@@ -2957,7 +2960,7 @@ function eligibleExpr(
       }
     },
     EReturn(inner: inner, span: _) | EProduce(inner: inner, span: _) => eligibleExpr(e: inner, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend, cache: cache),
-    _ => Err(VerifyError(message: "unsupported expression in proof-eligible function; effects, arithmetic, panic, async, collections, and higher-order values are rejected")),
+    _ => Err(VerifyError(message: "unsupported expression in proof-eligible function; effects, arithmetic, async, collections, and higher-order values are rejected")),
   }
 }
 
@@ -5673,7 +5676,6 @@ function expressionSpan(expression: Expr): Span {
     EAwait(inner: _, span: span) => span,
     EReturn(inner: _, span: span) => span,
     EProduce(inner: _, span: span) => span,
-    EPanic(inner: _, span: span) => span,
     EInspect(inner: _, span: span) => span,
   }
 }
@@ -5717,24 +5719,19 @@ function instantiationExpressions(value: List<InstantiatedArgument>): List<Expr>
 /// codegen. The conservative evaluator requires all fields; valid sparse
 /// source patterns are rejected explicitly rather than padded with wildcards.
 function proofPatternArguments(args: List<LabeledValue<Pattern>>, ctor: Ctor): Result<List<Pattern>, VerifyError> {
-  let pattern = try match check.resolveConstructorPatternArguments(constructor: constructorSignature(ctor: ctor), arguments: args) {
+  let resolved = try match check.resolveConstructorPatternArguments(constructor: constructorSignature(ctor: ctor), arguments: args) {
     Err(error) => Err(VerifyError(message: error.message)),
     Ok(value) => Ok(value),
   }
-  return match pattern {
-    PResolvedCtor(resolved: resolved) => {
-      let layout = ast.resolvedConstructorLayout(resolved: resolved)
-      let fields = ast.resolvedConstructorFields(resolved: resolved)
-      let declaredCount = try match list.length(of: layout.value) { Ok(count) => Ok(count), Err(_) => Err(VerifyError(message: "constructor pattern layout count overflow")) }
-      let suppliedCount = try match list.length(of: fields) { Ok(count) => Ok(count), Err(_) => Err(VerifyError(message: "constructor pattern field count overflow")) }
-      produce if (declaredCount != suppliedCount) {
-        produce Err(VerifyError(message: "partial constructor patterns are outside the proof fragment"))
-      } else {
-        // The private AST factory guarantees unique, ascending, bounded slots.
-        // Complete coverage therefore has exactly the declaration's order.
-        produce Ok(list.map(over: fields, transform: (field: ConstructorPatternField) => field.pattern))
-      }
-    },
-    _ => Err(VerifyError(message: "constructor pattern resolver did not return a resolved constructor pattern")),
+  let layout = ast.resolvedConstructorLayout(resolved: resolved)
+  let fields = ast.resolvedConstructorFields(resolved: resolved)
+  let declaredCount = try match list.length(of: layout.value) { Ok(count) => Ok(count), Err(_) => Err(VerifyError(message: "constructor pattern layout count overflow")) }
+  let suppliedCount = try match list.length(of: fields) { Ok(count) => Ok(count), Err(_) => Err(VerifyError(message: "constructor pattern field count overflow")) }
+  return if (declaredCount != suppliedCount) {
+    produce Err(VerifyError(message: "partial constructor patterns are outside the proof fragment"))
+  } else {
+    // The private AST factory guarantees unique, ascending, bounded slots.
+    // Complete coverage therefore has exactly the declaration's order.
+    produce Ok(list.map(over: fields, transform: (field: ConstructorPatternField) => field.pattern))
   }
 }

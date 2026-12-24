@@ -46,13 +46,13 @@ function dead(value: Int): Int {
   return result
 }
 function closure(value: Int): Int { return value }
-function choose(dead: (Int) => Int): Int { return dead(42) }
+function choose(dead: (value: Int) => Int): Int { return dead(value: 42) }
 `;
   const source = join(scratch, "main.uno");
   await writeFile(source, declarations + `export function main(): Int {
   let captured = (value: Int) => closure(value: value)
   if (count(unused: 0) == 1 && choose(dead: captured) == 42) { return 0 }
-  return panic("source globals or lexical private closure dependencies were dropped")
+  return 1
 }
 `);
   const output = join(scratch, "accepted");
@@ -74,9 +74,7 @@ function choose(dead: (Int) => Int): Int { return dead(42) }
   await writeFile(builderSource, `import "uno:text/builder" as builder
 export function main(): Int {
   let =value = builder.create(maximumBytes: 32, firstAllocationBytes: 8)
-  let text = builder.finish(builder: value)
-  if (text == "") { return 0 }
-  return panic("web text builder did not use its target implementation")
+  return builder.finish(builder: value) == Ok("") ? 0 : 1
 }
 `);
   const builderOutput = join(scratch, "builder-output");

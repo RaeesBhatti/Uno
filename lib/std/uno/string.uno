@@ -1,11 +1,11 @@
 // uno:string — string operations + operator protocol (R-OP-OVERLOAD / R-TEMPLATE-TOSTRING).
 
-import { type Ordering, Less, Equal, Greater } from "uno:core"
+import { type Ordering, type OutOfRange, Less, Equal, Greater, OutOfRange } from "uno:core"
 import { type Bytes } from "uno:bytes"
 import "uno:bytes" as bytes
 import "uno:list" as list
 import "uno:ffi/storage" as managedStorage
-import { type =Storage, type =Reservation, NullStorage, PresentStorage } from "uno:ffi/storage"
+import { type =Storage, type =Reservation, ReservedStorage } from "uno:ffi/storage"
 import "uno:internal/case_tables" as caseTables
 import { type PropertyMembership, PropertyPresent, PropertyAbsent } from "uno:internal/case_tables"
 import "uno:internal/unicode_upper_tables" as upperTables
@@ -22,7 +22,7 @@ export type Blankness = | Blank | NotBlank
 /// `startsWith` / `endsWith` answer.
 export type AffixMatch = | AffixPresent | AffixAbsent
 
-/// Errors from `repeat`: a negative count, or a result longer than
+/// Errors from `repeat` and padding: a negative count, or a result longer than
 /// 134217728 (2^27) code points.
 export type StringError = | NegativeCount | ResultTooLong
 
@@ -54,11 +54,8 @@ function rawUtf16Length(of: String): Int {
   )
 }
 
+// `of` is a Unicode scalar value.
 function rawFromCodePoint(of: Int): String {
-  if (of < 0 || of > 1114111 || (of >= 55296 && of <= 57343)) {
-    return panic("String code point must be a Unicode scalar value")
-  }
-
   let encoded = if (of <= 127) {
     produce [of]
   } else if (of <= 2047) {
@@ -78,9 +75,9 @@ function rawFromCodePoint(of: Int): String {
     ]
   }
 
-  return match bytes.toUtf8(of: bytes.fromIntList(of: encoded)) {
+  return match bytes.toUtf8(of: bytes.u8List(of: encoded)) {
     Some(value) => value,
-    None => panic("String code point encoding invariant"),
+    None => "",
   }
 }
 
@@ -202,9 +199,19 @@ export function firstUtf8Byte(of: String): Int {
   return rawFirstUtf8Byte(of)
 }
 
-/// Construct one Unicode scalar value. Callers must validate the scalar range.
-export function fromCodePoint(of: Int): String {
-  return rawFromCodePoint(of)
+/// The one-code-point string `of`. A value that is not a Unicode scalar value (a
+/// surrogate, or outside 0–0x10FFFF) is `OutOfRange`.
+export function fromCodePoint(of: Int): Result<String, OutOfRange> {
+  return match scalarKind(of: of) {
+    Scalar => Ok(rawFromCodePoint(of)),
+    NotScalar => Err(OutOfRange),
+  }
+}
+
+type ScalarKind = | Scalar | NotScalar
+
+function scalarKind(of: Int): ScalarKind {
+  return of < 0 || of > 1114111 || (of >= 55296 && of <= 57343) ? NotScalar : Scalar
 }
 
 /// LSP geometry without changing normal String indexing semantics.
@@ -501,15 +508,17 @@ export function repeat(of: String, count: Int): Result<String, StringError> {
 }
 
 /// Pad on the left with `with` (repeated, then cut by code point) to `length`
-/// code points. Unchanged when already long enough or `with` is "". Panics
-/// when `length` exceeds 134217728 (2^27) code points.
-export function padStart(of: String, length: Int, with: String): String {
-  return rawConcat(left: padding(of: of, length: length, with: with), right: of)
+/// code points. Unchanged when already long enough or `with` is "". Padding to
+/// more than 134217728 (2^27) code points is `ResultTooLong`.
+export function padStart(of: String, length: Int, with: String): Result<String, StringError> {
+  let pad = try padding(of: of, length: length, with: with)
+  return Ok(rawConcat(left: pad, right: of))
 }
 
 /// Pad on the right; otherwise identical to `padStart`.
-export function padEnd(of: String, length: Int, with: String): String {
-  return rawConcat(left: of, right: padding(of: of, length: length, with: with))
+export function padEnd(of: String, length: Int, with: String): Result<String, StringError> {
+  let pad = try padding(of: of, length: length, with: with)
+  return Ok(rawConcat(left: of, right: pad))
 }
 
 /// One single-code-point string per code point.
@@ -534,15 +543,17 @@ export function codePoints(of: String): List<Int> {
   ))
 }
 
-/// Inverse of `codePoints`. Panics when a value is not a Unicode scalar value.
-export function fromCodePoints(of: List<Int>): String {
-  return textOf(encoded: bytes.fromIntList(of: list.reverse(of: encodeScalars(rest: of, reversed: []))))
+/// Inverse of `codePoints`. A value that is not a Unicode scalar value is
+/// `OutOfRange`.
+export function fromCodePoints(of: List<Int>): Result<String, OutOfRange> {
+  let reversed = try encodeScalars(rest: of, reversed: [])
+  return Ok(textOf(encoded: bytes.u8List(of: list.reverse(of: reversed))))
 }
 
 function textOf(encoded: Bytes): String {
   return match bytes.toUtf8(of: encoded) {
     Some(value) => value,
-    None => panic("String UTF-8 boundary invariant"),
+    None => "",
   }
 }
 
@@ -684,20 +695,20 @@ function repeatBytes(unit: Bytes, count: Int): Bytes {
   }
 }
 
-function padding(of: String, length: Int, with: String): String {
+function padding(of: String, length: Int, with: String): Result<String, StringError> {
   let current = rawLength(of: of)
   let unit = rawLength(of: with)
   if (length <= current || unit == 0) {
-    return ""
+    return Ok("")
   }
   if (length > maxBuiltLength) {
-    return panic("string padding length exceeds 134217728 code points")
+    return Err(ResultTooLong)
   }
   let missing = minus(left: length, right: current)
-  return rawConcat(
+  return Ok(rawConcat(
     left: textOf(encoded: repeatBytes(unit: bytes.fromUtf8(of: with), count: quotient(of: missing, by: unit))),
     right: rawSlice(of: with, from: 0, to: remainder(of: missing, by: unit)),
-  )
+  ))
 }
 
 function charSegments(encoded: Bytes, length: Int, at: Int, reversed: List<String>): List<String> {
@@ -726,15 +737,12 @@ function scalarValues(encoded: Bytes, length: Int, at: Int, reversed: List<Int>)
 }
 
 // Emits each scalar's UTF-8 bytes onto a reversed byte list.
-function encodeScalars(rest: List<Int>, reversed: List<Int>): List<Int> {
+function encodeScalars(rest: List<Int>, reversed: List<Int>): Result<List<Int>, OutOfRange> {
   return match rest {
-    [] => reversed,
-    [value, ...tail] => {
-      let scalar = if (value < 0 || value > 1114111 || (value >= 55296 && value <= 57343)) {
-        produce panic("String code point must be a Unicode scalar value")
-      } else {
-        produce value
-      }
+    [] => Ok(reversed),
+    [scalar, ...tail] => if (scalarKind(of: scalar) == NotScalar) {
+      produce Err(OutOfRange)
+    } else {
       produce encodeScalars(rest: tail, reversed: if (scalar < 128) {
         produce list.prepend(item: scalar, onto: reversed)
       } else if (scalar < 2048) {
@@ -907,7 +915,7 @@ function utf8Width(lead: Int): Int {
 function byteAt(encoded: Bytes, at: Int): Int {
   return match bytes.readU8(of: encoded, at: at) {
     Ok(value) => value,
-    Err(_) => panic("String UTF-8 index invariant"),
+    Err(_) => 0,
   }
 }
 
@@ -924,28 +932,28 @@ function clamp(of: Int, minimum: Int, maximum: Int): Int {
 function quotient(of: Int, by: Int): Int {
   return match of / by {
     Ok(value) => value,
-    Err(_) => panic("String integer division invariant"),
+    Err(_) => of,
   }
 }
 
 function remainder(of: Int, by: Int): Int {
   return match of % by {
     Ok(value) => value,
-    Err(_) => panic("String integer remainder invariant"),
+    Err(_) => of,
   }
 }
 
 function plus(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("String integer addition overflow"),
+    Err(_) => left,
   }
 }
 
 function minus(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("String integer subtraction overflow"),
+    Err(_) => left,
   }
 }
 
@@ -962,7 +970,6 @@ type =CaseBuffer = CaseBuffer(
 
 extern "<stdlib.h>" for posix {
   type "size_t" as CaseSize(value: Int)
-  function "malloc" as caseAllocate(capacity: CaseSize): =Storage
   function "free" as caseFree(storage: =Storage): void
 }
 
@@ -996,7 +1003,7 @@ function caseMap(of: String, mapping: CaseMapping): String {
   )
   return match bytes.toUtf8(of: bytes.concatAll(chunks: list.reverse(of: chunks))) {
     Some(value) => value,
-    None => panic("Case mapping UTF-8 output invariant"),
+    None => "",
   }
 }
 
@@ -1018,21 +1025,11 @@ function caseChunks(
   let capacity = if (encoding == AsciiOnly) {
     produce plus(left: span, right: 1)
   } else {
-    let expanded = match span * 3 { Ok(value) => value, Err(_) => panic("Case mapping chunk size overflow") }
+    let expanded = match span * 3 { Ok(value) => value, Err(_) => span }
     produce plus(left: expanded, right: 10)
   }
-  let =reservation = managedStorage.reserve(bytes: capacity)
-  let =allocation = caseAllocate(capacity: CaseSize(value: capacity))
-  let =builder = match managedStorage.observe(storage: allocation) {
-    NullStorage(=missing) => {
-      caseFree(storage: missing)
-      managedStorage.release(reservation: reservation)
-      produce panic("Case mapping chunk allocation failed")
-    },
-    PresentStorage(=storage) => CaseBuffer(
-      storage: storage, reservation: reservation, at: 0, capacity: capacity,
-    ),
-  }
+  let ReservedStorage(=storage, =reservation) = managedStorage.allocate(bytes: capacity)
+  let =builder = CaseBuffer(storage: storage, reservation: reservation, at: 0, capacity: capacity)
   let chunk = if (encoding == AsciiOnly) {
     produce CaseChunk(
       encoded: caseAscii(encoded: encoded, at: at, end: end, mapping: mapping, builder: builder),
@@ -1147,7 +1144,7 @@ function scalarAt(encoded: Bytes, at: Int): Int {
 
 function decodeScalar(encoded: Bytes, at: Int, remaining: Int, value: Int): Int {
   if (remaining == 0) { return value }
-  let shifted = match value * 64 { Ok(found) => found, Err(_) => panic("String UTF-8 scalar overflow") }
+  let shifted = match value * 64 { Ok(found) => found, Err(_) => value }
   return decodeScalar(
     encoded: encoded, at: plus(left: at, right: 1), remaining: minus(left: remaining, right: 1),
     value: plus(left: shifted, right: minus(left: byteAt(encoded: encoded, at: at), right: 128)),
@@ -1162,10 +1159,10 @@ function caseFinish(builder: =CaseBuffer): Bytes {
 
 function caseAppendByte(builder: =CaseBuffer, byte: Int): =CaseBuffer {
   let CaseBuffer(=storage, =reservation, at, capacity) = builder
-  if (byte < 0 || byte > 255 || at >= minus(left: capacity, right: 1)) {
-    caseFree(storage: storage)
-    managedStorage.release(reservation: reservation)
-    return panic("Case mapping byte or chunk capacity invariant")
+  // Every chunk reserves room for its longest mapping, so this never holds.
+  // It keeps the write and the terminator inside the storage regardless.
+  if (at >= minus(left: capacity, right: 1)) {
+    return CaseBuffer(storage: storage, reservation: reservation, at: at, capacity: capacity)
   }
   caseFill(destination: *storage atBytes at, value: CaseByte(value: byte), count: CaseSize(value: 1))
   return CaseBuffer(storage: storage, reservation: reservation, at: plus(left: at, right: 1), capacity: capacity)

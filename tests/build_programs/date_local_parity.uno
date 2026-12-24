@@ -1,10 +1,10 @@
 import "uno:time/date" as date
-import { Components } from "uno:time/date"
+import { Components, type DateError } from "uno:time/date"
 
 // Run with TZ=UTC so the host boundary has one deterministic civil-time
 // contract on every POSIX machine.
-export function main(): Int {
-  let normalized = date.fromLocal(parts: Components(
+function parity(): Result<Int, DateError> {
+  let normalized = try date.fromLocal(parts: Components(
     year: 2024,
     month: 12,
     day: 1,
@@ -13,8 +13,8 @@ export function main(): Int {
     second: 0,
     millisecond: 6,
   ))
-  let beforeEpoch = date.fromTime(ms: -1)
-  return if (date.toISOString(date: normalized) == "2025-01-01T00:00:00.006Z"
+  let beforeEpoch = try date.fromTime(ms: -1)
+  return Ok(if (date.toISOString(date: normalized) == "2025-01-01T00:00:00.006Z"
     && date.getFullYear(date: normalized) == 2025
     && date.getMonth(date: normalized) == 0
     && date.getDate(date: normalized) == 1
@@ -25,5 +25,12 @@ export function main(): Int {
     produce 0
   } else {
     produce 1
+  })
+}
+
+export function main(): Int {
+  return match parity() {
+    Ok(code) => code,
+    Err(_) => 2,
   }
 }

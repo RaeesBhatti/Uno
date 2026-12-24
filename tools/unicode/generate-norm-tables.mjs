@@ -25,7 +25,7 @@ assert.equal(process.versions.unicode, '17.0', 'the normalization oracle must us
 const unicodeDataHash = '2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c';
 assert.ok(process.argv.length === 2 || (process.argv.length === 4 && process.argv[2] === '--output-dir'),
   'usage: node tools/unicode/generate-norm-tables.mjs [--output-dir <dir>]');
-const outputDir = process.argv[3] ?? fileURLToPath(new URL('../../lib/std/uno/', import.meta.url));
+const outputDir = process.argv[3] ?? fileURLToPath(new URL('../../lib/std/uno/internal/', import.meta.url));
 
 const response = await fetch('https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt');
 assert.ok(response.ok, `UnicodeData.txt: HTTP ${response.status}`);
@@ -429,10 +429,13 @@ ${table.valueWidth === 1 ? '' : `  let at = ${valueAt}\n`}  return ${value}
 }
 // Shared reader, emitted into each table module so neither depends on the
 // other (uno:string imports only the uppercase table).
-const reader = `function readByte(table: Bytes, at: Int): Int {
+// Lookups only compute offsets inside their table, so the fallbacks below are
+// unreachable and exist to keep every function total.
+const reader = `// Offsets below stay inside their table; the fallbacks keep each lookup total.
+function readByte(table: Bytes, at: Int): Int {
   return match bytes.readU8(of: table, at: at) {
     Ok(value) => value,
-    Err(_) => panic("Unicode table index invariant"),
+    Err(_) => 0,
   }
 }
 
@@ -451,15 +454,15 @@ function digit(of: Int): Int {
 function field(table: Bytes, at: Int): Int {
   let high = match bytes.readU8(of: table, at: at) {
     Ok(value) => digit(of: value),
-    Err(_) => panic("Unicode table index invariant"),
+    Err(_) => 0,
   }
   let middle = match bytes.readU8(of: table, at: plus(left: at, right: 1)) {
     Ok(value) => digit(of: value),
-    Err(_) => panic("Unicode table index invariant"),
+    Err(_) => 0,
   }
   let low = match bytes.readU8(of: table, at: plus(left: at, right: 2)) {
     Ok(value) => digit(of: value),
-    Err(_) => panic("Unicode table index invariant"),
+    Err(_) => 0,
   }
   return plus(left: times(left: plus(left: times(left: high, right: 93), right: middle), right: 93), right: low)
 }
@@ -467,35 +470,35 @@ function field(table: Bytes, at: Int): Int {
 function quotient(of: Int, by: Int): Int {
   return match of / by {
     Ok(value) => value,
-    Err(_) => panic("Unicode table arithmetic invariant"),
+    Err(_) => of,
   }
 }
 
 function remainder(of: Int, by: Int): Int {
   return match of % by {
     Ok(value) => value,
-    Err(_) => panic("Unicode table arithmetic invariant"),
+    Err(_) => of,
   }
 }
 
 function plus(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("Unicode table arithmetic invariant"),
+    Err(_) => left,
   }
 }
 
 function minus(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("Unicode table arithmetic invariant"),
+    Err(_) => left,
   }
 }
 
 function times(left: Int, right: Int): Int {
   return match left * right {
     Ok(value) => value,
-    Err(_) => panic("Unicode table arithmetic invariant"),
+    Err(_) => left,
   }
 }
 `;

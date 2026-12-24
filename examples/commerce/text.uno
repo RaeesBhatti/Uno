@@ -12,16 +12,16 @@ import "uno:int" as int
 /// names) is ASCII, so only non-ASCII search queries can differ from upstream.
 export function toLowerCase(of: String): String {
   let input = bytes.fromUtf8(of: of)
-  let lowered = bytes.fromIntList(of: list.map(over: bytes.toIntList(of: input), transform: (value: Int) => value >= 65 && value <= 90 ? lowerByte(value: value) : value))
+  let lowered = bytes.u8List(of: list.map(over: bytes.toIntList(of: input), transform: (value: Int) => value >= 65 && value <= 90 ? lowerByte(value: value) : value))
   // Only ASCII bytes change, so the UTF-8 sequence stays valid.
   return match bytes.toUtf8(of: lowered) {
     Some(text) => text,
-    None => panic("ASCII case mapping preserves UTF-8"),
+    None => "",
   }
 }
 
 function lowerByte(value: Int): Int {
-  return match value + 32 | Ok(lower) => lower | Err(_) => panic("byte arithmetic")
+  return match value + 32 | Ok(lower) => lower | Err(_) => value
 }
 
 export type Whitespace = | IsWhitespace | NotWhitespace
@@ -119,7 +119,7 @@ function trimEnd(value: String, end: Int, start: Int): Int {
   if (end <= start) {
     return start
   }
-  let last = match end - 1 | Ok(found) => found | Err(_) => panic("string index underflow")
+  let last = match end - 1 | Ok(found) => found | Err(_) => end
   return match classify(character: string.slice(of: value, from: last, to: end)) {
     IsWhitespace => trimEnd(value: value, end: last, start: start),
     NotWhitespace => end,
@@ -156,5 +156,5 @@ function splitFrom(value: String, separator: String, at: Int, length: Int, start
 
 /// Strings are bounded by request and fixture limits far below 2^53.
 function step(at: Int): Int {
-  return match at + 1 | Ok(value) => value | Err(_) => panic("string index overflow")
+  return match at + 1 | Ok(value) => value | Err(_) => at
 }

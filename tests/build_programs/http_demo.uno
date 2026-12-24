@@ -24,7 +24,7 @@ export function main(): Result<Int, HttpError> {
   }
   let complete = bytes.concat(
     left: prefix,
-    right: bytes.fromIntList(of: [0, 255]),
+    right: bytes.u8List(of: [0, 255]),
   )
   let requestCode = verifyRequest(feed: http.feed(buffer: complete))
   if (requestCode != 0) {
@@ -81,7 +81,7 @@ export function main(): Result<Int, HttpError> {
     status: 200,
     reason: "OK",
     headers: [contentType],
-    body: bytes.fromIntList(of: [0, 255]),
+    body: bytes.u8List(of: [0, 255]),
   )
   let wire = try http.formatResponse(
     response: response,

@@ -27,6 +27,7 @@ import { type Pred, Yes, No } from "file:./util.uno"
 import { type Span, Span } from "file:./diag.uno"
 import "file:./ast.uno" as ast
 import "file:./names.uno" as nameRoles
+import "file:./defect.uno" as defect
 import {
   type BoolLiteral,
   type Module,
@@ -151,7 +152,6 @@ import {
   EAwait,
   EReturn,
   EProduce,
-  EPanic,
   EInspect,
   CtorNullary,
   CtorPayload,
@@ -716,7 +716,15 @@ export function emitRuntimeUnitIr(selectedTarget: Target): String {
     + "@.str.nonex = private unnamed_addr constant [21 x i8] c\"non-exhaustive match\\00\"\n"
     + coreStrs + "\n"
     + coreAliases + "\n")
-  return textBuilder.finish(builder: out1)
+  return builtText(builder: out1)
+}
+
+/// Every append below adds a whole String, so the text is always UTF-8.
+function builtText(builder: =Builder): String {
+  return match textBuilder.finish(builder: builder) {
+    Ok(text) => text,
+    Err(_) => defect.mark(reason: "emitted code is not UTF-8"),
+  }
 }
 
 function extractNonInternalDeclares(ir: String): String {
@@ -738,7 +746,7 @@ function extractNonInternalDeclares(ir: String): String {
     from: 0,
     builder: b0,
   )
-  return textBuilder.finish(builder: b1)
+  return builtText(builder: b1)
 }
 
 function bytesHasPrefixAt(buf: Bytes, prefix: Bytes, at: Int): Pred {
@@ -850,7 +858,7 @@ export function emitModuleRuntimePreamble(selectedTarget: Target): String {
     + rtDeclares + "\n"
     + coreCtorAliasDeclares() + "\n"
     + runtimeInternalFastWrappers(seed: 0))
-  return textBuilder.finish(builder: out1)
+  return builtText(builder: out1)
 }
 
 function emitModuleInitializerDeclares(mods: List<LoadedModule>): String {
@@ -966,7 +974,7 @@ function serializeSigTable(sigs: SigTable): String {
   let =b2 = serializeSigQuad(q: sigs.q1, builder: b1)
   let =b3 = serializeSigQuad(q: sigs.q2, builder: b2)
   let =b4 = serializeSigQuad(q: sigs.q3, builder: b3)
-  return textBuilder.finish(builder: serializeNominals(nominals: vector.toList(of: sigs.nominals), builder: b4))
+  return builtText(builder: serializeNominals(nominals: vector.toList(of: sigs.nominals), builder: b4))
 }
 
 function serializeNominals(nominals: List<NamedValue<List<ConstructorLayout>>>, builder: =Builder): =Builder {
@@ -997,15 +1005,18 @@ function abiCode(abi: NativeCallAbi): String {
   }
 }
 
-function abiFromCode(code: String): NativeCallAbi {
+/// Cached module signatures that this compiler did not write.
+export type SignatureError = SignatureError(message: String)
+
+function abiFromCode(code: String): Result<NativeCallAbi, SignatureError> {
   return match code {
-    "B" => BorrowedCall,
-    "C" => OwningConstructorCall,
-    "O" => OwningSourceCall(result: TaggedWord),
-    "Oi" => OwningSourceCall(result: IntWord),
-    "Ob" => OwningSourceCall(result: BoolWord),
-    "Of" => OwningSourceCall(result: FloatWord),
-    _ => panic("invalid native signature kind: " + code),
+    "B" => Ok(BorrowedCall),
+    "C" => Ok(OwningConstructorCall),
+    "O" => Ok(OwningSourceCall(result: TaggedWord)),
+    "Oi" => Ok(OwningSourceCall(result: IntWord)),
+    "Ob" => Ok(OwningSourceCall(result: BoolWord)),
+    "Of" => Ok(OwningSourceCall(result: FloatWord)),
+    _ => Err(SignatureError(message: "invalid native signature kind: " + code)),
   }
 }
 
@@ -1019,16 +1030,16 @@ function typeCode(ty: DeclaredType): String {
   }
 }
 
-function typeFromCode(code: String): DeclaredType {
+function typeFromCode(code: String): Result<DeclaredType, SignatureError> {
   return match code {
-    "i" => DeclaredInt,
-    "b" => DeclaredBool,
-    "f" => DeclaredFloat,
-    "-" => DeclaredOther,
+    "i" => Ok(DeclaredInt),
+    "b" => Ok(DeclaredBool),
+    "f" => Ok(DeclaredFloat),
+    "-" => Ok(DeclaredOther),
     _ => if (util.startsWith(s: code, prefix: nominalKeyPrefix) == Yes) {
-      produce DeclaredNominal(key: code)
+      produce Ok(DeclaredNominal(key: code))
     } else {
-      produce panic("invalid native signature type: " + code)
+      produce Err(SignatureError(message: "invalid native signature type: " + code))
     },
   }
 }
@@ -1135,7 +1146,7 @@ function buildModuleDeclares(sigs: SigTable, decls: List<Decl>, prefix: String):
   let =b3 = declaresFromSigQuad(q: sigs.q2, prefixWithUnderscore: p, builder: b2)
   let =b4 = declaresFromSigQuad(q: sigs.q3, prefixWithUnderscore: p, builder: b3)
   let =b5 = declaresForTypeCtors(decls: decls, prefix: prefix, builder: b4)
-  return textBuilder.finish(builder: b5)
+  return builtText(builder: b5)
 }
 
 function mergeSigList(xs: List<FnSig>, target: SigTable): SigTable {
@@ -1200,39 +1211,80 @@ function splitAscii(text: String, separator: String): List<String> {
   return splitAsciiBytes(buf: b, sepByte: bytes.fromUtf8(of: separator), from: 0, total: bytes.length(of: b), acc: [])
 }
 
-function parseSlots(csv: String): List<TypedSlot> {
-  return list.map(over: splitAscii(text: csv, separator: ","), transform: (item: String) => match splitAscii(text: item, separator: ":") {
-    [name, code] => TypedSlot(name: name, ty: typeFromCode(code: code)),
-    _ => panic("invalid cached native parameter: " + item),
-  })
+function parseSlots(csv: String): Result<List<TypedSlot>, SignatureError> {
+  return parseEach(items: splitAscii(text: csv, separator: ","), parse: parseSlot, acc: [])
 }
 
-function parseLayouts(text: String): List<ConstructorLayout> {
-  return list.map(over: splitAscii(text: text, separator: ";"), transform: (item: String) => match splitAscii(text: item, separator: "=") {
-    [name, fields] => ConstructorLayout(name: name, fields: parseSlots(csv: fields)),
-    _ => panic("invalid cached native constructor: " + item),
-  })
+function parseSlot(item: String): Result<TypedSlot, SignatureError> {
+  return match splitAscii(text: item, separator: ":") {
+    [name, code] => match typeFromCode(code: code) {
+      Err(error) => Err(error),
+      Ok(ty) => Ok(TypedSlot(name: name, ty: ty)),
+    },
+    _ => Err(SignatureError(message: "invalid cached native parameter: " + item)),
+  }
 }
 
-function parseSigsLines(lines: List<String>, sigs: SigTable): SigTable {
+function parseEach<T>(items: List<String>, parse: (item: String) => Result<T, SignatureError>, acc: List<T>): Result<List<T>, SignatureError> {
+  return match items {
+    [] => Ok(list.reverse(of: acc)),
+    [item, ...rest] => match parse(item: item) {
+      Err(error) => Err(error),
+      Ok(value) => parseEach(items: rest, parse: parse, acc: list.prepend(item: value, onto: acc)),
+    },
+  }
+}
+
+function parseLayouts(text: String): Result<List<ConstructorLayout>, SignatureError> {
+  return parseEach(items: splitAscii(text: text, separator: ";"), parse: parseLayout, acc: [])
+}
+
+function parseLayout(item: String): Result<ConstructorLayout, SignatureError> {
+  return match splitAscii(text: item, separator: "=") {
+    [name, fields] => match parseSlots(csv: fields) {
+      Err(error) => Err(error),
+      Ok(slots) => Ok(ConstructorLayout(name: name, fields: slots)),
+    },
+    _ => Err(SignatureError(message: "invalid cached native constructor: " + item)),
+  }
+}
+
+function parseSigsLines(lines: List<String>, sigs: SigTable): Result<SigTable, SignatureError> {
   return match lines {
-    [] => sigs,
+    [] => Ok(sigs),
     [line, ...rest] => if (line == "") {
       produce parseSigsLines(lines: rest, sigs: sigs)
     } else {
       let lb = bytes.fromUtf8(of: line)
       let parts = splitAsciiBytes(buf: lb, sepByte: bytes.fromUtf8(of: "\t"), from: 0, total: bytes.length(of: lb), acc: [])
       let next = match parts {
-        ["V", mangled, _, ty] => sigTableInsertIfAbsent(sigs: sigs, binding: ModuleValue(mangled: mangled, ty: typeFromCode(code: ty))),
-        ["T", key, constructors, _] => sigTableInsertNominal(sigs: sigs, nominal: NamedValue(name: key, value: parseLayouts(text: constructors))),
-        [abi, mangled, pCsv, result] => sigTableInsertIfAbsent(sigs: sigs, binding: FnSig(
-          mangled: mangled, params: parseSlots(csv: pCsv), abi: abiFromCode(code: abi), result: typeFromCode(code: result),
-        )),
-        _ => panic("invalid cached native signature: " + line),
+        ["V", mangled, _, code] => match typeFromCode(code: code) {
+          Err(error) => Err(error),
+          Ok(ty) => Ok(sigTableInsertIfAbsent(sigs: sigs, binding: ModuleValue(mangled: mangled, ty: ty))),
+        },
+        ["T", key, constructors, _] => match parseLayouts(text: constructors) {
+          Err(error) => Err(error),
+          Ok(layouts) => Ok(sigTableInsertNominal(sigs: sigs, nominal: NamedValue(name: key, value: layouts))),
+        },
+        [abi, mangled, pCsv, result] => match parseFunctionSig(mangled: mangled, params: pCsv, abi: abi, result: result) {
+          Err(error) => Err(error),
+          Ok(signature) => Ok(sigTableInsertIfAbsent(sigs: sigs, binding: signature)),
+        },
+        _ => Err(SignatureError(message: "invalid cached native signature: " + line)),
       }
-      produce parseSigsLines(lines: rest, sigs: next)
+      produce match next {
+        Err(error) => Err(error),
+        Ok(table) => parseSigsLines(lines: rest, sigs: table),
+      }
     },
   }
+}
+
+function parseFunctionSig(mangled: String, params: String, abi: String, result: String): Result<FnSig, SignatureError> {
+  let slots = try parseSlots(csv: params)
+  let call = try abiFromCode(code: abi)
+  let resultType = try typeFromCode(code: result)
+  return Ok(FnSig(mangled: mangled, params: slots, abi: call, result: resultType))
 }
 
 export function extractSigsFromMeta(meta: String): String {
@@ -1262,13 +1314,16 @@ export function extractDeclaresFromMeta(meta: String): String {
   }
 }
 
-function parseCachedSigsAll(texts: List<String>, sigs: SigTable): SigTable {
+function parseCachedSigsAll(texts: List<String>, sigs: SigTable): Result<SigTable, SignatureError> {
   return match texts {
-    [] => sigs,
+    [] => Ok(sigs),
     [text, ...rest] => {
       let b = bytes.fromUtf8(of: text)
       let lines = splitAsciiBytes(buf: b, sepByte: bytes.fromUtf8(of: "\n"), from: 0, total: bytes.length(of: b), acc: [])
-      produce parseCachedSigsAll(texts: rest, sigs: parseSigsLines(lines: lines, sigs: sigs))
+      produce match parseSigsLines(lines: lines, sigs: sigs) {
+        Err(error) => Err(error),
+        Ok(table) => parseCachedSigsAll(texts: rest, sigs: table),
+      }
     },
   }
 }
@@ -1350,11 +1405,11 @@ export function prepareModularMissedModules(
   missedMods: List<LoadedModule>,
   allMods: List<LoadedModule>,
   cachedSigsTexts: List<String>,
-): ModularBuildPlan {
-  let baseSigs = parseCachedSigsAll(texts: cachedSigsTexts, sigs: emptySigTable())
+): Result<ModularBuildPlan, SignatureError> {
+  let baseSigs = try parseCachedSigsAll(texts: cachedSigsTexts, sigs: emptySigTable())
   let count = match list.length(of: missedMods) { Ok(v) => v, Err(_) => 0 }
   if (count == 0) {
-    return ModularBuildPlan(units: [], globalSigs: baseSigs)
+    return Ok(ModularBuildPlan(units: [], globalSigs: baseSigs))
   }
   let processors = match emitAvailableProcessors(unused: 0) { Err(_) => 1, Ok(p) => p }
   let lowerJobsReversed = buildUnfilteredLowerJobs(mods: missedMods, allMods: allMods, acc: [])
@@ -1376,7 +1431,7 @@ export function prepareModularMissedModules(
     loweredDecls: [],
     acc: [],
   )
-  return prepareModularUnitsGo(items: loweredItems, globalSigs: baseSigs, acc: [])
+  return Ok(prepareModularUnitsGo(items: loweredItems, globalSigs: baseSigs, acc: []))
 }
 
 export function emitPreparedModularUnitIr(
@@ -1430,7 +1485,7 @@ export function emitPreparedModularUnitIr(
   }
   let EmitSt(=codeBuilder, finalMeta) = st3
   let strsText = emitStrConsts(strs: finalMeta.strs)
-  let codeText = textBuilder.finish(builder: codeBuilder)
+  let codeText = builtText(builder: codeBuilder)
   let =out0 = textBuilder.create(maximumBytes: 9007199254740990, firstAllocationBytes: 32768)
   let =out1 = appendBuilder(builder: out0, text: preamble)
   let =out2 = appendBuilder(builder: out1, text: "\n")
@@ -1441,7 +1496,7 @@ export function emitPreparedModularUnitIr(
   let =out7 = appendBuilder(builder: out6, text: codeText)
   let =out8 = appendBuilder(builder: out7, text: "\n")
   let =out9 = appendBuilder(builder: out8, text: finalMeta.pendingFns)
-  return textBuilder.finish(builder: out9)
+  return builtText(builder: out9)
 }
 
 function moduleSourceGraphDigest(mods: List<LoadedModule>): String {
@@ -1508,7 +1563,7 @@ let EmitMeta(_, internedStrings, selectedMain, _, _, _, _, _, _, deferredFunctio
     startupPrefix: startupPrefix,
     initializers: emitModuleInitializers(mods: mods),
   )
-  let code = textBuilder.finish(builder: codeBuilder)
+  let code = builtText(builder: codeBuilder)
   let codeLen = string.utf8ByteLength(of: code)
   let =out0 = textBuilder.create(
     maximumBytes: 9007199254740990,
@@ -1596,7 +1651,11 @@ let EmitMeta(_, internedStrings, selectedMain, _, _, _, _, _, _, deferredFunctio
   let =out8 = appendBuilder(builder: out7, text: coreAliases)
   let =out9 = appendBuilder(builder: out8, text: "\n")
   let =out10 = appendBuilder(builder: out9, text: boot)
-  return textBuilder.finish(builder: out10)
+  let program = builtText(builder: out10)
+  return match defect.reasonIn(output: program) {
+    None => program,
+    Some(reason) => "; ERROR: internal compiler error: " + reason,
+  }
 }
 
 /// Generate the focused C translation unit for `extern ... for posix`
@@ -2289,8 +2348,10 @@ function emitVectorKernelRuntime(seed: Int): String {
 function emitDictKernelRuntime(prefix: String): String {
   return "UnoVal " + prefix + "_Dict(UnoVal);\n"
     + "UnoVal " + prefix + "_Entry(UnoVal, UnoVal);\n"
+    + "UnoVal " + prefix + "_DuplicateKey_get(void);\n"
     + "#define uno_dict_construct " + prefix + "_Dict\n"
     + "#define uno_dict_construct_entry " + prefix + "_Entry\n"
+    + "#define uno_dict_construct_duplicate_key " + prefix + "_DuplicateKey_get\n"
     + "/* uno:dict is `Dict(entries: List<Entry<K, V>>)`. A lookup walks the list as it\n"
     + " * is stored, so a chain of appended entries is never flattened just to search it.\n"
     + " * New values go through the module's own constructors. */\n"
@@ -2339,7 +2400,7 @@ function emitDictKernelRuntime(prefix: String): String {
     + "UnoVal uno_arc_list_drop(UnoVal, int64_t);\n"
     + "void uno_panic_val(UnoVal) __attribute__((noreturn));\n"
     + "\n"
-    + "/* Fail exactly as `panic(message)` in the module's source does. */\n"
+    + "/* Trap with a message: a kernel invariant does not hold. */\n"
     + "static __attribute__((noreturn)) void uno_kernel_panic(const char *message) {\n"
     + "  uno_panic_val(uno_v_str(message, (int64_t)strlen(message)));\n"
     + "}\n"
@@ -2525,21 +2586,31 @@ function emitDictKernelRuntime(prefix: String): String {
     + "  return true;\n"
     + "}\n"
     + "\n"
-    + "UnoVal uno_dict_from(UnoVal entries) {\n"
+    + "/* `Ok(dict)`, handing over the reference to `dict`. */\n"
+    + "static UnoVal uno_dict_ok(UnoVal dict) {\n"
+    + "  UnoVal result = uno_v_ok(dict);\n"
+    + "  uno_arc_release(dict);\n"
+    + "  return result;\n"
+    + "}\n"
+    + "\n"
+    + "UnoVal uno_dict_from_checked(UnoVal entries) {\n"
     + "  int64_t length = uno_arc_list_length(entries);\n"
     + "  const UnoVal *items = uno_arc_list_materialize(entries);\n"
     + "  UnoDictIndex index = { .slots = NULL, .mask = 0 };\n"
     + "  bool constructed = true;\n"
     + "  for (int64_t at = 0; at < length; at += 1) {\n"
-    + "    if (!uno_dict_admit(&index, items, at, uno_dict_entry_key(items[at]))) uno_kernel_panic(\"dict.from: duplicate key\");\n"
+    + "    if (!uno_dict_admit(&index, items, at, uno_dict_entry_key(items[at]))) {\n"
+    + "      free(index.slots);\n"
+    + "      return uno_v_err(uno_dict_construct_duplicate_key());\n"
+    + "    }\n"
     + "    constructed = constructed && uno_dict_is_constructed(items[at], 2);\n"
     + "  }\n"
     + "  free(index.slots);\n"
     + "  if (constructed) {\n"
     + "    const UnoListLayout *node = (const UnoListLayout *)(uintptr_t)entries.payload;\n"
     + "    /* Share a plain array; copy a chain or a view so that it can be freed. */\n"
-    + "    if (node->node_kind == 0 && node->length == length) return uno_dict_construct(entries);\n"
-    + "    return uno_dict_owning(uno_arc_list_array(items, length));\n"
+    + "    if (node->node_kind == 0 && node->length == length) return uno_dict_ok(uno_dict_construct(entries));\n"
+    + "    return uno_dict_ok(uno_dict_owning(uno_arc_list_array(items, length)));\n"
     + "  }\n"
     + "  UnoVal *next = (UnoVal *)uno_kernel_alloc((size_t)length * sizeof(UnoVal));\n"
     + "  for (int64_t at = 0; at < length; at += 1) {\n"
@@ -2549,7 +2620,7 @@ function emitDictKernelRuntime(prefix: String): String {
     + "  UnoVal list = uno_arc_list_array(next, length);\n"
     + "  for (int64_t at = 0; at < length; at += 1) uno_arc_release(next[at]);\n"
     + "  free(next);\n"
-    + "  return uno_dict_owning(list);\n"
+    + "  return uno_dict_ok(uno_dict_owning(list));\n"
     + "}\n"
     + "\n"
     + "UnoVal uno_dict_lookup(UnoVal dict, UnoVal key) {\n"
@@ -3554,7 +3625,7 @@ let jsonKernelWriter: String = ""
     + "  int64_t limit = uno_as_int(room);\n"
     + "  int64_t spare;\n"
     + "  if (__builtin_sub_overflow(limit, uno_string_len(string), &spare) || __builtin_sub_overflow(spare, 2, &spare)) {\n"
-    + "    uno_kernel_panic(\"JSON integer overflow\");\n"
+    + "    return uno_word_none;\n"
     + "  }\n"
     + "  if (spare < 0) return uno_word_none;\n"
     + "  UnoJsonText text;\n"
@@ -7172,7 +7243,7 @@ function escapeCStringRest(value: String, at: Int, end: Int, output: String): St
   if (at == end) {
     return output
   }
-  let next = match at + 1 { Ok(found) => found, Err(_) => panic("C literal offset overflow") }
+  let next = match at + 1 { Ok(found) => found, Err(_) => at }
   let character = string.slice(of: value, from: at, to: next)
   let escaped = match character {
     "\\" => "\\\\",
@@ -9887,7 +9958,7 @@ function runtimePublicArcDefinitions(seed: Int): String {
       + "  call void @abort()\n"
       + "  unreachable\n}\n\n"
     )
-    return textBuilder.finish(builder: builder8)
+    return builtText(builder: builder8)
   }
 }
 
@@ -12831,7 +12902,7 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
     )
-    return textBuilder.finish(builder: builder20)
+    return builtText(builder: builder20)
   }
 }
 
@@ -13167,7 +13238,7 @@ function emitStrConsts(strs: StrTable): String {
   let =b3 = emitStrQuad(q: strs.q2, builder: b2)
   let =b4 = emitStrQuad(q: strs.q3, builder: b3)
   let =b5 = emitStrMerged(chunks: strs.merged, builder: b4)
-  return textBuilder.finish(builder: b5)
+  return builtText(builder: b5)
 }
 
 function emitStrQuad(q: StrQuad, builder: =Builder): =Builder {
@@ -13353,11 +13424,11 @@ function internStr(st: =EmitSt, s: String): =EmitSt {
     let nextId = strs.nextId
     let limit = strs.limit
     if (!(nextId < limit)) {
-      return panic("LLVM declaration string range exhausted")
+      return EmitSt(code: appendBuilder(builder: code, text: defect.mark(reason: "a declaration has more string literals than its identifier range")), meta: meta)
     }
     let afterId = match nextId + 1 {
       Ok(value) => value,
-      Err(_) => panic("LLVM string identifier overflow"),
+      Err(_) => nextId,
     }
     let newMax = if (nextId > strs.maxId) { produce nextId } else { produce strs.maxId }
     let entry = InternedString(text: s, id: nextId, limit: limit)
@@ -13832,7 +13903,7 @@ function usesBefore(e: Expr, after: Uses): Uses {
               } else {
                 produce list.prepend(item: arity, onto: called.arities)
               },
-              Err(_) => panic("native constructor arity overflow"),
+              Err(_) => called.arities,
             },
             hostBorrows: called.hostBorrows,
           ),
@@ -13851,7 +13922,7 @@ function usesBefore(e: Expr, after: Uses): Uses {
     | EField(base: inner, name: _, span: _)
     | EOptionalField(base: inner, name: _, span: _)
     | ETry(inner: inner, span: _) | EAwait(inner: inner, span: _) | EReturn(inner: inner, span: _)
-    | EProduce(inner: inner, span: _) | EPanic(inner: inner, span: _) | EInspect(inner: inner, span: _) => usesBefore(e: inner, after: after),
+    | EProduce(inner: inner, span: _) | EInspect(inner: inner, span: _) => usesBefore(e: inner, after: after),
     EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
       usesBefore(e: cond, after: usesBeforeBlock(items: thenItems, after: usesBeforeBlock(items: elseItems, after: after))),
     ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) =>
@@ -13898,7 +13969,7 @@ function endPendingReads(before: List<Local>, st: =EmitSt): =EmitSt {
 
 function withoutNewestPendingReads(locals: List<Local>): List<Local> {
   return match locals {
-    [] => panic("native emission lost its pending reads"),
+    [] => [],
     [PendingReads(names: _), ...rest] => rest,
     [local, ...rest] => list.prepend(item: local, onto: withoutNewestPendingReads(locals: rest)),
   }
@@ -13965,13 +14036,13 @@ function spelledTypeIndex(value: String, at: Int, index: Int): Int {
     return index
   }
   return match at + 1 {
-    Err(_) => panic("native register name overflow"),
+    Err(_) => index,
     Ok(next) => match index * 10 {
-      Err(_) => panic("native type index overflow"),
+      Err(_) => index,
       Ok(shifted) => match shifted + string.firstUtf8Byte(of: digit) {
-        Err(_) => panic("native type index overflow"),
+        Err(_) => index,
         Ok(encoded) => match encoded - 48 {
-          Err(_) => panic("native type index overflow"),
+          Err(_) => index,
           Ok(value2) => spelledTypeIndex(value: value, at: next, index: value2),
         },
       },
@@ -14083,7 +14154,8 @@ function nominalConstructors(value: String, sigs: SigTable): Option<List<Constru
   return match valueScalar(value: value) {
     StaticNominal(index: index) => match vector.get(of: sigs.nominals, at: index) {
       Some(nominal) => Some(nominal.value),
-      None => panic("native value has an unregistered type: " + value),
+      // Without a registered layout the value keeps its general tagged form.
+      None => None,
     },
     _ => None,
   }
@@ -14121,7 +14193,7 @@ function staticFieldIn(fields: List<TypedSlot>, name: String, index: Int, sigs: 
     } else {
       produce staticFieldIn(
         fields: rest, name: name,
-        index: match index + 1 { Ok(next) => next, Err(_) => panic("native constructor field index overflow") },
+        index: match index + 1 { Ok(next) => next, Err(_) => index },
         sigs: sigs,
       )
     },
@@ -14134,7 +14206,7 @@ function slotScalarAt(fields: Option<List<TypedSlot>>, index: Int, sigs: SigTabl
     None => UnknownValue,
     Some(slots) => match itemAt(items: slots, index: index) {
       Some(slot) => staticType(declared: slot.ty, sigs: sigs),
-      None => panic("resolved constructor field is outside its declared layout"),
+      None => UnknownValue,
     },
   }
 }
@@ -14387,20 +14459,16 @@ function appendBuilder(builder: =Builder, text: String): =Builder {
     to: string.utf8ByteLength(of: text),
   ) {
     Appended(=next) => next,
-    LimitExceeded(=full) => {
-      textBuilder.discard(builder: full)
-      produce panic("compiler text builder overflow")
-    },
+    // Unreachable: the builder's limit is the largest Int.
+    LimitExceeded(=full) => full,
   }
 }
 
 function insertBuilder(builder: =Builder, at: Int, text: String): =Builder {
   return match textBuilder.insert(builder: builder, at: at, text: text) {
     Appended(=next) => next,
-    LimitExceeded(=full) => {
-      textBuilder.discard(builder: full)
-      produce panic("compiler text builder overflow")
-    },
+    // Unreachable: the builder's limit is the largest Int.
+    LimitExceeded(=full) => full,
   }
 }
 
@@ -14696,7 +14764,6 @@ function collectExprNames(e: Expr, known: NameSet, set: NameSet): NameSet {
     EAwait(inner: inner, span: _) => collectExprNames(e: inner, known: known, set: set),
     EReturn(inner: inner, span: _) => collectExprNames(e: inner, known: known, set: set),
     EProduce(inner: inner, span: _) => collectExprNames(e: inner, known: known, set: set),
-    EPanic(inner: inner, span: _) => collectExprNames(e: inner, known: known, set: set),
     EInspect(inner: inner, span: _) => collectExprNames(e: inner, known: known, set: set),
     ETemplate(tag: tag, head: _, interpolations: interpolations, span: _) => {
       let s1 = match tag {
@@ -15147,7 +15214,7 @@ function appendDeclJobsReversed(
     [decl, ...rest] => {
       let stringTo = match nextStringId + 1000000 {
         Ok(value) => value,
-        Err(_) => panic("LLVM declaration string range overflow"),
+        Err(_) => nextStringId,
       }
       produce appendDeclJobsReversed(
         decls: rest,
@@ -15345,11 +15412,10 @@ function emitAllMods(
     Ok(outcomesReversed) => {
       let outcomeCount = match list.length(of: outcomesReversed) {
         Ok(value) => value,
-        Err(_) => panic("LLVM emission outcome count overflow"),
+        Err(_) => 0,
       }
       if (outcomeCount != declCount) {
-        textBuilder.discard(builder: prepCode)
-        produce panic("LLVM emission worker returned an incomplete batch")
+        produce EmitSt(code: appendBuilder(builder: prepCode, text: defect.mark(reason: "an emission worker returned an incomplete batch")), meta: prepMeta)
       } else {
         let =selectedState = EmitSt(code: prepCode, meta: prepMeta)
         produce appendDeclEmitOutcomes(
@@ -15606,7 +15672,7 @@ function emitCtors(ctors: List<Ctor>, layouts: List<ConstructorLayout>, result: 
   return match ctors {
     [] => st,
     [c, ...rest] => match layouts {
-      [] => panic("native constructor lost its layout"),
+      [] => appendCode(st: st, line: defect.mark(reason: "a constructor has no layout")),
       [layout, ...later] => emitCtors(
         ctors: rest,
         layouts: later,
@@ -15802,7 +15868,7 @@ function shapeStores(n: Int, i: Int, acc: String): String {
   let index = util.intToString(n: i)
   return shapeStores(
     n: n,
-    i: match i + 1 { Ok(next) => next, Err(_) => panic("native constructor field index overflow") },
+    i: match i + 1 { Ok(next) => next, Err(_) => i },
     acc: acc + "  %vp" + index + " = getelementptr [" + util.intToString(n: n) + " x %UnoVal], ptr %vals, i64 0, i64 " + index + "\n"
       + "  store %UnoVal %a" + index + ", ptr %vp" + index + ", align 8\n",
   )
@@ -15862,7 +15928,7 @@ function emitDeclsAdaptive(
 ): =EmitSt {
   let count = match list.length(of: decls) {
     Ok(value) => value,
-    Err(_) => panic("LLVM declaration emission count overflow"),
+    Err(_) => 0,
   }
   let =selected = selectModuleMainBeforeEmission(
     decls: decls,
@@ -15935,11 +16001,10 @@ function emitDeclsAdaptive(
           Ok(outcomes) => {
             let outcomeCount = match list.length(of: outcomes) {
               Ok(value) => value,
-              Err(_) => panic("LLVM emission outcome count overflow"),
+              Err(_) => 0,
             }
             if (outcomeCount != count) {
-              textBuilder.discard(builder: selectedCode)
-              produce panic("LLVM emission worker returned an incomplete batch")
+              produce EmitSt(code: appendBuilder(builder: selectedCode, text: defect.mark(reason: "an emission worker returned an incomplete batch")), meta: selectedMeta)
             } else {
               let =selectedState = EmitSt(code: selectedCode, meta: selectedMeta)
               produce appendDeclEmitOutcomes(
@@ -15987,7 +16052,7 @@ function nextDeclStringRange(strs: StrTable): Int {
   let base = if (strs.maxId > strs.nextId) { produce strs.maxId } else { produce strs.nextId }
   return match base + 1000000 {
     Ok(value) => value,
-    Err(_) => panic("LLVM declaration string range overflow"),
+    Err(_) => base,
   }
 }
 
@@ -16032,7 +16097,7 @@ function buildDeclEmitJobs(
     [decl, ...rest] => {
       let stringTo = match nextStringId + 1000000 {
         Ok(value) => value,
-        Err(_) => panic("LLVM declaration string range overflow"),
+        Err(_) => nextStringId,
       }
       let DeclEmitJobs(restJobs, finalStringId) = buildDeclEmitJobs(
         decls: rest,
@@ -16073,7 +16138,7 @@ function emitDeclJob(job: DeclEmitJob): DeclEmitOutcome {
     selectedMain, stringFrom, stringTo,
   ) = job
   if (!(stringFrom < stringTo)) {
-    return panic("invalid LLVM declaration string range")
+    return DeclEmitted(code: defect.mark(reason: "a declaration has an empty string identifier range"), strings: [], pendingFunctions: "")
   }
   let =initial = packState(
     code: textBuilder.create(
@@ -16103,7 +16168,7 @@ function emitDeclJob(job: DeclEmitJob): DeclEmitOutcome {
   )
   let EmitSt(=code, meta) = emitted
   return DeclEmitted(
-    code: textBuilder.finish(builder: code),
+    code: builtText(builder: code),
     strings: declJobStrings(strs: meta.strs),
     pendingFunctions: meta.pendingFns,
   )
@@ -16172,7 +16237,7 @@ function appendDeclEmitOutcomesGo(
         entryAllocas: meta.entryAllocas,
         fnDone: meta.fnDone,
         sigs: meta.sigs,
-        pendingFns: textBuilder.finish(builder: pendingBuilder),
+        pendingFns: builtText(builder: pendingBuilder),
         slotScalars: meta.slotScalars,
       )
     },
@@ -16245,7 +16310,7 @@ function emitDecl(
       let scope = withTypeParameters(generics: generics, aliases: aliases)
       let entry = match nativeCallTransfer(signature: lookupSignature(sigs: viewedMeta.sigs, mangled: mangled)) {
         OwnedInvocation(entry) => entry,
-        _ => panic("native function has no source signature: " + mangled),
+        _ => SourceEntry(symbol: defect.mark(reason: "function `" + mangled + "` has no source signature"), parameters: [], result: TaggedWord),
       }
       let registers = parameterRegisters(params: params, index: 0, reversed: [])
       let wrapper = borrowedFunctionWrapper(
@@ -17033,7 +17098,7 @@ function posixExternSymbol(path: String, foreign: String): String {
     }
   } else if (path == "rt:uno/dict") {
     return match foreign {
-      "from" => "uno_dict_from",
+      "fromChecked" => "uno_dict_from_checked",
       // The runtime already defines `uno_dict_get` for `dict[key]`.
       "get" => "uno_dict_lookup",
       "has" => "uno_dict_has",
@@ -18523,14 +18588,6 @@ function emitExprNode(
     EProduce(inner: inner, span: _) => {
       produce emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st, position: position)
     },
-    EPanic(inner: inner, span: _) => {
-      let LlvmER(=messageSt, messageVal) = emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
-      let =st1 = appendCode(
-        st: messageSt,
-        line: "  call void @uno_panic_val(%UnoVal " + messageVal + ")\n  unreachable\n",
-      )
-      produce LlvmER(st: markFnDone(st: st1), val: "%zero_val")
-    },
     EInspect(inner: inner, span: _) => {
       let LlvmER(=valueSt, valueVal) = emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
       let EmitSt(=st1Code, st1Meta) = valueSt
@@ -18856,7 +18913,7 @@ function emitLambda(
 ): =LlvmER {
   let arity = match list.length(of: params) {
     Ok(v) => v,
-    Err(_) => panic("native lambda arity overflow"),
+    Err(_) => 0,
   }
 
     let EmitSt(=parentCode, parentMeta) = st
@@ -18922,7 +18979,7 @@ function emitLambda(
     let =flushed = flushEntryAllocas(st: closed)
     let EmitSt(=finishedLambdaCode, finishedMeta) = flushed
     let EmitMeta(finishedTmp, finishedStrs, _, _, _, _, _, _, _, childPendingFns, _) = finishedMeta
-    let lambdaText = textBuilder.finish(builder: finishedLambdaCode)
+    let lambdaText = builtText(builder: finishedLambdaCode)
     // Parent keeps original code; lambda body goes to pendingFns.
     let =stP = packState(
       code: parentCode,
@@ -19015,7 +19072,8 @@ function patternBinds(p: Pattern, acc: List<String>): List<String> {
     PLitStr(value: _) => acc,
     PLitBool(value: _) => acc,
     PLitVoid => acc,
-    PCtor(name: name, args: _) => panic("unresolved constructor pattern reached native capture analysis: " + name),
+    // Emitting the pattern itself reports it as unresolved.
+    PCtor(name: _, args: _) => acc,
     PResolvedCtor(resolved: resolved) => resolvedPatternBinds(fields: ast.resolvedConstructorFields(resolved: resolved), acc: acc),
     PList(items: items, rest: rest) => {
       let acc1 = patternBindsList(ps: items, acc: acc)
@@ -19160,7 +19218,7 @@ function emitApply(fnVal: String, args: List<String>, st: =EmitSt, position: Exp
   return if (isTail) {
     produce emitTailApply(fnVal: fnVal, args: args, st: rebuilt)
   } else {
-      let arity = match list.length(of: args) { Ok(value) => value, Err(_) => panic("native closure arity overflow") }
+      let arity = match list.length(of: args) { Ok(value) => value, Err(_) => 0 }
       let EmitSt(=callCode, callMeta) = rebuilt
       let entry = reservedTemp(meta: callMeta, offset: 0)
       let codePointer = reservedTemp(meta: callMeta, offset: 1)
@@ -20610,7 +20668,7 @@ function emitCheckedArithmetic(
 ): =ScalarOutcome {
   let rt = match binRt(op: op) {
     Some(name) => name,
-    None => panic("checked arith missing runtime fallback"),
+    None => defect.mark(reason: "checked arithmetic operator has no runtime function"),
   }
   let EmitSt(=code, meta) = st
   let outerLocals = meta.locals
@@ -20623,8 +20681,8 @@ function emitCheckedArithmetic(
     return ScalarOutcome(st: setLocalsWithoutRelease(st: EmitSt(code: st0Code, meta: st0Meta), locals: outerLocals), succeeded: "false", payload: "%zero_val", failureIr: "", failure: "%zero_val")
   }
   let inputRegisters = callRegisters(args: args)
-  let leftVal = match inputRegisters { [value, _] => value, _ => panic("native checked arithmetic arity") }
-  let rightVal = match inputRegisters { [_, value] => value, _ => panic("native checked arithmetic arity") }
+  let leftVal = match inputRegisters { [value, _] => value, _ => defect.mark(reason: "checked arithmetic needs two operands") }
+  let rightVal = match inputRegisters { [_, value] => value, _ => defect.mark(reason: "checked arithmetic needs two operands") }
   if (valueScalar(value: leftVal) == StaticInt && valueScalar(value: rightVal) == StaticInt) {
     let ScalarOutcome(=arithmeticSt, succeeded, payload, failureIr, failure) = emitStaticIntArithmetic(
       op: op, left: leftVal, right: rightVal, needError: needError, st: EmitSt(code: st0Code, meta: st0Meta),
@@ -20928,7 +20986,7 @@ function emitByteRead(args: List<LabeledValue<Expr>>, needError: Pred, prefix: S
         produce emitCallArguments(args: [atArg], later: usesOf(items: [dataArg.value]), prefix: prefix, aliases: aliases, st: loaded,
           acc: [EmittedCallArgument(argument: dataArg, register: data)])
       },
-      _ => panic("native byte read arity"),
+      _ => emitCallArguments(args: args, later: noUses(), prefix: prefix, aliases: aliases, st: EmitSt(code: code, meta: meta), acc: []),
     },
     None => emitCallArguments(args: args, later: noUses(), prefix: prefix, aliases: aliases, st: EmitSt(code: code, meta: meta), acc: []),
   }
@@ -20939,8 +20997,8 @@ function emitByteRead(args: List<LabeledValue<Expr>>, needError: Pred, prefix: S
   }
   let labels = ["of", "at"]
   let ordered = orderLabeledGo(args: effectiveCallArguments(args: evaluated, proto: labels), proto: labels, acc: [], used: [])
-  let data = match ordered { Some([value, _]) => value, _ => panic("native byte read missing input") }
-  let index = match ordered { Some([_, value]) => value, _ => panic("native byte read missing index") }
+  let data = match ordered { Some([value, _]) => value, _ => defect.mark(reason: "byte read has no input") }
+  let index = match ordered { Some([_, value]) => value, _ => defect.mark(reason: "byte read has no index") }
   let id = util.intToString(n: argMeta.tmp)
   let readL = "byte.read." + id
   let failL = "byte.fail." + id
@@ -21195,6 +21253,10 @@ function emitArms(
 
 type =LlvmCR = LlvmCR(st: =EmitSt, val: String)
 
+function unresolvedPattern(name: String): String {
+  return defect.mark(reason: "constructor pattern `" + name + "` was not resolved before emission")
+}
+
 function emitPatCond(pat: Pattern, scr: String, st: =EmitSt): =LlvmCR {
   return match pat {
     PAlias(pattern: pattern, name: _) => emitPatCond(pat: pattern, scr: scr, st: st),
@@ -21289,7 +21351,7 @@ function emitPatCond(pat: Pattern, scr: String, st: =EmitSt): =LlvmCR {
       )
       produce LlvmCR(st: st5, val: t)
     },
-    PCtor(name: name, args: _) => panic("unresolved constructor pattern reached native codegen: " + name),
+    PCtor(name: name, args: _) => LlvmCR(st: appendCode(st: st, line: unresolvedPattern(name: name)), val: "false"),
     PResolvedCtor(resolved: resolved) => emitConstructorCond(resolved: resolved, scr: scr, st: st),
     PList(items: items, rest: rest) => {
       let n = match list.length(of: items) {
@@ -21361,7 +21423,7 @@ function emitConstructorCond(resolved: ResolvedConstructorPattern, scr: String, 
   let id = strId(strs: strs, s: layout.name)
   let arity = match list.length(of: layout.value) {
     Ok(value) => value,
-    Err(_) => panic("resolved native constructor arity overflow: " + layout.name),
+    Err(_) => 0,
   }
   let EmitSt(=st2Code, st2Meta) = st1a
   let t = reservedTemp(meta: st2Meta, offset: 0)
@@ -21523,7 +21585,7 @@ function emitPatBinds(pat: Pattern, scr: String, st: =EmitSt): =EmitSt {
     PLitStr(value: _) => st,
     PLitBool(value: _) => st,
     PLitVoid => st,
-    PCtor(name: name, args: _) => panic("unresolved constructor pattern reached native bindings: " + name),
+    PCtor(name: name, args: _) => appendCode(st: st, line: unresolvedPattern(name: name)),
     PResolvedCtor(resolved: resolved) => emitCtorBinds(
       fields: ast.resolvedConstructorFields(resolved: resolved),
       constructor: ast.resolvedConstructorLayout(resolved: resolved).name,
@@ -21712,7 +21774,7 @@ function emitOwnedPatBinds(pat: Pattern, scr: String, later: Uses, st: =EmitSt):
       let layout = ast.resolvedConstructorLayout(resolved: resolved)
       let arity = match list.length(of: layout.value) {
         Ok(value) => value,
-        Err(_) => panic("resolved native constructor arity overflow: " + layout.name),
+        Err(_) => 0,
       }
       let isRebuilt = idxUsed(used: later.arities, i: arity) == Yes
       let hasNoFields = arity == 0 || wrapperSemanticTag(name: layout.name) != None
@@ -21833,7 +21895,7 @@ function ownedFields(
     fields: remaining,
     slots: slots,
     sigs: sigs,
-    index: match index + 1 { Ok(next) => next, Err(_) => panic("native constructor field index overflow") },
+    index: match index + 1 { Ok(next) => next, Err(_) => index },
     arity: arity, stem: stem, children: children, scr: scr, movedLabel: movedLabel, copiedLabel: copiedLabel, acc: current,
   )
 }
@@ -21910,7 +21972,7 @@ function parameterRegisters(params: List<Param>, index: Int, reversed: List<Stri
   return match params {
     [] => list.reverse(of: reversed),
     [_, ...rest] => parameterRegisters(params: rest, index: match index + 1 {
-      Ok(value) => value, Err(_) => panic("native function parameter index overflow"),
+      Ok(value) => value, Err(_) => index,
     }, reversed: list.prepend(item: "%arg" + util.intToString(n: index), onto: reversed)),
   }
 }
@@ -22070,7 +22132,7 @@ function tailCallsOther(e: Expr, name: String, isTail: Pred, isRegionTail: Pred)
     | ELetPattern(pat: _, value: inner, span: _)
     | EField(base: inner, name: _, span: _)
     | EOptionalField(base: inner, name: _, span: _)
-    | ETry(inner: inner, span: _) | EPanic(inner: inner, span: _) | EInspect(inner: inner, span: _) => anyTailCallsOther(items: [inner], name: name),
+    | ETry(inner: inner, span: _) | EInspect(inner: inner, span: _) => anyTailCallsOther(items: [inner], name: name),
     EList(items: items, span: _) => anyTailCallsOther(items: items, name: name),
     ERecord(fields: fields, span: _) => anyTailCallsOther(items: list.map(over: fields, transform: (item: NamedValue<Expr>) => item.value), name: name),
     EDict(entries: entries, span: _) => list.fold(over: entries, from: No, with: (accumulated: Pred, item: DictionaryEntry) =>
@@ -22126,13 +22188,16 @@ function untaggedArguments(words: List<NativeWord>, values: List<String>, stem: 
 
 function untaggedOperands(words: List<NativeWord>, values: List<String>, stem: String, index: Int): List<WordOperand> {
   return match words {
-    [] => match values { [] => [], _ => panic("native call passes too many arguments") },
+    [] => match values {
+      [] => [],
+      _ => [WordOperand(ir: defect.mark(reason: "a native call passes too many arguments"), operand: "")],
+    },
     [word, ...laterWords] => match values {
-      [] => panic("native call passes too few arguments"),
+      [] => [WordOperand(ir: defect.mark(reason: "a native call passes too few arguments"), operand: "")],
       [value, ...laterValues] => list.prepend(
         item: untaggedOperand(word: word, value: value, register: stem + ".arg." + util.intToString(n: index)),
         onto: untaggedOperands(words: laterWords, values: laterValues, stem: stem, index: match index + 1 {
-          Ok(next) => next, Err(_) => panic("native argument index overflow"),
+          Ok(next) => next, Err(_) => index,
         }),
       ),
     },
@@ -22143,7 +22208,7 @@ function wordArguments(words: List<NativeWord>, operands: List<String>): String 
   return match words {
     [] => "",
     [word, ...laterWords] => match operands {
-      [] => panic("native entry has more words than operands"),
+      [] => defect.mark(reason: "a native entry has more words than operands"),
       [operand, ...later] => {
         let rest = wordArguments(words: laterWords, operands: later)
         produce wordIr(word: word) + " " + operand + (rest == "" ? "" : ", " + rest)
@@ -22155,7 +22220,7 @@ function wordArguments(words: List<NativeWord>, operands: List<String>): String 
 /// Rebuild a tagged value in `register` from an untagged operand.
 function taggedIr(word: NativeWord, register: String, operand: String): String {
   return match word {
-    TaggedWord => panic("a tagged word needs no tag"),
+    TaggedWord => defect.mark(reason: "a tagged word needs no tag"),
     IntWord => "  " + register + " = insertvalue %UnoVal { i64 1, i64 0 }, i64 " + operand + ", 1\n",
     BoolWord => "  " + register + ".word = zext i1 " + operand + " to i64\n"
       + "  " + register + " = insertvalue %UnoVal { i64 2, i64 0 }, i64 " + register + ".word, 1\n",
@@ -22266,7 +22331,7 @@ function emitConstructorCall(mangled: String, args: List<String>, st: =EmitSt): 
   let EmitSt(=code, meta) = st
   let reserved = reservedTemp(meta: meta, offset: 0)
   let result = viewRegister(scalar: signatureScalar(sigs: meta.sigs, mangled: mangled), register: reserved)
-  let arity = match list.length(of: args) { Ok(value) => value, Err(_) => panic("native constructor arity overflow") }
+  let arity = match list.length(of: args) { Ok(value) => value, Err(_) => 0 }
   let slots = reusableBlockSlots(locals: meta.locals, arity: arity, limit: 4)
   let =prepared = reserveTemps(code: code, meta: meta, count: 1)
   let fields = joinArgs(args: args, acc: "", first: Yes) + ")\n"
@@ -22323,7 +22388,7 @@ function takeReusableBlock(slots: List<String>, stem: String, index: Int, acc: T
       }
       produce takeReusableBlock(
         slots: rest, stem: stem,
-        index: match index + 1 { Ok(value) => value, Err(_) => panic("native reusable block index overflow") },
+        index: match index + 1 { Ok(value) => value, Err(_) => index },
         acc: next,
       )
     },
@@ -22335,7 +22400,8 @@ function nativeCallTransfer(signature: Option<FnSig>): NativeCallTransfer {
     Some(FnSig(mangled, params, OwningSourceCall(result), _)) => OwnedInvocation(entry: sourceEntry(mangled: mangled, params: params, result: result)),
     Some(FnSig(_, _, OwningConstructorCall, _)) => ConstructorInvocation,
     Some(FnSig(_, _, BorrowedCall, _)) | None => BorrowedInvocation,
-    Some(ModuleValue(mangled, _)) | Some(NominalType(mangled, _)) => panic("module value or type reached direct native call: " + mangled),
+    // Neither defines a function under its name, so the call does not link.
+    Some(ModuleValue(_, _)) | Some(NominalType(_, _)) => BorrowedInvocation,
   }
 }
 
@@ -22346,9 +22412,9 @@ function functionReferenceArguments(arity: Int): List<String> {
 function functionArgumentRegisters(remaining: Int, index: Int, reversed: List<String>): List<String> {
   return if (remaining == 0) { produce list.reverse(of: reversed) } else {
     produce functionArgumentRegisters(remaining: match remaining - 1 {
-      Ok(value) => value, Err(_) => panic("native closure arity underflow"),
+      Ok(value) => value, Err(_) => remaining,
     }, index: match index + 1 {
-      Ok(value) => value, Err(_) => panic("native closure argument index overflow"),
+      Ok(value) => value, Err(_) => index,
     }, reversed: list.prepend(item: "%arg" + util.intToString(n: index), onto: reversed))
   }
 }
@@ -22365,7 +22431,7 @@ function releaseValuesIr(values: List<String>): String {
 }
 
 function emitTailApply(fnVal: String, args: List<String>, st: =EmitSt): =LlvmER {
-  let arity = match list.length(of: args) { Ok(value) => value, Err(_) => panic("native closure arity overflow") }
+  let arity = match list.length(of: args) { Ok(value) => value, Err(_) => 0 }
   let EmitSt(=code, meta) = st
   let entry = reservedTemp(meta: meta, offset: 0)
   let owningCode = reservedTemp(meta: meta, offset: 1)

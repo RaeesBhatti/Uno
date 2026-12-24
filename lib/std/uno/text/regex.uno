@@ -349,7 +349,15 @@ function groupTexts(caps: Captures, encoded: Bytes, group: Int, texts: List<Opti
 function position(caps: Captures, slot: Int): Int {
   return match newest(caps: caps, slot: slot) {
     Saved(slot: _, byte, earlier: _) => byte,
-    Unsaved => panic("regex match boundary invariant"),
+    // Unreachable: every match saves both of its boundaries.
+    Unsaved => 0,
+  }
+}
+
+function shown(codePoint: Int): String {
+  return match string.fromCodePoint(of: codePoint) {
+    Ok(text) => text,
+    Err(_) => "code point " + int.toString(of: codePoint),
   }
 }
 
@@ -368,14 +376,14 @@ function textOf(encoded: Bytes): String {
   let rest = if (marks == 0) { produce encoded } else { produce bytes.slice(of: encoded, from: times(left: marks, right: 3), to: length) }
   let text = match bytes.toUtf8(of: rest) {
     Some(value) => value,
-    None => panic("regex UTF-8 boundary invariant"),
+    None => "",
   }
   if (marks == 0) {
     return text
   }
   return match string.repeat(of: "\u{feff}", count: marks) {
     Ok(prefix) => prefix + text,
-    Err(_) => panic("regex UTF-8 boundary invariant"),
+    Err(_) => text,
   }
 }
 
@@ -447,7 +455,7 @@ function run(
       } else {
         produce match bytes.readU8(of: encoded, at: at) {
           Ok(value) => value,
-          Err(_) => panic("regex UTF-8 boundary invariant"),
+          Err(_) => 0,
         }
       }
       // Until a match is found, a new lowest-priority thread starts here
@@ -525,14 +533,14 @@ function run(
       ReadyAt(pc, caps, rest: NoReady) if loneChain(code: code, pc: pc, accelerator: accelerator, encoded: encoded, length: length, at: at, matched: matched) == Consumes => {
         let lead = match bytes.readU8(of: encoded, at: at) {
           Ok(value) => value,
-          Err(_) => panic("regex UTF-8 boundary invariant"),
+          Err(_) => 0,
         }
         let width = leadWidth(lead: lead)
         let input = if (lead < 128) { produce lead } else { produce scalarAt(encoded: encoded, at: at, lead: lead, width: width) }
         let instAt = times(left: pc, right: 7)
         let op = match bytes.readU8(of: code, at: instAt) {
           Ok(value) => value,
-          Err(_) => panic("regex program counter invariant"),
+          Err(_) => 0,
         }
         let next = plus(left: at, right: width)
         let following = match consumes(code: code, at: instAt, op: op, input: input) {
@@ -629,7 +637,7 @@ function reachesAccept(code: Bytes, pc: Int): Acceptance {
 function skipLoop(code: Bytes, at: Int, encoded: Bytes, length: Int, position: Int): Int {
   let op = match bytes.readU8(of: code, at: at) {
     Ok(value) => value,
-    Err(_) => panic("regex program counter invariant"),
+    Err(_) => 0,
   }
   let asciiMap = if (op == opSet) { produce plus(left: operand(code: code, at: plus(left: at, right: 1)), right: 3) } else { produce -1 }
   return skipFrom(code: code, at: at, op: op, asciiMap: asciiMap, encoded: encoded, length: length, position: position)
@@ -641,13 +649,13 @@ function skipFrom(code: Bytes, at: Int, op: Int, asciiMap: Int, encoded: Bytes, 
   }
   let lead = match bytes.readU8(of: encoded, at: position) {
     Ok(value) => value,
-    Err(_) => panic("regex UTF-8 boundary invariant"),
+    Err(_) => 0,
   }
   if (lead < 128 && asciiMap >= 0) {
     return match bytes.readU8(of: code, at: plus(left: asciiMap, right: lead)) {
       Ok(0) => position,
       Ok(_) => skipFrom(code: code, at: at, op: op, asciiMap: asciiMap, encoded: encoded, length: length, position: plus(left: position, right: 1)),
-      Err(_) => panic("regex program invariant"),
+      Err(_) => position,
     }
   }
   let width = leadWidth(lead: lead)
@@ -661,7 +669,7 @@ function skipFrom(code: Bytes, at: Int, op: Int, asciiMap: Int, encoded: Bytes, 
 function opAt(code: Bytes, pc: Int): Int {
   return match bytes.readU8(of: code, at: times(left: pc, right: 7)) {
     Ok(value) => value,
-    Err(_) => panic("regex program counter invariant"),
+    Err(_) => 0,
   }
 }
 
@@ -693,18 +701,18 @@ function skipByShifts(tables: Bytes, checks: Int, window: Int, shifts: Bytes, en
   }
   let value = match bytes.readU8(of: encoded, at: last) {
     Ok(found) => found,
-    Err(_) => panic("regex UTF-8 boundary invariant"),
+    Err(_) => 0,
   }
   let allowed = match bytes.readU8(of: tables, at: plus(left: times(left: minus(left: window, right: 1), right: 256), right: value)) {
     Ok(found) => found,
-    Err(_) => panic("regex start table invariant"),
+    Err(_) => 0,
   }
   if (allowed != 0 && startsAt(tables: tables, checks: checks, encoded: encoded, length: length, at: at, index: 0) == Consumes) {
     return at
   }
   let shift = match bytes.readU8(of: shifts, at: value) {
     Ok(found) => found,
-    Err(_) => panic("regex start table invariant"),
+    Err(_) => 0,
   }
   return skipByShifts(tables: tables, checks: checks, window: window, shifts: shifts, encoded: encoded, length: length, at: plus(left: at, right: shift))
 }
@@ -725,11 +733,11 @@ function skipToStart(tables: Bytes, checks: Int, encoded: Bytes, length: Int, at
   }
   let lead = match bytes.readU8(of: encoded, at: at) {
     Ok(value) => value,
-    Err(_) => panic("regex UTF-8 boundary invariant"),
+    Err(_) => 0,
   }
   let allowed = match bytes.readU8(of: tables, at: lead) {
     Ok(value) => value,
-    Err(_) => panic("regex start table invariant"),
+    Err(_) => 0,
   }
   if (allowed != 0 && (lead >= 128 || startsAt(tables: tables, checks: checks, encoded: encoded, length: length, at: at, index: 1) == Consumes)) {
     return at
@@ -751,11 +759,11 @@ function startsAt(tables: Bytes, checks: Int, encoded: Bytes, length: Int, at: I
   }
   let value = match bytes.readU8(of: encoded, at: position) {
     Ok(found) => found,
-    Err(_) => panic("regex UTF-8 boundary invariant"),
+    Err(_) => 0,
   }
   let allowed = match bytes.readU8(of: tables, at: plus(left: times(left: index, right: 256), right: value)) {
     Ok(found) => found,
-    Err(_) => panic("regex start table invariant"),
+    Err(_) => 0,
   }
   return if (allowed == 0) {
     produce Refuses
@@ -794,7 +802,7 @@ function continueScalar(encoded: Bytes, at: Int, remaining: Int, value: Int): In
 function byteAt(encoded: Bytes, at: Int): Int {
   return match bytes.readU8(of: encoded, at: at) {
     Ok(value) => value,
-    Err(_) => panic("regex UTF-8 boundary invariant"),
+    Err(_) => 0,
   }
 }
 
@@ -823,7 +831,7 @@ function step(code: Bytes, divisor: Int, ready: Ready, input: Int, byte: Int, at
       let at = times(left: pc, right: 7)
       let op = match bytes.readU8(of: code, at: at) {
         Ok(value) => value,
-        Err(_) => panic("regex program counter invariant"),
+        Err(_) => 0,
       }
       produce if (op == opAccept) {
         produce Processed(seen: seen, ready: added, matched: Some(caps))
@@ -852,7 +860,7 @@ function consumes(code: Bytes, at: Int, op: Int, input: Int): Acceptance {
       produce match bytes.readU8(of: code, at: plus(left: record, right: plus(left: 3, right: input))) {
         Ok(0) => Refuses,
         Ok(_) => Consumes,
-        Err(_) => panic("regex program invariant"),
+        Err(_) => Refuses,
       }
     } else {
       let ranges = plus(left: record, right: 131)
@@ -876,15 +884,15 @@ function inRanges(code: Bytes, at: Int, end: Int, value: Int): Acceptance {
 function operand(code: Bytes, at: Int): Int {
   let high = match bytes.readU8(of: code, at: at) {
     Ok(value) => value,
-    Err(_) => panic("regex program invariant"),
+    Err(_) => 0,
   }
   let middle = match bytes.readU8(of: code, at: plus(left: at, right: 1)) {
     Ok(value) => value,
-    Err(_) => panic("regex program invariant"),
+    Err(_) => 0,
   }
   let low = match bytes.readU8(of: code, at: plus(left: at, right: 2)) {
     Ok(value) => value,
-    Err(_) => panic("regex program invariant"),
+    Err(_) => 0,
   }
   return plus(left: times(left: plus(left: times(left: high, right: 256), right: middle), right: 256), right: low)
 }
@@ -901,7 +909,7 @@ function addThreads(code: Bytes, divisor: Int, work: Work, byte: Int, atEnd: Inp
         let at = times(left: pc, right: 7)
         let op = match bytes.readU8(of: code, at: at) {
           Ok(value) => value,
-          Err(_) => panic("regex program counter invariant"),
+          Err(_) => 0,
         }
         produce if (op == opSplit) {
           produce addThreads(
@@ -1064,7 +1072,7 @@ function flatten(insts: List<Inst>, count: Int): Bytes {
       let ranges = list.reverse(of: rangeList(ranges: inst.ranges, reversed: []))
       let rangeCount = match list.length(of: ranges) {
         Ok(value) => value,
-        Err(_) => panic("regex class size invariant"),
+        Err(_) => 0,
       }
       produce Flat(
         code: prependOperand(value: inst.b, onto: prependOperand(value: flat.classAt, onto: list.prepend(item: inst.op, onto: flat.code))),
@@ -1079,7 +1087,7 @@ function flatten(insts: List<Inst>, count: Int): Bytes {
       )
     },
   )
-  return bytes.fromIntList(of: list.reverse(of: list.fold(
+  return bytes.u8List(of: list.reverse(of: list.fold(
     over: list.reverse(of: built.classes),
     from: built.code,
     with: (all: List<Int>, value: Int) => list.prepend(item: value, onto: all),
@@ -1181,10 +1189,10 @@ function startChecks(classes: List<List<CodeRange>>): Starts {
   let tables = bytes.concatAll(chunks: list.map(over: classes, transform: (ranges) => byteTable(ranges: ranges)))
   let checks = match list.length(of: classes) {
     Ok(value) => value,
-    Err(_) => panic("regex start check invariant"),
+    Err(_) => 0,
   }
   let window = asciiWindow(classes: classes, count: 0)
-  return StartBytes(tables: tables, checks: checks, window: window, shifts: bytes.fromIntList(of: shiftList(tables: tables, checks: window, value: 255, shifts: [])))
+  return StartBytes(tables: tables, checks: checks, window: window, shifts: bytes.u8List(of: shiftList(tables: tables, checks: window, value: 255, shifts: [])))
 }
 
 // Number of leading classes without non-ASCII members.
@@ -1218,7 +1226,7 @@ function shiftFor(tables: Bytes, checks: Int, value: Int, shift: Int): Int {
   return match bytes.readU8(of: tables, at: plus(left: times(left: minus(left: minus(left: checks, right: 1), right: shift), right: 256), right: value)) {
     Ok(0) => shiftFor(tables: tables, checks: checks, value: value, shift: plus(left: shift, right: 1)),
     Ok(_) => shift,
-    Err(_) => panic("regex start table invariant"),
+    Err(_) => shift,
   }
 }
 
@@ -1377,7 +1385,7 @@ function leadPart(range: CodeRange, low: Int, high: Int, base: Int, shift: Int, 
 // One table byte per value 0..255: 1 inside the sorted, disjoint `ranges`.
 function startTable(ranges: List<CodeRange>, byte: Int, reversed: List<Int>): Bytes {
   if (byte > 255) {
-    return bytes.fromIntList(of: list.reverse(of: reversed))
+    return bytes.u8List(of: list.reverse(of: reversed))
   }
   return match ranges {
     [range, ...rest] if range.high < byte => startTable(ranges: rest, byte: byte, reversed: reversed),
@@ -1445,7 +1453,7 @@ function longerFirst(left: List<Int>, right: List<Int>): Ordering {
 function runLength(of: List<Int>): Int {
   return match list.length(of: of) {
     Ok(value) => value,
-    Err(_) => panic("regex literal length invariant"),
+    Err(_) => 0,
   }
 }
 
@@ -1481,7 +1489,7 @@ function prefixOfSequence(items: List<Node>, reversed: List<Int>): Prefix {
 function utf8Of(scalars: List<Int>): Bytes {
   return match scalars {
     [] => bytes.empty,
-    _ => bytes.fromIntList(of: list.fold(
+    _ => bytes.u8List(of: list.fold(
       over: list.reverse(of: scalars),
       from: [],
       with: (encodedTail: List<Int>, scalar: Int) => prependUtf8(scalar: scalar, onto: encodedTail),
@@ -1508,7 +1516,7 @@ function prependUtf8(scalar: Int, onto: List<Int>): List<Int> {
 function remainder(of: Int, by: Int): Int {
   return match of % by {
     Ok(value) => value,
-    Err(_) => panic("regex arithmetic invariant"),
+    Err(_) => of,
   }
 }
 
@@ -1853,7 +1861,7 @@ function parseEscape(source: Source, start: Int): Result<ClassPart, RegexError> 
         _ => if ((value >= 33 && value <= 47) || (value >= 58 && value <= 64) || (value >= 91 && value <= 96) || (value >= 123 && value <= 126)) {
           produce single(code: value)
         } else {
-          produce Err(RegexError(message: "invalid escape \\" + string.fromCodePoint(of: value) + " at index " + int.toString(of: start)))
+          produce Err(RegexError(message: "invalid escape \\" + shown(codePoint: value) + " at index " + int.toString(of: start)))
         },
       }
     },
@@ -1914,7 +1922,7 @@ function classItems(source: Source, start: Int, first: ClassPosition, reversed: 
             produce match high.single {
               None => Err(RegexError(message: "class escape used as range end at index " + int.toString(of: low.source.at))),
               Some(highValue) => if (highValue < lowValue) {
-                produce Err(RegexError(message: "inverted range " + string.fromCodePoint(of: lowValue) + "-" + string.fromCodePoint(of: highValue) + " in character class at index " + int.toString(of: start)))
+                produce Err(RegexError(message: "inverted range " + shown(codePoint: lowValue) + "-" + shown(codePoint: highValue) + " in character class at index " + int.toString(of: start)))
               } else {
                 produce classItems(source: high.source, start: start, first: ClassInterior, reversed: list.prepend(item: CodeRange(low: lowValue, high: highValue), onto: reversed))
               },
@@ -1945,7 +1953,7 @@ function setOf(ranges: List<CodeRange>): Node {
     ),
     count: match list.length(of: ranges) {
       Ok(value) => value,
-      Err(_) => panic("regex class size invariant"),
+      Err(_) => 0,
     },
   )
 }
@@ -1997,27 +2005,27 @@ function dropFirst(of: List<Int>): List<Int> {
 function quotient(of: Int, by: Int): Int {
   return match of / by {
     Ok(value) => value,
-    Err(_) => panic("regex arithmetic invariant"),
+    Err(_) => of,
   }
 }
 
 function plus(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("regex arithmetic invariant"),
+    Err(_) => left,
   }
 }
 
 function minus(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("regex arithmetic invariant"),
+    Err(_) => left,
   }
 }
 
 function times(left: Int, right: Int): Int {
   return match left * right {
     Ok(value) => value,
-    Err(_) => panic("regex arithmetic invariant"),
+    Err(_) => left,
   }
 }

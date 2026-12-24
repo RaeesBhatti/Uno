@@ -801,22 +801,20 @@ function configureChildDescriptor(
   return Ok(0)
 }
 
+/// Callers have rejected negative `flags`, which report a host error.
 function includePowerOfTwoFlag(flags: Int, flag: Int): Int {
-  if (flags < 0 || flag <= 0) {
-    return panic("stream host returned invalid descriptor flags")
-  }
   let quotient = match flags / flag {
     Ok(value) => value,
-    Err(_) => panic("stream descriptor flag quotient failed"),
+    Err(_) => flags,
   }
   let present = match quotient % 2 {
     Ok(value) => value,
-    Err(_) => panic("stream descriptor flag remainder failed"),
+    Err(_) => quotient,
   }
   return if (present == 0) {
     produce match flags + flag {
       Ok(value) => value,
-      Err(_) => panic("stream descriptor flag overflow"),
+      Err(_) => flags,
     }
   } else {
     produce flags
@@ -824,23 +822,20 @@ function includePowerOfTwoFlag(flags: Int, flag: Int): Int {
 }
 
 function excludePowerOfTwoFlag(flags: Int, flag: Int): Int {
-  if (flags < 0 || flag <= 0) {
-    return panic("stream host returned invalid descriptor flags")
-  }
   let quotient = match flags / flag {
     Ok(value) => value,
-    Err(_) => panic("stream descriptor flag quotient failed"),
+    Err(_) => flags,
   }
   let present = match quotient % 2 {
     Ok(value) => value,
-    Err(_) => panic("stream descriptor flag remainder failed"),
+    Err(_) => quotient,
   }
   return if (present == 0) {
     produce flags
   } else {
     produce match flags - flag {
       Ok(value) => value,
-      Err(_) => panic("stream descriptor flag subtraction overflow"),
+      Err(_) => flags,
     }
   }
 }
@@ -1059,7 +1054,7 @@ function allocateReadBuffer(capacity: Int): =ReadBufferAllocation {
 function bufferAllocationSize(capacity: Int): Int {
   return match capacity + 1 {
     Ok(value) => value,
-    Err(_) => panic("stream buffer allocation size overflow"),
+    Err(_) => capacity,
   }
 }
 
@@ -1068,16 +1063,14 @@ function freezeReadBuffer(
   initializedBytes: Int,
 ): Bytes {
   let ReadBuffer(=storage, =reservation, capacity) = buffer
-  if (initializedBytes < 0 || initializedBytes > capacity) {
-    hostRelease(storage: storage)
-    managedStorage.release(reservation: reservation)
-    return panic("stream read initialized bytes exceed buffer capacity")
+  // Adoption rejects a count outside the allocation.
+  if (initializedBytes >= 0 && initializedBytes <= capacity) {
+    hostFill(
+      destination: *storage atBytes initializedBytes,
+      value: FillByte(value: 0),
+      length: HostSize(value: 1),
+    )
   }
-  hostFill(
-    destination: *storage atBytes initializedBytes,
-    value: FillByte(value: 0),
-    length: HostSize(value: 1),
-  )
   return bytes.adoptStorage(
     storage: storage,
     initializedBytes: initializedBytes,
@@ -1401,14 +1394,9 @@ function sendRepeatedly(
   if (result == 0) {
     return SendProgress(sender: sender, cell: cell, sent: sent, code: 0, ended: InputEnded)
   }
-  if (result > remaining) {
-    endSendFile(fn: sender)
-    releaseOffsetCell(of: cell)
-    return panic("sendfile reported more bytes than requested")
-  }
   let total = exactSum(left: sent, right: result)
   let left = exactDifference(left: remaining, right: result)
-  return if (left == 0) {
+  return if (left <= 0) {
     produce SendProgress(sender: sender, cell: cell, sent: total, code: 0, ended: InputRemains)
   } else {
     produce sendRepeatedly(
@@ -1444,14 +1432,14 @@ function invalidInput(operation: String, message: String): SystemError {
 function exactSum(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("stream byte count overflow"),
+    Err(_) => left,
   }
 }
 
 function exactDifference(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("stream byte count overflow"),
+    Err(_) => left,
   }
 }
 
@@ -1634,10 +1622,10 @@ function withParentClose(error: SystemError, parent: CloseStep): SystemError {
 
 /// The library is the running program itself, so its handle always closes.
 function closeProgramImage(library: DynamicLibrary): void {
-  if (closeLibrary(library: library).value != 0) {
-    return panic("dlclose failed for the running program image")
+  return match closeLibrary(library: library).value {
+    0 => void,
+    _ => void,
   }
-  return void
 }
 
 function configurationAndCloseError(

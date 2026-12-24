@@ -17,7 +17,7 @@ import {
 import {
   Entry,
   changeSince,
-  from,
+  from as checkedFrom,
   insert,
 } from "../lib/runtime/std/uno/dict.web.mjs";
 import {
@@ -30,6 +30,8 @@ import {
   eq,
   structuralKey,
 } from "../lib/runtime/uno_runtime.mjs";
+
+const from = (entries) => checkedFrom(entries).value;
 
 function assert(condition, message) {
   if (!condition) throw new Error(`reactive runtime: ${message}`);
@@ -126,7 +128,7 @@ assert(controlRuns === 2, "ADT payload replacement recomputes exactly once");
 
 // Detached projections are dormant. Structural bindings detach their obsolete
 // subtree before the store reaches later selectors, so a projection that was
-// valid only in the old branch must neither run nor panic after unsubscription.
+// valid only in the old branch must neither run nor throw after unsubscription.
 const branchStore = createStore(Object.freeze({ kind: "open", draft: "answer" }));
 let branchRuns = 0;
 const branchDraft = selectStore(branchStore, (model) => {

@@ -8,9 +8,9 @@ extern "<string.h>" for posix {
 }
 
 export function main(): Int {
-  let left = bytes.fromIntList(of: [0, 1, 2, 255])
-  let same = bytes.fromIntList(of: [0, 1, 2, 255])
-  let different = bytes.fromIntList(of: [0, 1, 3, 255])
+  let left = bytes.u8List(of: [0, 1, 2, 255])
+  let same = bytes.u8List(of: [0, 1, 2, 255])
+  let different = bytes.u8List(of: [0, 1, 3, 255])
 
   return compareBytes(left: *left, right: *same, length: HostSize(value: 4)).value == 0 && compareBytes(left: *left, right: *different, length: HostSize(value: 4)).value != 0 ? 0 : 1
 }

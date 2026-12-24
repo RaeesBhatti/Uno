@@ -833,10 +833,8 @@ export function wait(
       )
     } else if (state == 1) {
       produce KernelFinished(status: KernelExited(code: value))
-    } else if (state == 2) {
-      produce KernelFinished(status: KernelSignaled(signal: value))
     } else {
-      produce panic("spawn kernel decoded an invalid wait state")
+      produce KernelFinished(status: KernelSignaled(signal: value))
     },
   }
 }
@@ -1663,21 +1661,12 @@ function waitIdentity(
 }
 
 function waitStatusBits(value: Int): U32 {
-  return match u32.fromInt(of: value) {
-    Ok(bits) => bits,
-    Err(_) => panic("spawn kernel host returned an invalid wait status"),
-  }
+  return u32.fromIntWrapping(of: value)
 }
 
 function addFlags(left: Int, right: Int): Int {
-  let leftBits = match u32.fromInt(of: left) {
-    Ok(value) => value,
-    Err(_) => panic("spawn host returned an invalid left flag"),
-  }
-  let rightBits = match u32.fromInt(of: right) {
-    Ok(value) => value,
-    Err(_) => panic("spawn host returned an invalid right flag"),
-  }
+  let leftBits = u32.fromIntWrapping(of: left)
+  let rightBits = u32.fromIntWrapping(of: right)
   let different = u32.bitXor(left: leftBits, right: rightBits)
   let shared = u32.bitAnd(left: leftBits, right: rightBits)
   return u32.toInt(of: u32.bitXor(left: different, right: shared))
@@ -2056,7 +2045,7 @@ function insertCString(
   setCStringArrayEntry(of: *storage, index: next, value: raw)
   let following = match next + 1 {
     Ok(value) => value,
-    Err(_) => panic("CString table index overflow after checked capacity"),
+    Err(_) => next,
   }
   return CStringInserted(
     table: CStringTable(
@@ -2168,7 +2157,7 @@ function releaseOwnedCStrings(strings: =OwnedCStrings): void {
 function hasNul(value: String): NulStatus {
   return if (stringLib.contains(
     of: value,
-    substring: stringLib.fromCodePoint(of: 0),
+    substring: "\u{0}",
   )) {
     produce NulPresent
   } else {

@@ -5,7 +5,7 @@ import "pkg:aws/sigv4" as sigv4
 import { type QueryParam, AwsCredentials, QueryParam } from "pkg:aws/sigv4"
 
 function signature(queryParams: List<QueryParam>): String {
-  return sigv4.signRequest(
+  return match sigv4.signRequest(
     method: "GET",
     canonicalUri: "/",
     queryParams: queryParams,
@@ -20,7 +20,10 @@ function signature(queryParams: List<QueryParam>): String {
       sessionToken: None,
     ),
     timestampEpochSeconds: 1440938160,
-  ).authorization
+  ) {
+    Ok(signed) => signed.authorization,
+    Err(error) => error.message,
+  }
 }
 
 let prefix: String = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature="

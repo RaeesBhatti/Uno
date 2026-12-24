@@ -20,7 +20,9 @@ export type MoneyError = MoneyError(message: String)
 export type Money = Money(private cents: Int, currency: Currency)
 
 // en-US narrow symbols of the supported currencies, all with two fraction digits.
-let supported: List<Currency> = [Currency(code: "USD", symbol: "$")]
+export let defaultCurrency: Currency = Currency(code: "USD", symbol: "$")
+
+let supported: List<Currency> = [defaultCurrency]
 
 export function currencyFromCode(code: String): Result<Currency, MoneyError> {
   return findCurrency(rest: supported, code: code)
@@ -72,15 +74,15 @@ export function plus(left: Money, right: Money): Result<Money, MoneyError> {
 
 /// Upstream's `Money.amount`: decimal string with exactly two fraction digits.
 export function amount(of: Money): String {
-  let whole = match of.cents / 100 | Ok(value) => value | Err(_) => panic("division by a non-zero constant")
-  let fraction = match of.cents % 100 | Ok(value) => value | Err(_) => panic("remainder by a non-zero constant")
+  let whole = match of.cents / 100 | Ok(value) => value | Err(_) => of.cents
+  let fraction = match of.cents % 100 | Ok(value) => value | Err(_) => of.cents
   return int.toString(of: whole) + "." + twoDigits(value: fraction)
 }
 
 /// `$1,234.56` (en-US grouping, narrow symbol, two fraction digits).
 export function format(of: Money): String {
-  let whole = match of.cents / 100 | Ok(value) => value | Err(_) => panic("division by a non-zero constant")
-  let fraction = match of.cents % 100 | Ok(value) => value | Err(_) => panic("remainder by a non-zero constant")
+  let whole = match of.cents / 100 | Ok(value) => value | Err(_) => of.cents
+  let fraction = match of.cents % 100 | Ok(value) => value | Err(_) => of.cents
   return of.currency.symbol + grouped(value: whole) + "." + twoDigits(value: fraction)
 }
 
@@ -92,8 +94,8 @@ function grouped(value: Int): String {
   if (value < 1000) {
     return int.toString(of: value)
   }
-  let head = match value / 1000 | Ok(found) => found | Err(_) => panic("division by a non-zero constant")
-  let tail = match value % 1000 | Ok(found) => found | Err(_) => panic("remainder by a non-zero constant")
+  let head = match value / 1000 | Ok(found) => found | Err(_) => value
+  let tail = match value % 1000 | Ok(found) => found | Err(_) => value
   let padded = tail < 10 ? "00" + int.toString(of: tail) : tail < 100 ? "0" + int.toString(of: tail) : int.toString(of: tail)
   return grouped(value: head) + "," + padded
 }

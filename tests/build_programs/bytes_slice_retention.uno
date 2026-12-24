@@ -6,15 +6,12 @@ function doubled(of: Bytes, remaining: Int): Bytes {
     return of
   }
 
-  let next = match remaining - 1 {
-    Ok(value) => value,
-    Err(_) => panic("slice-retention fixture count invariant"),
-  }
+  let next = match remaining - 1 | Ok(value) => value | Err(_) => remaining
   return doubled(of: bytes.concat(left: of, right: of), remaining: next)
 }
 
 function tinySlice(byte: Int): Bytes {
-  let large = doubled(of: bytes.fromIntList(of: [byte]), remaining: 20)
+  let large = doubled(of: bytes.u8(of: byte), remaining: 20)
   return bytes.slice(of: large, from: 524288, to: 524289)
 }
 

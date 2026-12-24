@@ -2,6 +2,7 @@ import "uno:bytes" as bytes
 import { type Ordering, Less, Equal, Greater } from "uno:core"
 import { type Bytes } from "uno:bytes"
 import "uno:crypto" as crypto
+import { type CryptoError } from "uno:crypto"
 import "uno:time/datetime" as datetime
 import { type DateTime } from "uno:time/datetime"
 import "uno:int" as int
@@ -14,23 +15,25 @@ export type AwsCredentials = AwsCredentials(
 )
 export type QueryParam = QueryParam(key: String, value: String)
 export type Header = Header(name: String, value: String)
+/// Why a request cannot be signed.
+export type SigV4Error = SigV4Error(message: String)
 export type SignedRequest = SignedRequest(
   authorization: String, amzDate: String, payloadHash: String, signedHeaders: String,
 )
 
 function plus(a: Int, b: Int): Int {
-  return match a + b | Ok(value) => value | Err(_) => panic("SigV4 size overflow")
+  return match a + b | Ok(value) => value | Err(_) => a
 }
 function div(a: Int, b: Int): Int {
-  return match a / b | Ok(value) => value | Err(_) => panic("SigV4 division invariant")
+  return match a / b | Ok(value) => value | Err(_) => a
 }
 function rem(a: Int, b: Int): Int {
-  return match a % b | Ok(value) => value | Err(_) => panic("SigV4 division invariant")
+  return match a % b | Ok(value) => value | Err(_) => a
 }
 function byteAt(source: Bytes, at: Int): Int {
   return match bytes.readU8(of: source, at: at) {
     Ok(value) => value,
-    Err(_) => panic("SigV4 byte index invariant"),
+    Err(_) => 0,
   }
 }
 function hexDigit(value: Int): String {
@@ -54,6 +57,14 @@ type SlashEncoding =
   | KeepSlash
   | EscapeSlash
 
+function octets(of: List<Int>): String {
+  return match string.fromCodePoints(of: of) {
+    Ok(text) => text,
+    // Unreachable: callers pass ASCII.
+    Err(_) => "",
+  }
+}
+
 function encode(source: Bytes, at: Int, slash: SlashEncoding, accumulated: String): String {
   if (at == bytes.length(of: source)) {
     return accumulated
@@ -63,12 +74,12 @@ function encode(source: Bytes, at: Int, slash: SlashEncoding, accumulated: Strin
     let high = byteAt(source, at: plus(a: at, b: 1))
     let low = byteAt(source, at: plus(a: at, b: 2))
     if (hexClass(value: high) == HexDigit && hexClass(value: low) == HexDigit) {
-      let escape = string.toUpperCase(of: string.fromCodePoint(of: high) + string.fromCodePoint(of: low))
+      let escape = string.toUpperCase(of: octets(of: [high, low]))
       return encode(source, at: plus(a: at, b: 3), slash, accumulated: accumulated + "%" + escape)
     }
   }
   let part = if (unreserved(value: octet) == Unreserved || (slash == KeepSlash && octet == 47)) {
-    produce string.fromCodePoint(of: octet)
+    produce octets(of: [octet])
   } else {
     produce "%" + hexDigit(value: div(a: octet, b: 16)) + hexDigit(value: rem(a: octet, b: 16))
   }
@@ -173,18 +184,15 @@ function normalizedHeaders(input: List<Header>): List<Header> {
   ))
 }
 
-function ensureExtraHeaders(headers: List<Header>): void {
+function ensureExtraHeaders(headers: List<Header>): Result<void, SigV4Error> {
   return match headers {
-    [] => void,
-    [header, ...rest] => {
-      let name = string.toLowerCase(of: string.trim(of: header.name))
-      if (name == "") {
-        panic("SigV4 header name must not be blank")
-      }
-      if (name == "host" || name == "x-amz-date" || name == "x-amz-security-token") {
-        panic("SigV4 reserved headers are added from host, timestamp and credentials")
-      }
-      produce ensureExtraHeaders(headers: rest)
+    [] => Ok(void),
+    [header, ...rest] => match string.toLowerCase(of: string.trim(of: header.name)) {
+      "" => Err(SigV4Error(message: "SigV4 header name must not be blank")),
+      "host" | "x-amz-date" | "x-amz-security-token" => Err(SigV4Error(
+        message: "SigV4 reserved headers are added from host, timestamp and credentials",
+      )),
+      _ => ensureExtraHeaders(headers: rest),
     },
   }
 }
@@ -209,26 +217,30 @@ function mergeHeaders(headers: List<Header>, reversed: List<Header>): List<Heade
     },
   }
 }
-function digest(data: Bytes): Bytes {
+function digest(data: Bytes): Result<Bytes, SigV4Error> {
   // Keep the optimized one-shot kernel for inputs within its 64 MiB limit.
   if (bytes.length(of: data) <= 67108864) {
-    return match crypto.sha256Sync(of: data) | Ok(value) => value | Err(error) => panic(error.message)
+    return signing(result: crypto.sha256Sync(of: data))
   }
   let =hasher = crypto.sha256Update(hasher: crypto.sha256Start(), chunk: data)
-  return match crypto.sha256Finish(hasher) {
-    Ok(value) => value,
-    Err(error) => panic(error.message),
-  }
+  return signing(result: crypto.sha256Finish(hasher))
 }
-function mac(key: Bytes, data: String): Bytes {
-  return match crypto.hmacSha256Sync(key: key, data: bytes.fromUtf8(of: data)) {
-    Ok(value) => value,
-    Err(_) => panic("SigV4 HMAC input exceeds synchronous bounds"),
+function mac(key: Bytes, data: String): Result<Bytes, SigV4Error> {
+  return signing(result: crypto.hmacSha256Sync(key: key, data: bytes.fromUtf8(of: data)))
+}
+function signing(result: Result<Bytes, CryptoError>): Result<Bytes, SigV4Error> {
+  return match result {
+    Ok(value) => Ok(value),
+    Err(error) => Err(SigV4Error(message: error.message)),
   }
 }
 
 function padded(value: Int, width: Int): String {
-  return string.padStart(of: int.toString(of: value), length: width, with: "0")
+  return match string.padStart(of: int.toString(of: value), length: width, with: "0") {
+    Ok(text) => text,
+    // Unreachable: every width here is at most four.
+    Err(_) => int.toString(of: value),
+  }
 }
 
 /// The `x-amz-date` form of a UTC time, such as `20150830T123600Z`.
@@ -245,17 +257,19 @@ export function formatAwsDateStamp(dt: DateTime): String {
 /// Callers must transmit `host`, `x-amz-date`, and, when present,
 /// `x-amz-security-token` exactly as signed. `extraHeaders` excludes these.
 /// `canonicalUri` is a raw or once-escaped path; valid %XX escapes are preserved
-/// on the first encoding pass. Query keys and values are always raw.
+/// on the first encoding pass. Query keys and values are always raw. A blank or
+/// reserved extra header name is an error.
 export function signRequest(
   method: String, canonicalUri: String, queryParams: List<QueryParam>,
   host: String, extraHeaders: List<Header>, body: Bytes, region: String,
   service: String, credentials: AwsCredentials, timestampEpochSeconds: Int,
-): SignedRequest {
-  ensureExtraHeaders(headers: extraHeaders)
+): Result<SignedRequest, SigV4Error> {
+  try ensureExtraHeaders(headers: extraHeaders)
   let date = datetime.fromEpochSeconds(seconds: timestampEpochSeconds)
   let amzDate = formatAwsAmzDate(dt: date)
   let stamp = formatAwsDateStamp(dt: date)
-  let payloadHash = crypto.encodeHex(of: digest(data: body))
+  let bodyDigest = try digest(data: body)
+  let payloadHash = crypto.encodeHex(of: bodyDigest)
   let base = [
     Header(name: "host", value: host),
     Header(name: "x-amz-date", value: amzDate),
@@ -280,16 +294,17 @@ export function signRequest(
     + "\n" + canonicalHeaders(headers: headers, accumulated: "") + "\n"
     + signedHeaders + "\n" + payloadHash
   let scope = stamp + "/" + region + "/" + service + "/aws4_request"
-  let toSign = "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n"
-    + crypto.encodeHex(of: digest(data: bytes.fromUtf8(of: canonical)))
-  let dateKey = mac(key: bytes.fromUtf8(of: "AWS4" + credentials.secretAccessKey), data: stamp)
-  let regionKey = mac(key: dateKey, data: region)
-  let serviceKey = mac(key: regionKey, data: service)
-  let signingKey = mac(key: serviceKey, data: "aws4_request")
-  let signature = crypto.encodeHex(of: mac(key: signingKey, data: toSign))
-  return SignedRequest(
+  let canonicalDigest = try digest(data: bytes.fromUtf8(of: canonical))
+  let toSign = "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + crypto.encodeHex(of: canonicalDigest)
+  let dateKey = try mac(key: bytes.fromUtf8(of: "AWS4" + credentials.secretAccessKey), data: stamp)
+  let regionKey = try mac(key: dateKey, data: region)
+  let serviceKey = try mac(key: regionKey, data: service)
+  let signingKey = try mac(key: serviceKey, data: "aws4_request")
+  let signatureBytes = try mac(key: signingKey, data: toSign)
+  let signature = crypto.encodeHex(of: signatureBytes)
+  return Ok(SignedRequest(
     authorization: "AWS4-HMAC-SHA256 Credential=" + credentials.accessKeyId + "/" + scope
       + ", SignedHeaders=" + signedHeaders + ", Signature=" + signature,
     amzDate: amzDate, payloadHash: payloadHash, signedHeaders: signedHeaders,
-  )
+  ))
 }

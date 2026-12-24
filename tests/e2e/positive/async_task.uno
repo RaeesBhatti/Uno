@@ -22,7 +22,8 @@ export async function main(): AsyncResult<Int, Fail> {
   let r = await work(of: 21)
   let n = try r
   if (!(n == 42)) {
-    panic("assertion failed")
+    log.error(message: "assertion failed")
+    return Ok(1)
   }
 
   log.info(message: "async task ok")

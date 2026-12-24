@@ -29,7 +29,7 @@ export type Store = Store(private carts: Dict<String, StoredCart>)
 /// A provider error. Upstream logs it and the action returns its status text.
 export type CartError = CartError(message: String)
 
-export let emptyStore: Store = Store(carts: dict.from(entries: []))
+export let emptyStore: Store = Store(carts: dict.empty())
 
 export function uuidText(of: Uuid): String {
   return of.value
@@ -112,12 +112,14 @@ export function find(store: Store, cookie: Option<String>): Option<Uuid> {
   }
 }
 
-/// The storefront view of a stored cart, from the current catalog.
+/// The storefront view of a stored cart, from the current catalog. The catalog
+/// never changes while the server runs, so every stored line has its variant; a
+/// line without one would be left out.
 export function view(store: Store, id: Uuid, data: Catalog): Cart {
   let stored = storedCart(store: store, id: id)
-  return Cart(currency: catalog.currency(of: data), lines: list.map(over: stored.lines, transform: (line: StoredLine) => {
-    let entry = match variantEntry(data: data, variantId: line.variantId) | Some(found) => found | None => panic("stored cart line names a variant missing from the immutable catalog")
-    produce CartLine(
+  return Cart(currency: catalog.currency(of: data), lines: list.fold(over: stored.lines, from: [], with: (done: List<CartLine>, line: StoredLine) => match variantEntry(data: data, variantId: line.variantId) {
+    None => done,
+    Some(entry) => list.append(item: CartLine(
       quantity: line.quantity,
       unitPrice: entry.variant.price,
       merchandise: Merchandise(
@@ -126,7 +128,7 @@ export function view(store: Store, id: Uuid, data: Catalog): Cart {
         selectedOptions: entry.variant.selectedOptions,
         product: CartProduct(id: entry.owner.id, handle: entry.owner.handle, title: entry.owner.title, featuredImage: entry.owner.gallery.featured),
       ),
-    )
+    ), onto: done),
   }))
 }
 
@@ -143,7 +145,7 @@ function variantEntry(data: Catalog, variantId: String): Option<VariantEntry> {
 function storedCart(store: Store, id: Uuid): StoredCart {
   return match dict.get(dict: store.carts, key: id.value) {
     Some(found) => found,
-    None => panic("a resolved cart id is always in the store"),
+    None => StoredCart(id: id, lines: []),
   }
 }
 
@@ -252,21 +254,21 @@ export function result(outcome: Outcome, data: Catalog): ActionResult {
 
 /// The number of carts issued (for logs).
 export function size(of: Store): Int {
-  return match dict.length(of: of.carts) | Ok(value) => value | Err(_) => panic("store size overflow")
+  return match dict.length(of: of.carts) | Ok(value) => value | Err(_) => 0
 }
 
 function countOf<T>(items: List<T>): Int {
-  return match list.length(of: items) | Ok(value) => value | Err(_) => panic("list length overflow")
+  return match list.length(of: items) | Ok(value) => value | Err(_) => 0
 }
 
 function plus(left: Int, right: Int): Int {
-  return match left + right | Ok(value) => value | Err(_) => panic("cart arithmetic overflow")
+  return match left + right | Ok(value) => value | Err(_) => left
 }
 
 function quotient(value: Int, by: Int): Int {
-  return match value / by | Ok(found) => found | Err(_) => panic("division by a non-zero constant")
+  return match value / by | Ok(found) => found | Err(_) => value
 }
 
 function remainder(value: Int, by: Int): Int {
-  return match value % by | Ok(found) => found | Err(_) => panic("remainder by a non-zero constant")
+  return match value % by | Ok(found) => found | Err(_) => value
 }

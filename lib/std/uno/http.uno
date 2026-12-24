@@ -86,16 +86,16 @@ let headerTerminator: Bytes = bytes.fromUtf8(of: "\u{D}\n\u{D}\n")
 let crlfBytes: Bytes = bytes.fromUtf8(of: crlf)
 let colonBytes: Bytes = bytes.fromUtf8(of: ":")
 let forbiddenHeaderOctets: List<Bytes> = [
-  bytes.fromIntList(of: [0]), bytes.fromIntList(of: [1]), bytes.fromIntList(of: [2]),
-  bytes.fromIntList(of: [3]), bytes.fromIntList(of: [4]), bytes.fromIntList(of: [5]),
-  bytes.fromIntList(of: [6]), bytes.fromIntList(of: [7]), bytes.fromIntList(of: [8]),
-  bytes.fromIntList(of: [11]), bytes.fromIntList(of: [12]), bytes.fromIntList(of: [14]),
-  bytes.fromIntList(of: [15]), bytes.fromIntList(of: [16]), bytes.fromIntList(of: [17]),
-  bytes.fromIntList(of: [18]), bytes.fromIntList(of: [19]), bytes.fromIntList(of: [20]),
-  bytes.fromIntList(of: [21]), bytes.fromIntList(of: [22]), bytes.fromIntList(of: [23]),
-  bytes.fromIntList(of: [24]), bytes.fromIntList(of: [25]), bytes.fromIntList(of: [26]),
-  bytes.fromIntList(of: [27]), bytes.fromIntList(of: [28]), bytes.fromIntList(of: [29]),
-  bytes.fromIntList(of: [30]), bytes.fromIntList(of: [31]), bytes.fromIntList(of: [127]),
+  bytes.u8(of: 0), bytes.u8(of: 1), bytes.u8(of: 2),
+  bytes.u8(of: 3), bytes.u8(of: 4), bytes.u8(of: 5),
+  bytes.u8(of: 6), bytes.u8(of: 7), bytes.u8(of: 8),
+  bytes.u8(of: 11), bytes.u8(of: 12), bytes.u8(of: 14),
+  bytes.u8(of: 15), bytes.u8(of: 16), bytes.u8(of: 17),
+  bytes.u8(of: 18), bytes.u8(of: 19), bytes.u8(of: 20),
+  bytes.u8(of: 21), bytes.u8(of: 22), bytes.u8(of: 23),
+  bytes.u8(of: 24), bytes.u8(of: 25), bytes.u8(of: 26),
+  bytes.u8(of: 27), bytes.u8(of: 28), bytes.u8(of: 29),
+  bytes.u8(of: 30), bytes.u8(of: 31), bytes.u8(of: 127),
 ]
 
 type ParsedHead = ParsedHead(
@@ -653,7 +653,7 @@ export type SseEvent = SseEvent(
 )
 
 let lfBytes: Bytes = bytes.fromUtf8(of: "\n")
-let crBytes: Bytes = bytes.fromIntList(of: [13])
+let crBytes: Bytes = bytes.u8(of: 13)
 
 export function formatSseEvent(event: SseEvent): Result<Bytes, HttpError> {
   let SseEvent(id: id, event: name, data: data, retryMilliseconds: retry) = event

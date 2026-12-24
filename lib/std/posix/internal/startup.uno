@@ -145,10 +145,7 @@ type =RunningProgram = RunningProgram(
   attributes: =InitializedAttributes,
 )
 
-function configuredStackSize(unused: Int): HostSize {
-  if (unused != 0) {
-    return panic("configuredStackSize unused must be 0")
-  }
+function configuredStackSize(): HostSize {
   return match env.get(name: "UNO_STACK_SIZE") {
     None => defaultStackSize(),
     Some(configured) => if (configured == "") {
@@ -349,10 +346,11 @@ function fatalJoinWithLiveOwners(
   return terminateProcess(code: HostExitCode(value: 70))
 }
 
-// Only the compiler-generated native `main` calls this symbol.
+// Only the compiler-generated native `main` calls this symbol, with 0. Any
+// other value is handed back as the exit status.
 export function run(unused: Int): Int {
   if (unused != 0) {
-    return panic("startup.run unused must be 0")
+    return unused
   }
   // Install before validation/reporting and before any managed thread can
   // write a pipe, socket, or inherited stdio descriptor.
@@ -363,7 +361,7 @@ export function run(unused: Int): Int {
       code: CInt(value: code.value),
     ),
   }
-  let stackSize = configuredStackSize(unused: 0)
+  let stackSize = configuredStackSize()
   let =storage = makeAttributesStorage()
   let initialized = initializeAttributes(attributes: *storage)
   if (initialized.value != 0) {

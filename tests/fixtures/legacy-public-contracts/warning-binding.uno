@@ -8,7 +8,7 @@ export function bound(value: Int): Result<Int, Failure> {
   return Ok(result)
 }
 export function main(): Int {
-  if (!match bound(value: 7) { Ok(7) => true, _ => false }) { panic("propagation success changed") }
-  if (!match bound(value: -1) { Err(Failure) => true, _ => false }) { panic("propagation error changed") }
+  if (!match bound(value: 7) { Ok(7) => true, _ => false }) { return 1 }
+  if (!match bound(value: -1) { Err(Failure) => true, _ => false }) { return 1 }
   return 0
 }

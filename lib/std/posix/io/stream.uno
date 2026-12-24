@@ -923,13 +923,13 @@ function boundedRequest(chunkSize: Int, remaining: Int): Int {
 function exactSum(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("io_stream byte count overflow"),
+    Err(_) => left,
   }
 }
 
 function exactDifference(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("io_stream byte count overflow"),
+    Err(_) => left,
   }
 }

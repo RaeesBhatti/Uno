@@ -14,7 +14,8 @@ export function main(): Result<Int, ArithError> {
     },
   )
   if (!(sum == 15)) {
-    panic("sum expected 15")
+    io.eprint(message: "sum expected 15")
+    return Ok(1)
   }
 
   let doubled = xs |> list.map(transform: (n) => match n * 2 {
@@ -23,7 +24,8 @@ export function main(): Result<Int, ArithError> {
   })
   let len = try list.length(of: doubled)
   if (!(len == 5)) {
-    panic("len")
+    io.eprint(message: "len")
+    return Ok(1)
   }
 
   io.print(message: "list_fold ok " + int.toString(of: sum))

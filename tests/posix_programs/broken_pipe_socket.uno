@@ -19,6 +19,14 @@ import {
   WriteWouldBlock,
 } from "posix:net"
 import { BrokenPipe } from "posix:system"
+import "posix:process"
+import "posix:io"
+
+/// Report a failed expectation and end the test program with status 1.
+function fail(message: String): Never {
+  io.eprint(message: message)
+  return process.exit(code: 1)
+}
 
 extern "<errno.h>" for posix {
   constant "EPIPE" as brokenPipeCode: Int
@@ -28,14 +36,14 @@ extern "<errno.h>" for posix {
 function closeReactor(reactor: =Reactor): void {
   return match net.close(reactor: reactor) {
     Ok(_) => void,
-    Err(error) => panic("TCP reactor cleanup failed: " + inspect(error)),
+    Err(error) => fail(message: "TCP reactor cleanup failed: " + inspect(error)),
   }
 }
 
 function writeClosed(reactor: =Reactor, connection: Connection, attempts: Int): Int {
   if (attempts == 0) {
     closeReactor(reactor: reactor)
-    return panic("closed TCP peer never produced EPIPE")
+    return fail(message: "closed TCP peer never produced EPIPE")
   }
   return match net.write(
     reactor: reactor,
@@ -52,11 +60,11 @@ function writeClosed(reactor: =Reactor, connection: Connection, attempts: Int): 
         produce nextWrite(reactor: next, connection: connection, attempts: attempts)
       } else {
         closeReactor(reactor: next)
-        produce panic("unexpected TCP write error: " + inspect(error))
+        produce fail(message: "unexpected TCP write error: " + inspect(error))
       },
       None => {
         closeReactor(reactor: next)
-        produce panic("TCP write error lacks host errno")
+        produce fail(message: "TCP write error lacks host errno")
       },
     },
     WriteProgress(=next, _) => nextWrite(reactor: next, connection: connection, attempts: attempts),
@@ -67,26 +75,26 @@ function writeClosed(reactor: =Reactor, connection: Connection, attempts: Int): 
 function nextWrite(reactor: =Reactor, connection: Connection, attempts: Int): Int {
   match clock.sleepMilliseconds(milliseconds: 1) {
     Ok(_) => void,
-    Err(error) => panic(inspect(error)),
+    Err(error) => fail(message: inspect(error)),
   }
   return writeClosed(
     reactor: reactor,
     connection: connection,
-    attempts: match attempts - 1 { Ok(value) => value, Err(_) => panic("attempt invariant") },
+    attempts: match attempts - 1 { Ok(value) => value, Err(_) => attempts },
   )
 }
 
 export function main(): Int {
   let port = match env.get(name: "UNO_BROKEN_PIPE_PORT") {
-    None => panic("missing TCP fixture port"),
+    None => fail(message: "missing TCP fixture port"),
     Some(value) => match int.fromString(of: value) {
       Ok(parsed) => parsed,
-      Err(_) => panic("invalid TCP fixture port"),
+      Err(_) => fail(message: "invalid TCP fixture port"),
     },
   }
   let =connected = match socket.connect(host: "127.0.0.1", port: port, timeoutMilliseconds: 5000) {
     Ok(=created) => created,
-    Err(error) => panic("TCP connect failed: " + inspect(error)),
+    Err(error) => fail(message: "TCP connect failed: " + inspect(error)),
   }
   return match socket.read(socket: connected, maximumBytes: 1) {
     SocketEnd(=closedPeer) => {
@@ -96,10 +104,10 @@ export function main(): Int {
     SocketData(=unexpected, _) => {
       match socket.close(socket: unexpected) {
         Ok(_) => void,
-        Err(error) => panic("TCP cleanup failed: " + inspect(error)),
+        Err(error) => fail(message: "TCP cleanup failed: " + inspect(error)),
       }
-      produce panic("closing TCP peer unexpectedly sent data")
+      produce fail(message: "closing TCP peer unexpectedly sent data")
     },
-    SocketReadFailed(error) => panic("TCP EOF failed: " + inspect(error)),
+    SocketReadFailed(error) => fail(message: "TCP EOF failed: " + inspect(error)),
   }
 }

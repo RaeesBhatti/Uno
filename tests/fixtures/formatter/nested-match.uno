@@ -5,8 +5,8 @@ function nestedSubject(inner: Int): Int {
   return match (match inner { 0 => 7, _ => 0 }) { 0 => 0, _ => 8 }
 }
 export function main(): Int {
-  if (choose(value: 0, inner: 1) != 0) { panic("nested arm changed") }
-  if (choose(value: 1, inner: 1) != 9) { panic("outer arm changed") }
-  if (nestedSubject(inner: 1) != 0) { panic("nested subject changed") }
+  if (choose(value: 0, inner: 1) != 0) { return 1 }
+  if (choose(value: 1, inner: 1) != 9) { return 1 }
+  if (nestedSubject(inner: 1) != 0) { return 1 }
   return 0
 }

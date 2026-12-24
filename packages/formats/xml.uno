@@ -31,14 +31,14 @@ type ParsedAttrs =
   | ParsedAttrs(attributes: List<XmlAttr>, at: Int, tag: ElementTag)
 
 function add(a: Int, b: Int): Int {
-  return match a + b | Ok(value) => value | Err(_) => panic("XML input index overflow")
+  return match a + b | Ok(value) => value | Err(_) => a
 }
 
 let markup = bytes.fromUtf8(of: "<")
 let ampersand = bytes.fromUtf8(of: "&")
 let semicolon = bytes.fromUtf8(of: ";")
 let cdataEnd = bytes.fromUtf8(of: "]]>")
-let bom = string.fromCodePoint(of: 65279)
+let bom = "\u{FEFF}"
 let noAttributes: List<XmlAttr> = []
 let noChildren: List<XmlNode> = []
 let noParts: List<String> = []
@@ -56,7 +56,7 @@ function span(source: Bytes, at: Int, end: Int): String {
 function utf8(part: Bytes): String {
   let value = match bytes.toUtf8(of: part) {
     Some(text) => text,
-    None => panic("XML UTF-8 boundary invariant"),
+    None => "",
   }
   return ch(source: part, at: 0) == 239 && string.utf8ByteLength(of: value) < bytes.length(of: part) ? bom + value : value
 }
@@ -118,7 +118,10 @@ function codePoint(number: Bytes, at: Int, base: Int): Result<String, XmlError> 
     return Err(XmlError(message: "invalid XML code point"))
   }
 
-  return Ok(string.fromCodePoint(of: value))
+  return match string.fromCodePoint(of: value) {
+    Ok(text) => Ok(text),
+    Err(_) => Err(XmlError(message: "invalid XML code point")),
+  }
 }
 
 function readNumber(source: Bytes, at: Int, base: Int, acc: Int): Result<Int, XmlError> {

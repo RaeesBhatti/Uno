@@ -10,5 +10,5 @@ function total(d: Dict<I32, String>): Int {
 }
 
 export function main(): Int {
-  return total(d: dict.from(entries: []))
+  return total(d: dict.empty())
 }

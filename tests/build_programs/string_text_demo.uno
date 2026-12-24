@@ -128,13 +128,13 @@ function stringChecks(emoji: String): List<Check> {
     Check(name: "repeat too long", actual: repeated(of: string.repeat(of: "ab", count: 100000000)), expected: "Err(ResultTooLong)"),
     Check(name: "repeat overflow", actual: repeated(of: string.repeat(of: "abc", count: 4503599627370496)), expected: "Err(ResultTooLong)"),
     Check(name: "repeat empty huge", actual: repeated(of: string.repeat(of: "", count: 9007199254740991)), expected: "Ok(\"\")"),
-    Check(name: "padStart", actual: string.padStart(of: "7", length: 3, with: "0"), expected: "007"),
-    Check(name: "padStart long enough", actual: string.padStart(of: "abc", length: 2, with: "x"), expected: "abc"),
-    Check(name: "padStart cut by code point", actual: string.padStart(of: "5", length: 6, with: "\u{e9}\u{1f600}"), expected: "\u{e9}\u{1f600}\u{e9}\u{1f600}\u{e9}5"),
-    Check(name: "padStart empty fill", actual: string.padStart(of: "x", length: 5, with: ""), expected: "x"),
-    Check(name: "padEnd", actual: string.padEnd(of: "x", length: 4, with: "ab"), expected: "xaba"),
+    Check(name: "padStart", actual: repeated(of: string.padStart(of: "7", length: 3, with: "0")), expected: "Ok(\"007\")"),
+    Check(name: "padStart long enough", actual: repeated(of: string.padStart(of: "abc", length: 2, with: "x")), expected: "Ok(\"abc\")"),
+    Check(name: "padStart cut by code point", actual: repeated(of: string.padStart(of: "5", length: 6, with: "\u{e9}\u{1f600}")), expected: "Ok(\"\u{e9}\u{1f600}\u{e9}\u{1f600}\u{e9}5\")"),
+    Check(name: "padStart empty fill", actual: repeated(of: string.padStart(of: "x", length: 5, with: "")), expected: "Ok(\"x\")"),
+    Check(name: "padEnd", actual: repeated(of: string.padEnd(of: "x", length: 4, with: "ab")), expected: "Ok(\"xaba\")"),
     Check(name: "chars", actual: strings(of: string.chars(of: "a\u{e9}\u{1f600}e\u{301}")), expected: "[\"a\", \"\u{e9}\", \"\u{1f600}\", \"e\", \"\u{301}\"]"),
-    Check(name: "codePoints round trip", actual: string.fromCodePoints(of: string.codePoints(of: "x\u{1f600}\u{e9}")), expected: "x\u{1f600}\u{e9}"),
+    Check(name: "codePoints round trip", actual: match string.fromCodePoints(of: string.codePoints(of: "x\u{1f600}\u{e9}")) | Ok(text) => text | Err(_) => "out of range", expected: "x\u{1f600}\u{e9}"),
     Check(name: "codePoints values", actual: ints(of: string.codePoints(of: "A\u{e9}\u{1f600}")), expected: "[65, 233, 128512]"),
     Check(name: "toUpperCase", actual: string.toUpperCase(of: "stra\u{df}e \u{fb03} \u{149} \u{390} \u{1c6} \u{1c5} \u{1fb3} i\u{307} \u{131} \u{10428} \u{fb13} \u{e9}\u{c9} abc"), expected: "STRASSE FFI \u{2bc}N \u{399}\u{308}\u{301} \u{1c4} \u{1c4} \u{391}\u{399} I\u{307} I \u{10400} \u{544}\u{546} \u{c9}\u{c9} ABC"),
     Check(name: "toUpperCase ascii", actual: string.toUpperCase(of: "Hello, World! 123 {z}"), expected: "HELLO, WORLD! 123 {Z}"),
@@ -277,10 +277,10 @@ function regexChecks(unused: Int): List<Check> {
   let alternation = find(pattern: "(a|a)*(a*)*b", text: repeatText(of: "a", count: 1000))
   let longElapsed = elapsedSince(started: longStarted)
   let splitStarted = date.nowMs(unused: unused)
-  let pieces = regex.split(regex: compiled(pattern: ","), text: repeatText(of: ",", count: 4000))
+  let pieces = withRegex(pattern: ",", use: (compiled: Regex) => int.toString(of: match list.length(of: regex.split(regex: compiled, text: repeatText(of: ",", count: 4000))) { Ok(value) => value, Err(_) => -1 }))
   let splitElapsed = elapsedSince(started: splitStarted)
   return list.fold(over: [
-    Check(name: "regex split 4000 separators", actual: int.toString(of: match list.length(of: pieces) { Ok(value) => value, Err(_) => -1 }), expected: "4001"),
+    Check(name: "regex split 4000 separators", actual: pieces, expected: "4001"),
     Check(name: "regex split 4000 separators under 2s", actual: if (splitElapsed < 2000) { produce "yes" } else { produce "no" }, expected: "yes"),
     Check(name: "regex ReDoS (a+)+b x100", actual: nested, expected: "None"),
     Check(name: "regex ReDoS under 500ms", actual: withinBudget(elapsed: elapsed), expected: "yes"),
@@ -322,29 +322,31 @@ function normalizationChecks(asciiCopies: Int): List<Check> {
 }
 
 test "string text utilities" {
-  requireAll(checks: stringChecks(emoji: emojiText))
+  return requireAll(checks: stringChecks(emoji: emojiText))
 }
 
 test "glob matching and rejection" {
-  requireAll(checks: globChecks(unused: 0))
+  return requireAll(checks: globChecks(unused: 0))
 }
 
 test "regex matching, rejection and linear time" {
-  requireAll(checks: regexChecks(unused: 0))
+  return requireAll(checks: regexChecks(unused: 0))
 }
 
 test "unicode normalization" {
-  requireAll(checks: normalizationChecks(asciiCopies: 100))
+  return requireAll(checks: normalizationChecks(asciiCopies: 100))
 }
 
-function requireAll(checks: List<Check>): void {
-  return list.fold(
-    over: checks,
-    from: void,
-    with: (done: void, check: Check) => check.actual == check.expected
-      ? done
-      : panic(check.name + ": " + check.actual + " (expected " + check.expected + ")"),
-  )
+type Failure = Failure(message: String)
+
+/// The first check whose result differs from what it expects.
+function requireAll(checks: List<Check>): Result<void, Failure> {
+  return match checks {
+    [] => Ok(void),
+    [check, ...rest] => check.actual == check.expected
+      ? requireAll(checks: rest)
+      : Err(Failure(message: check.name + ": " + check.actual + " (expected " + check.expected + ")")),
+  }
 }
 
 function globMatch(pattern: String, text: String): String {
@@ -374,10 +376,11 @@ function globError(pattern: String): String {
   }
 }
 
-function compiled(pattern: String): Regex {
+/// A pattern that does not compile shows up as the check's actual value.
+function withRegex(pattern: String, use: (compiled: Regex) => String): String {
   return match regex.compile(pattern: pattern) {
-    Ok(value) => value,
-    Err(error) => panic("regex " + pattern + ": " + error.message),
+    Ok(compiled) => use(compiled: compiled),
+    Err(error) => "Err(" + error.message + ")",
   }
 }
 
@@ -389,36 +392,36 @@ function regexError(pattern: String): String {
 }
 
 function find(pattern: String, text: String): String {
-  return match regex.find(regex: compiled(pattern: pattern), text: text) {
+  return withRegex(pattern: pattern, use: (compiled: Regex) => match regex.find(regex: compiled, text: text) {
     None => "None",
     Some(found) => showMatch(of: found),
-  }
+  })
 }
 
 function findAll(pattern: String, text: String): String {
-  return "[" + string.join(
-    items: list.map(over: regex.findAll(regex: compiled(pattern: pattern), text: text), transform: (found) => showMatch(of: found)),
+  return withRegex(pattern: pattern, use: (compiled: Regex) => "[" + string.join(
+    items: list.map(over: regex.findAll(regex: compiled, text: text), transform: (found) => showMatch(of: found)),
     separator: ", ",
-  ) + "]"
+  ) + "]")
 }
 
 function isMatch(pattern: String, text: String): String {
-  return match regex.isMatch(regex: compiled(pattern: pattern), text: text) {
+  return withRegex(pattern: pattern, use: (compiled: Regex) => match regex.isMatch(regex: compiled, text: text) {
     Found => "Found",
     NotFound => "NotFound",
-  }
+  })
 }
 
 function replace(pattern: String, text: String, with: String): String {
-  return regex.replace(regex: compiled(pattern: pattern), text: text, with: with)
+  return withRegex(pattern: pattern, use: (compiled: Regex) => regex.replace(regex: compiled, text: text, with: with))
 }
 
 function replaceAll(pattern: String, text: String, with: String): String {
-  return regex.replaceAll(regex: compiled(pattern: pattern), text: text, with: with)
+  return withRegex(pattern: pattern, use: (compiled: Regex) => regex.replaceAll(regex: compiled, text: text, with: with))
 }
 
 function split(pattern: String, text: String): String {
-  return strings(of: regex.split(regex: compiled(pattern: pattern), text: text))
+  return withRegex(pattern: pattern, use: (compiled: Regex) => strings(of: regex.split(regex: compiled, text: text)))
 }
 
 function showMatch(of: Match): String {
@@ -497,14 +500,14 @@ function normalForm(of: NormalForm): String {
 function repeatText(of: String, count: Int): String {
   return match string.repeat(of: of, count: count) {
     Ok(value) => value,
-    Err(_) => panic("demo repeat count invariant"),
+    Err(_) => "",
   }
 }
 
 function elapsedSince(started: Int): Int {
   return match date.nowMs(unused: 0) - started {
     Ok(value) => value,
-    Err(_) => panic("demo clock invariant"),
+    Err(_) => 0,
   }
 }
 
@@ -516,7 +519,10 @@ function withinBudget(elapsed: Int): String {
 
 // "[" + `count` single-code-point ranges with gaps between them + "]".
 function separatedClass(count: Int): String {
-  return "[" + string.fromCodePoints(of: evenCodes(remaining: count, code: 256, reversed: [])) + "]"
+  return match string.fromCodePoints(of: evenCodes(remaining: count, code: 256, reversed: [])) {
+    Ok(text) => "[" + text + "]",
+    Err(_) => "",
+  }
 }
 
 function evenCodes(remaining: Int, code: Int, reversed: List<Int>): List<Int> {
@@ -524,8 +530,8 @@ function evenCodes(remaining: Int, code: Int, reversed: List<Int>): List<Int> {
     return list.reverse(of: reversed)
   }
   return evenCodes(
-    remaining: match remaining - 1 { Ok(value) => value, Err(_) => panic("demo count invariant") },
-    code: match code + 2 { Ok(value) => value, Err(_) => panic("demo code invariant") },
+    remaining: match remaining - 1 { Ok(value) => value, Err(_) => remaining },
+    code: match code + 2 { Ok(value) => value, Err(_) => code },
     reversed: list.prepend(item: code, onto: reversed),
   )
 }
@@ -533,13 +539,13 @@ function evenCodes(remaining: Int, code: Int, reversed: List<Int>): List<Int> {
 function increment(of: Int): Int {
   return match of + 1 {
     Ok(value) => value,
-    Err(_) => panic("demo counter overflow"),
+    Err(_) => of,
   }
 }
 
 function length(of: List<Check>): Int {
   return match list.length(of: of) {
     Ok(value) => value,
-    Err(_) => panic("demo length invariant"),
+    Err(_) => 0,
   }
 }

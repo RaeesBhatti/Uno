@@ -5,27 +5,30 @@ import "pkg:web/url_pattern" as pattern
 import { Matched, MatchFailed, NoMatch, UrlPatternInit } from "pkg:web/url_pattern"
 import "pkg:web/url_pattern/parts" as parts
 import { CaseSensitive, EncodeIdentity } from "pkg:web/url_pattern/parts"
+import "uno:log"
 
-export function main(): Int {
+type TestFailure = TestFailure(message: String)
+
+function checks(): Result<Int, TestFailure> {
   // Pathname-only style via full constructor string
   match pattern.create(
     input: "https://example.com/:category/*",
     baseURL: None,
     options: CaseSensitive,
   ) {
-    Err(e) => panic("create pattern failed: " + inspect(e)),
+    Err(e) => try Err(TestFailure(message: "create pattern failed: " + inspect(e))),
     Ok(pat) => {
       match pattern.exec(pattern: pat, input: "https://example.com/products/shoes", baseURL: None) {
-        None => panic("expected match for /products/shoes"),
+        None => try Err(TestFailure(message: "expected match for /products/shoes")),
         Some(r) => {
           if (!(r.pathname.input == "/products/shoes")) {
-            panic("assertion failed")
+            try Err(TestFailure(message: "assertion failed"))
           }
 
           match dict.get(dict: r.pathname.groups, key: "category") {
-            None => panic("missing category group"),
+            None => try Err(TestFailure(message: "missing category group")),
             Some(v) => if (!(v == "products")) {
-              produce panic("assertion failed")
+              produce try Err(TestFailure(message: "assertion failed"))
             } else {
               produce void
             },
@@ -36,12 +39,12 @@ export function main(): Int {
 
       match pattern.exec(pattern: pat, input: "https://example.com/", baseURL: None) {
         None => void,
-        Some(v) => panic("bare / must not match :category/*: " + inspect(v)),
+        Some(v) => try Err(TestFailure(message: "bare / must not match :category/*: " + inspect(v))),
       }
 
       match pattern.exec(pattern: pat, input: "http://example.com/products/x", baseURL: None) {
         None => void,
-        Some(v) => panic("http must not match https pattern: " + inspect(v)),
+        Some(v) => try Err(TestFailure(message: "http must not match https pattern: " + inspect(v))),
       }
 
       produce void
@@ -63,14 +66,14 @@ export function main(): Int {
     ),
     options: CaseSensitive,
   ) {
-    Err(e) => panic("createFromInit failed: " + inspect(e)),
+    Err(e) => try Err(TestFailure(message: "createFromInit failed: " + inspect(e))),
     Ok(pat) => match pattern.exec(pattern: pat, input: "https://example.com/42", baseURL: None) {
-      None => panic("expected /:id match"),
+      None => try Err(TestFailure(message: "expected /:id match")),
       Some(r) => match dict.get(dict: r.pathname.groups, key: "id") {
-        None => panic("missing id"),
+        None => try Err(TestFailure(message: "missing id")),
         Some(v) => {
           if (!(v == "42")) {
-            panic("assertion failed")
+            try Err(TestFailure(message: "assertion failed"))
           }
 
           produce void
@@ -81,11 +84,11 @@ export function main(): Int {
 
   // Fixed path
   match pattern.create(input: "https://example.com/about", baseURL: None, options: CaseSensitive) {
-    Err(e) => panic("fixed create failed: " + inspect(e)),
+    Err(e) => try Err(TestFailure(message: "fixed create failed: " + inspect(e))),
     Ok(pat) => {
       match pattern.matchUrlString(pattern: pat, input: "https://example.com/about", baseURL: None) {
-        NoMatch => panic("about should match"),
-        MatchFailed(c) => panic("about match failed: " + inspect(c)),
+        NoMatch => try Err(TestFailure(message: "about should match")),
+        MatchFailed(c) => try Err(TestFailure(message: "about match failed: " + inspect(c))),
         Matched(_) => {
           produce void
         },
@@ -96,8 +99,8 @@ export function main(): Int {
         baseURL: None,
       ) {
         NoMatch => void,
-        MatchFailed(c) => panic("extra match failed: " + inspect(c)),
-        Matched(v) => panic("extra path must not match fixed about: " + inspect(v)),
+        MatchFailed(c) => try Err(TestFailure(message: "extra match failed: " + inspect(c))),
+        Matched(v) => try Err(TestFailure(message: "extra path must not match fixed about: " + inspect(v))),
       }
 
       produce void
@@ -110,18 +113,18 @@ export function main(): Int {
     options: parts.pathnameOptions(ignoreCase: CaseSensitive),
     encodeKind: EncodeIdentity,
   ) {
-    Err(e) => panic("parsePatternString failed: " + inspect(e)),
+    Err(e) => try Err(TestFailure(message: "parsePatternString failed: " + inspect(e))),
     Ok(plist) => match parts.matchParts(
       parts: plist,
       input: "/hi/bar",
       options: parts.pathnameOptions(ignoreCase: CaseSensitive),
     ) {
-      None => panic("part match failed"),
+      None => try Err(TestFailure(message: "part match failed")),
       Some(g) => match dict.get(dict: g, key: "foo") {
-        None => panic("no foo"),
+        None => try Err(TestFailure(message: "no foo")),
         Some(v) => {
           if (!(v == "hi")) {
-            panic("assertion failed")
+            try Err(TestFailure(message: "assertion failed"))
           }
 
           produce void
@@ -130,5 +133,15 @@ export function main(): Int {
     },
   }
 
-  return 0
+  return Ok(0)
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }

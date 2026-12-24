@@ -13,14 +13,17 @@ import {
   ResourceLimit,
   Unsupported,
 } from "posix:system"
+import "uno:log"
+
+type TestFailure = TestFailure(message: String)
 
 type Probe = Passed | Failed
 
-function requiredPath(value: String): Path {
-  return match path.fromString(value: value) {
+function requiredPath(value: String): Result<Path, TestFailure> {
+  return Ok(match path.fromString(value: value) {
     Ok(pathValue) => pathValue,
-    Err(error) => panic("invalid fixture path: " + error.message),
-  }
+    Err(error) => try Err(TestFailure(message: "invalid fixture path: " + error.message)),
+  })
 }
 
 function writeFixture(pathValue: Path, contents: Bytes): Int {
@@ -36,7 +39,7 @@ function doubledBytes(of: Bytes, remaining: Int): Bytes {
   }
   let next = match remaining - 1 {
     Ok(value) => value,
-    Err(_) => panic("bounded-read fixture count invariant"),
+    Err(_) => remaining,
   }
   return doubledBytes(
     of: bytes.concat(left: of, right: of),
@@ -106,14 +109,14 @@ function directoryIsRejected(pathValue: Path, subject: String): Probe {
   }
 }
 
-export function main(): Int {
-  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => panic("fixture requires TMPDIR") }
-  let dataPath = requiredPath(value: tempRoot + "/uno-fs-bounded-read-data.bin")
-  let emptyPath = requiredPath(value: tempRoot + "/uno-fs-bounded-read-empty.bin")
-  let largePath = requiredPath(value: tempRoot + "/uno-fs-bounded-read-large.bin")
-  let directoryPath = requiredPath(value: tempRoot)
-  let data = bytes.fromIntList(of: [65, 0, 66, 255])
-  let largeData = doubledBytes(of: bytes.fromIntList(of: [65]), remaining: 21)
+function checks(): Result<Int, TestFailure> {
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => try Err(TestFailure(message: "fixture requires TMPDIR")) }
+  let dataPath = try requiredPath(value: tempRoot + "/uno-fs-bounded-read-data.bin")
+  let emptyPath = try requiredPath(value: tempRoot + "/uno-fs-bounded-read-empty.bin")
+  let largePath = try requiredPath(value: tempRoot + "/uno-fs-bounded-read-large.bin")
+  let directoryPath = try requiredPath(value: tempRoot)
+  let data = bytes.u8List(of: [65, 0, 66, 255])
+  let largeData = doubledBytes(of: bytes.u8(of: 65), remaining: 21)
   let dataSubject = path.display(path: dataPath)
   let emptySubject = path.display(path: emptyPath)
   let directorySubject = path.display(path: directoryPath)
@@ -122,52 +125,62 @@ export function main(): Int {
   let wroteLarge = writeFixture(pathValue: largePath, contents: largeData)
 
   if (wroteData != 0 || wroteEmpty != 0 || wroteLarge != 0) {
-    return 1
+    return Ok(1)
   }
 
   let exact = fs.readBytes(path: dataPath, maximumBytes: 4)
   if (exact != Ok(data)) {
-    return 2
+    return Ok(2)
   }
   if (resourceLimitIsContextual(
     result: fs.readBytes(path: dataPath, maximumBytes: 3),
     subject: dataSubject,
   ) != Passed) {
-    return 3
+    return Ok(3)
   }
   if (invalidBoundIsContextual(
     result: fs.readBytes(path: dataPath, maximumBytes: -1),
     subject: dataSubject,
   ) != Passed) {
-    return 4
+    return Ok(4)
   }
   if (invalidBoundIsContextual(
     result: fs.readBytes(path: dataPath, maximumBytes: 67108865),
     subject: dataSubject,
   ) != Passed) {
-    return 5
+    return Ok(5)
   }
   if (fs.readBytes(path: emptyPath, maximumBytes: 0) != Ok(bytes.empty)) {
-    return 6
+    return Ok(6)
   }
   if (resourceLimitIsContextual(
     result: fs.readBytes(path: dataPath, maximumBytes: 0),
     subject: dataSubject,
   ) != Passed) {
-    return 7
+    return Ok(7)
   }
   if (invalidTextIsContextual(pathValue: dataPath, subject: dataSubject) != Passed) {
-    return 8
+    return Ok(8)
   }
   if (directoryIsRejected(pathValue: directoryPath, subject: directorySubject) != Passed) {
-    return 9
+    return Ok(9)
   }
   if (emptySubject == "") {
-    return 10
+    return Ok(10)
   }
   if (fs.readBytes(path: largePath, maximumBytes: 2097152) != Ok(largeData)) {
-    return 11
+    return Ok(11)
   }
 
-  return 0
+  return Ok(0)
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }

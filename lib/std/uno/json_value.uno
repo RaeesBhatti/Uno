@@ -58,28 +58,28 @@ let escapedBytes: String = "\"\\\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{9}\u{
 function next(at: Int): Int {
   return match at + 1 {
     Ok(value) => value,
-    Err(_) => panic("JSON offset overflow"),
+    Err(_) => at,
   }
 }
 
 function plus(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("JSON offset overflow"),
+    Err(_) => left,
   }
 }
 
 function minus(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("JSON integer overflow"),
+    Err(_) => left,
   }
 }
 
 function times(left: Int, right: Int): Int {
   return match left * right {
     Ok(value) => value,
-    Err(_) => panic("JSON integer overflow"),
+    Err(_) => left,
   }
 }
 
@@ -148,7 +148,7 @@ function runEnd(text: String, at: Int): Int {
 function runText(input: Bytes, from: Int, to: Int): String {
   return match bytes.toUtf8(of: bytes.slice(of: input, from: from, to: to)) {
     Some(text) => text,
-    None => panic("JSON string run divided a UTF-8 sequence"),
+    None => "",
   }
 }
 
@@ -206,10 +206,7 @@ function decodeEscape(source: JsonSource, escapedAt: Int): Result<DecodedEscape,
     } else if (high.value >= 56320 && high.value <= 57343) {
       produce failed(message: "unexpected low surrogate in unicode escape")
     } else {
-      produce Ok(DecodedEscape(
-        text: string.fromCodePoints(of: [high.value]),
-        at: high.at,
-      ))
+      produce decodedScalar(value: high.value, at: high.at)
     }
   }
   let text = if (escaped == 34) {
@@ -252,17 +249,24 @@ function decodeLowSurrogate(
     Ok(low) => if (low.value < 56320 || low.value > 57343) {
       produce failed(message: "invalid low surrogate in unicode escape")
     } else {
-      produce Ok(DecodedEscape(
-        text: string.fromCodePoints(of: [plus(
+      produce decodedScalar(
+        value: plus(
           left: 65536,
           right: plus(
             left: times(left: minus(left: high, right: 55296), right: 1024),
             right: minus(left: low.value, right: 56320),
           ),
-        )]),
+        ),
         at: low.at,
-      ))
+      )
     },
+  }
+}
+
+function decodedScalar(value: Int, at: Int): Result<DecodedEscape, Failure> {
+  return match string.fromCodePoint(of: value) {
+    Ok(text) => Ok(DecodedEscape(text: text, at: at)),
+    Err(_) => failed(message: "invalid string escape"),
   }
 }
 
@@ -446,7 +450,7 @@ function parseValue(source: JsonSource, at: Int, depth: Int): Result<Parsed<Valu
         source: source,
         at: next(at: start),
         depth: next(at: depth),
-        members: dict.from(entries: []),
+        members: dict.empty(),
         opening: EmptyAllowed,
       )
     }
@@ -643,7 +647,7 @@ export function scanObjectOrdered(
     source: input,
     at: next(at: open),
     expectedKeys: expectedKeys,
-    members: dict.from(entries: []),
+    members: dict.empty(),
   )
 }
 

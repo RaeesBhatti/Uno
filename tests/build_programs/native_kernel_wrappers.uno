@@ -1,14 +1,22 @@
 import "uno:bytes" as bytes
 import "uno:time/date" as date
-import { Components } from "uno:time/date"
+import { Components, type Date } from "uno:time/date"
 import "posix:clock" as clock
 import "posix:io/fd" as stream
 import { type CloseStep, StreamClosed, StreamCloseFailed } from "posix:io/fd"
+import "posix:process"
+import "posix:io"
+
+/// Report a failed expectation and end the test program with status 1.
+function fail(message: String): Never {
+  io.eprint(message: message)
+  return process.exit(code: 1)
+}
 
 function requireClosed(step: CloseStep): void {
   return match step {
     StreamClosed => void,
-    StreamCloseFailed(error) => panic("stream close failed: " + error.message),
+    StreamCloseFailed(error) => fail(message: "stream close failed: " + error.message),
   }
 }
 
@@ -98,9 +106,15 @@ function dateAndClockProbe(unused: Int): Int {
     return 13
   }
 
-  let local = date.fromLocal(
+  return match date.fromLocal(
     parts: Components(year: 2024, month: 0, day: 2, hour: 3, minute: 4, second: 5, millisecond: 6),
-  )
+  ) {
+    Err(_) => 17,
+    Ok(local) => dateParts(local: local),
+  }
+}
+
+function dateParts(local: Date): Int {
   return match clock.monotonicMilliseconds(unused: 0) {
     Err(_) => 14,
     Ok(_) => match clock.sleepMilliseconds(milliseconds: 0) {

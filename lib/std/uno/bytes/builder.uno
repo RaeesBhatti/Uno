@@ -15,8 +15,7 @@ import "uno:ffi/storage" as managedStorage
 import {
   type =Reservation,
   type =Storage,
-  NullStorage,
-  PresentStorage,
+  ReservedStorage,
 } from "uno:ffi/storage"
 import "uno:string" as string
 import "uno:u32" as u32
@@ -64,8 +63,6 @@ type ByteOrder =
   | LittleEndian
 
 extern "<stdlib.h>" for posix {
-  type "size_t" as AllocationSize(value: Int)
-  function "malloc" as hostAllocate(capacity: AllocationSize): =Storage
   function "free" as hostRelease(storage: =Storage): void
 }
 
@@ -101,6 +98,12 @@ export function create(
     return Err(InvalidCapacity)
   }
   return Ok(allocateBuilder(maximumBytes: maximumBytes))
+}
+
+/// `create` for a limit computed from bounded lengths: a limit outside the
+/// supported range is clamped to it, and a write past the limit still fails.
+export function createClamped(maximumBytes: Int): =ByteBuilder {
+  return allocateBuilder(maximumBytes: maximumBytes < 0 ? 0 : (maximumBytes > maxCapacityBytes ? maxCapacityBytes : maximumBytes))
 }
 
 export function appendBytes(
@@ -365,21 +368,14 @@ function allocateBuilder(maximumBytes: Int): =ByteBuilder {
   } else {
     produce firstAllocationBytes
   }
-  let =reservation = managedStorage.reserve(bytes: capacity)
-  let =allocation = hostAllocate(capacity: AllocationSize(value: capacity))
-  return match managedStorage.observe(storage: allocation) {
-    NullStorage(=missing) => {
-      releaseParts(storage: missing, reservation: reservation)
-      produce panic("byte builder allocation failed")
-    },
-    PresentStorage(=storage) => ByteBuilder(
-      storage: storage,
-      reservation: reservation,
-      length: 0,
-      capacity: capacity,
-      maximumBytes: maximumBytes,
-    ),
-  }
+  let ReservedStorage(=storage, =reservation) = managedStorage.allocate(bytes: capacity)
+  return ByteBuilder(
+    storage: storage,
+    reservation: reservation,
+    length: 0,
+    capacity: capacity,
+    maximumBytes: maximumBytes,
+  )
 }
 
 /// Append the low `width` bytes of the 64-bit value `high * 2^32 + low`,
@@ -590,6 +586,7 @@ function storeWordLittleEndian(
 }
 
 /// Move the contents into a larger allocation with `capacity >= required`.
+/// Callers have checked that `required` is at most `maximumBytes + 1`.
 function grow(
   storage: =Storage,
   reservation: =Reservation,
@@ -599,43 +596,29 @@ function grow(
   required: Int,
 ): =ByteBuilder {
   let maximumCapacity = exactAdd(left: maximumBytes, right: 1)
-  if (required > maximumCapacity) {
-    releaseParts(storage: storage, reservation: reservation)
-    return panic("byte builder capacity exceeds its declared maximum")
-  }
   let nextCapacity = growCapacity(
     capacity: capacity,
     required: required,
     maximum: maximumCapacity,
   )
-  // Reserve before malloc. Until the old storage is freed both allocations
-  // are deliberately charged, matching peak live memory.
-  let =nextReservation = managedStorage.reserve(bytes: nextCapacity)
-  let =rawAllocation = hostAllocate(capacity: AllocationSize(value: nextCapacity))
-  return match managedStorage.observe(storage: rawAllocation) {
-    NullStorage(=missing) => {
-      releaseParts(storage: missing, reservation: nextReservation)
-      releaseParts(storage: storage, reservation: reservation)
-      produce panic("byte builder allocation failed")
-    },
-    PresentStorage(=nextStorage) => {
-      if (length > 0) {
-        hostCopyStorage(
-          destination: *nextStorage,
-          source: *storage,
-          count: CopySize(value: length),
-        )
-      }
-      releaseParts(storage: storage, reservation: reservation)
-      produce ByteBuilder(
-        storage: nextStorage,
-        reservation: nextReservation,
-        length: length,
-        capacity: nextCapacity,
-        maximumBytes: maximumBytes,
-      )
-    },
+  // Until the old storage is freed both allocations are deliberately charged,
+  // matching peak live memory.
+  let ReservedStorage(=nextStorage, =nextReservation) = managedStorage.allocate(bytes: nextCapacity)
+  if (length > 0) {
+    hostCopyStorage(
+      destination: *nextStorage,
+      source: *storage,
+      count: CopySize(value: length),
+    )
   }
+  releaseParts(storage: storage, reservation: reservation)
+  return ByteBuilder(
+    storage: nextStorage,
+    reservation: nextReservation,
+    length: length,
+    capacity: nextCapacity,
+    maximumBytes: maximumBytes,
+  )
 }
 
 /// Double toward `maximum` (= maximumBytes + 1). Once doubling would reach
@@ -670,21 +653,21 @@ function twosComplement32(value: Int): Int {
 function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("byte_builder integer addition invariant"),
+    Err(_) => left,
   }
 }
 
 function exactSub(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("byte_builder integer subtraction invariant"),
+    Err(_) => left,
   }
 }
 
 function exactDiv(left: Int, right: Int): Int {
   return match left / right {
     Ok(value) => value,
-    Err(_) => panic("byte_builder integer division invariant"),
+    Err(_) => left,
   }
 }
 

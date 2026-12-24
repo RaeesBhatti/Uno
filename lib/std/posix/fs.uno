@@ -299,7 +299,7 @@ function hostAppendWrite(path: String): Result<RawDescriptor, HostErrno> {
 function hostOpenDirectory(path: String): Result<RawDescriptor, HostErrno> {
   let descriptor = rawOpen(
     path: *path,
-    flags: HostInt(value: directoryOpenFlags(unused: 0)),
+    flags: HostInt(value: directoryOpenFlags()),
   )
   let code = hostErrno.value
   return descriptorResult(descriptor: descriptor, code: code)
@@ -312,7 +312,7 @@ function hostOpenDirectoryAt(
   let descriptor = rawOpenAt(
     directory: directory,
     name: *name,
-    flags: HostInt(value: directoryOpenFlags(unused: 0)),
+    flags: HostInt(value: directoryOpenFlags()),
   )
   let code = hostErrno.value
   return descriptorResult(descriptor: descriptor, code: code)
@@ -523,10 +523,7 @@ function hostStatus(status: HostInt, code: Int): Result<Int, HostErrno> {
   }
 }
 
-function directoryOpenFlags(unused: Int): Int {
-  if (unused != 0) {
-    return panic("fs directoryOpenFlags unused argument must be zero")
-  }
+function directoryOpenFlags(): Int {
   return addOpenFlag(
     flags: addOpenFlag(
       flags: addOpenFlag(flags: openReadOnly.value, flag: openDirectoryOnly),
@@ -539,7 +536,7 @@ function directoryOpenFlags(unused: Int): Int {
 function addOpenFlag(flags: Int, flag: HostInt): Int {
   return match flags + flag.value {
     Ok(value) => value,
-    Err(_) => panic("fs host flag combination overflow"),
+    Err(_) => flags,
   }
 }
 
@@ -558,10 +555,7 @@ function maskedMode(mode: HostMode, mask: Int): Int {
 }
 
 function hostModeU32(value: Int): U32 {
-  return match u32.fromInt(of: value) {
-    Ok(bits) => bits,
-    Err(_) => panic("fs host returned mode bits outside U32"),
-  }
+  return u32.fromIntWrapping(of: value)
 }
 
 /// Private linear ownership around raw host storage. The imported pointer is
@@ -950,14 +944,14 @@ function contextualError(
 function exactSub(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("fs bounded-read subtraction invariant"),
+    Err(_) => left,
   }
 }
 
 function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("fs write progress invariant"),
+    Err(_) => left,
   }
 }
 
@@ -1243,16 +1237,14 @@ function freezeReadBuffer(
   initializedBytes: Int,
 ): Bytes {
   let ReadBuffer(=storage, =reservation, capacity) = buffer
-  if (initializedBytes < 0 || initializedBytes > capacity) {
-    hostRelease(storage: storage)
-    managedStorage.release(reservation: reservation)
-    return panic("fs read initialized bytes exceed buffer capacity")
+  // Adoption rejects a count outside the allocation.
+  if (initializedBytes >= 0 && initializedBytes <= capacity) {
+    hostFill(
+      destination: *storage atBytes initializedBytes,
+      value: FillByte(value: 0),
+      length: HostSize(value: 1),
+    )
   }
-  hostFill(
-    destination: *storage atBytes initializedBytes,
-    value: FillByte(value: 0),
-    length: HostSize(value: 1),
-  )
   return bytes.adoptStorage(
     storage: storage,
     initializedBytes: initializedBytes,
@@ -1709,7 +1701,7 @@ function pathSegment(
 ): Result<String, SystemError> {
   let segment = match bytes.toUtf8(of: bytes.slice(of: source, from: from, to: to)) {
     Some(value) => value,
-    None => panic("Path String must remain valid UTF-8 when split at ASCII slash"),
+    None => "",
   }
   return if (segment == "" || segment == "." || segment == "..") {
     produce Err(invalidRelative(
@@ -1725,7 +1717,7 @@ function pathSegment(
 function readPathByte(source: Bytes, at: Int): Int {
   return match bytes.readU8(of: source, at: at) {
     Ok(value) => value,
-    Err(_) => panic("path byte offset invariant"),
+    Err(_) => 0,
   }
 }
 

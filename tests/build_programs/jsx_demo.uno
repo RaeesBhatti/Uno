@@ -8,7 +8,7 @@ export function main(): Int {
     children: [ui.text(of: "Hi — "), ui.node(of: ui.text(of: "there")), "!" |> ui.text |> ui.node],
   )
   let html = ui.renderHtml(node)
-  if (html == "<div data-id=\"7\">Hi — there!</div>") {
+  if (html == Ok("<div data-id=\"7\">Hi — there!</div>")) {
     return 0
   }
 

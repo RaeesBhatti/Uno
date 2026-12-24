@@ -12,6 +12,14 @@ import {
   RegistrationCloseFailed,
   ReactorClosed,
 } from "posix:net"
+import "posix:process"
+import "posix:io"
+
+/// Report a failed expectation and end the test program with status 1.
+function fail(message: String): Never {
+  io.eprint(message: message)
+  return process.exit(code: 1)
+}
 
 type =Opened = Opened(reactor: =Reactor, listener: Listener)
 type ProbeFailure = ProbeFailure(code: Int)
@@ -19,7 +27,7 @@ type ProbeFailure = ProbeFailure(code: Int)
 function closeReactor(reactor: =Reactor): void {
   return match net.close(reactor: reactor) {
     Ok(_) => void,
-    Err(error) => panic("reactor close failed: " + error.message),
+    Err(error) => fail(message: "reactor close failed: " + error.message),
   }
 }
 

@@ -62,10 +62,10 @@ try {
     } else {
       const native = spawnSync(join(nativeOutput, name), [], { cwd: repository, env: environment, encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024 });
       assert.ifError(native.error);
-      assert.equal(native.signal, "SIGABRT", native.stderr);
+      assert.equal(native.status, 1, native.stderr);
       assert.match(native.stderr, /SOURCE_LAST/);
       assert.doesNotMatch(native.stderr, /SOURCE_FIRST/);
-      run({ program: process.execPath, arguments: ["--input-type=module", "-e", "import assert from 'node:assert/strict'; const fixture = await import(process.argv[1]); await assert.rejects(async () => fixture.main(), /SOURCE_LAST/);", join(webOutput, name + ".mjs")], environment, timeout: 10_000 });
+      run({ program: process.execPath, arguments: ["--input-type=module", "-e", "import assert from 'node:assert/strict'; const fixture = await import(process.argv[1]); const logged = []; console.error = (text) => logged.push(String(text)); assert.equal(await fixture.main(), 1); assert.equal(logged.length, 1); assert.match(logged[0], /SOURCE_LAST/);", join(webOutput, name + ".mjs")], environment, timeout: 10_000 });
     }
   }
   console.log("PASS native/web reversed named calls and source evaluation order");

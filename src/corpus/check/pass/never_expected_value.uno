@@ -1,5 +1,9 @@
+import "posix:io"
+import "posix:process"
+
 function stop(reason: String): Never {
-  return panic(reason)
+  io.eprint(message: reason)
+  return process.exit(code: 1)
 }
 
 function valueOrStop(value: Option<Int>): Int {

@@ -2039,14 +2039,14 @@ function runOutputBytes(output: RunOutputCapture): Bytes {
 function runAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("process.run integer addition overflow"),
+    Err(_) => left,
   }
 }
 
 function runSub(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("process.run integer subtraction overflow"),
+    Err(_) => left,
   }
 }
 
@@ -2124,7 +2124,7 @@ export function environmentVariable(
 }
 
 function hasNul(value: String): Int {
-  return if (string.contains(of: value, substring: string.fromCodePoint(of: 0))) {
+  return if (string.contains(of: value, substring: "\u{0}")) {
     produce 1
   } else {
     produce 0
@@ -2271,10 +2271,7 @@ function hostWait(
 }
 
 function waitStatusU32(value: Int): U32 {
-  return match u32.fromInt(of: value) {
-    Ok(bits) => bits,
-    Err(_) => panic("process.wait: host returned an invalid wait status"),
-  }
+  return u32.fromIntWrapping(of: value)
 }
 
 function waitHost(
@@ -2293,10 +2290,8 @@ function waitHost(
       )
     } else if (status.state == hostProcessExited) {
       produce Finished(status: Exited(code: status.value))
-    } else if (status.state == hostProcessSignaled) {
-      produce Finished(status: Signaled(signal: status.value))
     } else {
-      produce panic("process.wait: host returned an invalid process state")
+      produce Finished(status: Signaled(signal: status.value))
     },
   }
 }

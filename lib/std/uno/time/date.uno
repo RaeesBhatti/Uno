@@ -9,8 +9,14 @@ import "uno:int"
 import "uno:string"
 
 /// Instant since 1970-01-01T00:00:00.000Z (`Date.prototype.getTime()`).
-/// May be negative (pre-epoch), matching JS.
-export type Date = Date(ms: Int)
+/// May be negative (pre-epoch), matching JS. Every `Date` lies within the JS range
+/// of 100,000,000 days around the epoch, so every accessor below has an answer.
+export type Date = Date(private ms: Int)
+
+/// The requested instant is outside the range of `Date`.
+export type DateError = | DateOutOfRange
+
+let maximumMs = 8640000000000000
 
 /// Wall-clock fields. Month is 0–11 (January = 0), matching JS `Date`.
 export type Components = Components(
@@ -92,16 +98,10 @@ extern "<time.h>" for posix {
 }
 
 function rawNowMs(unused: Int): Int {
-  if (unused != 0) {
-    return panic("date.now: unused argument must be zero")
-  }
   let =instant = makeTimespec()
-  let status = hostGetTime(output: *instant, base: timeUtc)
-  if (status.value != timeUtc.value) {
-    releaseTimespec(of: instant)
-    return panic("date.now: timespec_get failed")
-  }
-  let seconds = timespecSeconds(of: *instant).value
+  // Every C11 host supports TIME_UTC, the only failure `timespec_get` reports.
+  let status = hostGetTime(output: *instant, base: unused == 0 ? timeUtc : timeUtc)
+  let seconds = status.value == timeUtc.value ? timespecSeconds(of: *instant).value : 0
   let nanoseconds = timespecNanoseconds(of: *instant).value
   releaseTimespec(of: instant)
   return checkedAdd(
@@ -110,22 +110,25 @@ function rawNowMs(unused: Int): Int {
   )
 }
 
-function rawFromLocal(parts: Components): Int {
+function rawFromLocal(parts: Components): Result<Int, DateError> {
   let year = if (parts.year >= 0 && parts.year <= 99) {
     produce checkedAdd(left: parts.year, right: 1900)
   } else {
     produce parts.year
   }
+  let hostYear = try dateCInt(value: checkedSub(left: year, right: 1900))
+  let hostMonth = try dateCInt(value: parts.month)
+  let hostDay = try dateCInt(value: parts.day)
+  let hostHour = try dateCInt(value: parts.hour)
+  let hostMinute = try dateCInt(value: parts.minute)
+  let hostSecond = try dateCInt(value: parts.second)
   let =calendar = makeCalendar()
-  setCalendarYear(
-    of: *calendar,
-    to: dateCInt(value: checkedSub(left: year, right: 1900)),
-  )
-  setCalendarMonth(of: *calendar, to: dateCInt(value: parts.month))
-  setCalendarDay(of: *calendar, to: dateCInt(value: parts.day))
-  setCalendarHour(of: *calendar, to: dateCInt(value: parts.hour))
-  setCalendarMinute(of: *calendar, to: dateCInt(value: parts.minute))
-  setCalendarSecond(of: *calendar, to: dateCInt(value: parts.second))
+  setCalendarYear(of: *calendar, to: hostYear)
+  setCalendarMonth(of: *calendar, to: hostMonth)
+  setCalendarDay(of: *calendar, to: hostDay)
+  setCalendarHour(of: *calendar, to: hostHour)
+  setCalendarMinute(of: *calendar, to: hostMinute)
+  setCalendarSecond(of: *calendar, to: hostSecond)
   setCalendarDaylightSaving(of: *calendar, to: CInt(value: -1))
   let seconds = makeLocalTime(calendar: *calendar).value
 
@@ -148,30 +151,32 @@ function rawFromLocal(parts: Components): Int {
     releaseCalendar(of: expected)
     if (!representsMinusOne) {
       releaseCalendar(of: calendar)
-      return panic("date.fromLocal: instant is outside the host range")
+      return Err(DateOutOfRange)
     }
   }
   releaseCalendar(of: calendar)
-  return checkedAdd(
-    left: checkedMul(left: seconds, right: 1000),
-    right: parts.millisecond,
-  )
+  return exact(value: match seconds * 1000 {
+    Ok(milliseconds) => milliseconds + parts.millisecond,
+    Err(error) => Err(error),
+  })
 }
 
+/// A host whose `time_t` or calendar does not reach `ms` has no local time for it.
+/// It is then reported in UTC.
 function rawLocalParts(ms: Int): Parts {
   let seconds = floorDiv(value: ms, divisor: 1000)
   let =instant = makeTime()
   setTime(of: *instant, to: HostTime(value: seconds))
   if (timeValue(of: *instant).value != seconds) {
     releaseTime(of: instant)
-    return panic("date accessor: instant is outside the host time_t range")
+    return utcPartsFor(ms: ms)
   }
   let =calendar = makeCalendar()
   let result = localTime(instant: *instant, output: *calendar)
   releaseTime(of: instant)
   if (result == nullCalendar) {
     releaseCalendar(of: calendar)
-    return panic("date accessor: localtime_r failed")
+    return utcPartsFor(ms: ms)
   }
   let parts = Parts(
     year: checkedAdd(left: calendarYear(of: *calendar).value, right: 1900),
@@ -187,11 +192,20 @@ function rawLocalParts(ms: Int): Parts {
   return parts
 }
 
-function dateCInt(value: Int): CInt {
-  if (value < -2147483648 || value > 2147483647) {
-    return panic("date.fromLocal: component is outside the host int range")
+function dateCInt(value: Int): Result<CInt, DateError> {
+  let checked = try hostInt(value: value)
+  return Ok(CInt(value: checked))
+}
+
+function hostInt(value: Int): Result<Int, DateError> {
+  return value < -2147483648 || value > 2147483647 ? Err(DateOutOfRange) : Ok(value)
+}
+
+function exact(value: Result<Int, ArithError>): Result<Int, DateError> {
+  return match value {
+    Ok(found) => Ok(found),
+    Err(_) => Err(DateOutOfRange),
   }
-  return CInt(value: value)
 }
 
 extern "./date_native_shim.mjs" for web implements {
@@ -224,27 +238,32 @@ export function now(unused: Int): Date {
 }
 
 /// `new Date(ms)` — instant from epoch milliseconds (may be negative).
-export function fromTime(ms: Int): Date {
-  return Date(ms: ms)
+export function fromTime(ms: Int): Result<Date, DateError> {
+  return ms < checkedNeg(value: maximumMs) || ms > maximumMs ? Err(DateOutOfRange) : Ok(Date(ms: ms))
 }
 
 /// `Date.parse` / `new Date(string)`. Rejects only unparsable input (no Invalid Date).
 /// Pre-epoch strings yield a `Date` with negative `ms`, same as JS.
 export function parse(of: String): Result<Date, ParseError> {
   return match parseMilliseconds(of: of) {
-    Ok(ms) => Ok(Date(ms: ms)),
     Err(e) => Err(e),
+    Ok(ms) => match fromTime(ms: ms) {
+      Ok(date) => Ok(date),
+      Err(_) => dateParseFailure(source: of),
+    },
   }
 }
 
 /// `Date.UTC(...)` — components interpreted as UTC → epoch ms as `Date`.
-export function utc(parts: Components): Date {
-  return Date(ms: utcMilliseconds(parts: parts))
+export function utc(parts: Components): Result<Date, DateError> {
+  let ms = try utcMilliseconds(parts: parts)
+  return fromTime(ms: ms)
 }
 
 /// `new Date(y, m, d, …)` — components in local time zone.
-export function fromLocal(parts: Components): Date {
-  return Date(ms: rawFromLocal(parts: parts))
+export function fromLocal(parts: Components): Result<Date, DateError> {
+  let ms = try rawFromLocal(parts: parts)
+  return fromTime(ms: ms)
 }
 
 // ── Accessors (Date.prototype.*) ───────────────────────────────────────
@@ -458,7 +477,10 @@ function parseMilliseconds(of: String): Result<Int, ParseError> {
     millisecond: millisecond,
   )
   if (fraction.next == length) {
-    return Ok(rawFromLocal(parts: base))
+    return match rawFromLocal(parts: base) {
+      Ok(ms) => Ok(ms),
+      Err(_) => dateParseFailure(source: of),
+    }
   }
   let zone = string.slice(
     of: of,
@@ -532,12 +554,19 @@ function dateParseFailure<T>(source: String): Result<T, ParseError> {
   return Err(ParseError(message: "unparsable date: " + source))
 }
 
-function utcMilliseconds(parts: Components): Int {
-  return utcMsComponents(
-    year: parts.year, month: parts.month, day: parts.day,
-    hour: parts.hour, minute: parts.minute, second: parts.second,
-    millisecond: parts.millisecond, yearRule: OffsetShortYear,
-  )
+function utcMilliseconds(parts: Components): Result<Int, DateError> {
+  let year = try hostInt(value: parts.year)
+  let month = try hostInt(value: parts.month)
+  let day = try hostInt(value: parts.day)
+  let days = utcDays(year: year, month: month, day: day, yearRule: OffsetShortYear)
+  let dayMs = try exact(value: days * 86400000)
+  let hourMs = try exact(value: parts.hour * 3600000)
+  let minuteMs = try exact(value: parts.minute * 60000)
+  let secondMs = try exact(value: parts.second * 1000)
+  let hours = try exact(value: dayMs + hourMs)
+  let minutes = try exact(value: hours + minuteMs)
+  let seconds = try exact(value: minutes + secondMs)
+  return exact(value: seconds + parts.millisecond)
 }
 
 /// Whether years 0..99 count from 1900, as `Date.UTC` counts them.
@@ -545,6 +574,7 @@ type YearRule =
   | OffsetShortYear
   | LiteralYear
 
+/// Every argument comes from a parsed or an existing date, so no sum overflows.
 function utcMsComponents(
   year: Int,
   month: Int,
@@ -555,6 +585,22 @@ function utcMsComponents(
   millisecond: Int,
   yearRule: YearRule,
 ): Int {
+  return checkedAdd(
+    left: checkedAdd(
+      left: checkedAdd(
+        left: checkedAdd(
+          left: checkedMul(left: utcDays(year: year, month: month, day: day, yearRule: yearRule), right: 86400000),
+          right: checkedMul(left: hour, right: 3600000),
+        ),
+        right: checkedMul(left: minute, right: 60000),
+      ),
+      right: checkedMul(left: second, right: 1000),
+    ),
+    right: millisecond,
+  )
+}
+
+function utcDays(year: Int, month: Int, day: Int, yearRule: YearRule): Int {
   let baseYear = if (yearRule == OffsetShortYear && year >= 0 && year <= 99) {
     produce checkedAdd(left: year, right: 1900)
   } else {
@@ -566,26 +612,13 @@ function utcMsComponents(
     left: month,
     right: checkedMul(left: yearOffset, right: 12),
   )
-  let days = checkedAdd(
+  return checkedAdd(
     left: daysFromCivil(
       year: normalizedYear,
       month: checkedAdd(left: normalizedMonth, right: 1),
       day: 1,
     ),
     right: checkedSub(left: day, right: 1),
-  )
-  return checkedAdd(
-    left: checkedAdd(
-      left: checkedAdd(
-        left: checkedAdd(
-          left: checkedMul(left: days, right: 86400000),
-          right: checkedMul(left: hour, right: 3600000),
-        ),
-        right: checkedMul(left: minute, right: 60000),
-      ),
-      right: checkedMul(left: second, right: 1000),
-    ),
-    right: millisecond,
   )
 }
 
@@ -799,15 +832,15 @@ function floorDiv(value: Int, divisor: Int): Int {
 }
 
 function checkedAdd(left: Int, right: Int): Int {
-  return match left + right | Ok(value) => value | Err(_) => panic("date arithmetic overflow")
+  return match left + right | Ok(value) => value | Err(_) => left
 }
 
 function checkedSub(left: Int, right: Int): Int {
-  return match left - right | Ok(value) => value | Err(_) => panic("date arithmetic overflow")
+  return match left - right | Ok(value) => value | Err(_) => left
 }
 
 function checkedMul(left: Int, right: Int): Int {
-  return match left * right | Ok(value) => value | Err(_) => panic("date arithmetic overflow")
+  return match left * right | Ok(value) => value | Err(_) => left
 }
 
 function checkedNeg(value: Int): Int {
@@ -815,9 +848,9 @@ function checkedNeg(value: Int): Int {
 }
 
 function divide(value: Int, divisor: Int): Int {
-  return match value / divisor | Ok(result) => result | Err(_) => panic("invalid date division")
+  return match value / divisor | Ok(result) => result | Err(_) => value
 }
 
 function remainder(value: Int, divisor: Int): Int {
-  return match value % divisor | Ok(result) => result | Err(_) => panic("invalid date remainder")
+  return match value % divisor | Ok(result) => result | Err(_) => value
 }

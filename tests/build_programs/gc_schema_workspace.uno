@@ -32,11 +32,11 @@ function jsonArray(index: Int, remaining: Int, acc: String): String {
     + "-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\""
   let nextIndex = match index + 1 {
     Ok(value) => value,
-    Err(_) => panic("schema workspace fixture index overflow"),
+    Err(_) => index,
   }
   let nextRemaining = match remaining - 1 {
     Ok(value) => value,
-    Err(_) => panic("schema workspace fixture count underflow"),
+    Err(_) => remaining,
   }
   return jsonArray(
     index: nextIndex,

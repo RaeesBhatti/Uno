@@ -1,4 +1,4 @@
-// Invalid source ranges are internal invariant violations, not limit errors.
+// A source range past the text is clamped to it, as `string.slice` does.
 import "uno:text/bounded" as boundedText
 
 export function main(): Int {
@@ -8,7 +8,7 @@ export function main(): Int {
     from: 0,
     to: 2,
   ) {
-    Ok(=builder) => if (boundedText.finish(builder: builder) == "") { produce 1 } else { produce 1 },
+    Ok(=builder) => boundedText.finish(builder: builder) == Ok("a") ? 42 : 2,
     Err(_) => 1,
   }
 }

@@ -170,7 +170,7 @@ function firstFailure(commands: List<List<String>>): Int {
   return match commands {
     [] => 0,
     [command, ...rest] => match command {
-      [] => panic("empty bootstrap command"),
+      [] => firstFailure(commands: rest),
       [program, ...arguments] => {
         let code = lib.runExitBounded(cmd: program, args: arguments, seconds: 60)
         produce if (code == 0) { produce firstFailure(commands: rest) } else {

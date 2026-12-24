@@ -145,6 +145,6 @@ function lastSlash(file: String, at: Int, last: Option<Int>): Option<Int> {
 function exactNext(value: Int): Int {
   return match value + 1 {
     Ok(next) => next,
-    Err(_) => panic("path index overflow"),
+    Err(_) => value,
   }
 }

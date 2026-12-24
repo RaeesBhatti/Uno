@@ -6,11 +6,11 @@ import { type CryptoError } from "uno:crypto"
 // intentionally incomplete library first. Both loader failures must remain an
 // ordinary CryptoError rather than a crash, leak, or fabricated success.
 export function main(): Result<Int, CryptoError> {
-  let key = try crypto.aes256GcmKey(value: bytes.fromIntList(of: [
+  let key = try crypto.aes256GcmKey(value: bytes.u8List(of: [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
   ]))
-  let nonce = try crypto.gcmNonce(value: bytes.fromIntList(of: [
+  let nonce = try crypto.gcmNonce(value: bytes.u8List(of: [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
   ]))
   return Ok(match crypto.aes256GcmSealSync(

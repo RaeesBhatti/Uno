@@ -20,6 +20,9 @@ import "uno:list" as list
 import "uno:string"
 import "posix:env" as env
 import "posix:io"
+import "uno:log"
+
+type TestFailure = TestFailure(message: String)
 
 // Streaming SHA-1, SHA-256, HMAC-SHA-256 and AES-256-GCM against Node
 // node:crypto vectors (createHash/createHmac/createCipheriv over the same
@@ -93,32 +96,32 @@ let oracles: List<Oracle> = [
   Oracle(name: "gcm.medium.sealed256", hex: "c3c4e96736c18620acb67bfd37c131e84fa33382b9dfd4647a92367f25ad0d78"),
 ]
 
-function oracle(name: String): String {
+function oracle(name: String): Result<String, TestFailure> {
   return lookup(entries: oracles, name: name)
 }
 
-function lookup(entries: List<Oracle>, name: String): String {
-  return match entries {
-    [] => panic("missing streaming oracle " + name),
+function lookup(entries: List<Oracle>, name: String): Result<String, TestFailure> {
+  return Ok(match entries {
+    [] => try Err(TestFailure(message: "missing streaming oracle " + name)),
     [entry, ...rest] => if (entry.name == name) {
       produce entry.hex
     } else {
-      produce lookup(entries: rest, name: name)
+      produce try lookup(entries: rest, name: name)
     },
-  }
+  })
 }
 
 function add(left: Int, right: Int): Int {
-  return match left + right | Ok(value) => value | Err(_) => panic("test arithmetic overflow")
+  return match left + right | Ok(value) => value | Err(_) => left
 }
 
 function sub(left: Int, right: Int): Int {
-  return match left - right | Ok(value) => value | Err(_) => panic("test arithmetic overflow")
+  return match left - right | Ok(value) => value | Err(_) => left
 }
 
 // value[i] = (i * multiplier + offset) mod 256, which includes NUL bytes.
 function pattern(count: Int, multiplier: Int, offset: Int): Bytes {
-  return bytes.fromIntList(of: patternList(
+  return bytes.u8List(of: patternList(
     at: sub(left: count, right: 1),
     multiplier: multiplier,
     offset: offset,
@@ -130,7 +133,7 @@ function patternList(at: Int, multiplier: Int, offset: Int, acc: List<Int>): Lis
   if (at < 0) {
     return acc
   }
-  let product = match at * multiplier | Ok(value) => value | Err(_) => panic("pattern overflow")
+  let product = match at * multiplier | Ok(value) => value | Err(_) => at
   let value = match add(left: product, right: offset) % 256 | Ok(found) => found | Err(_) => 0
   return patternList(
     at: sub(left: at, right: 1),
@@ -233,7 +236,7 @@ function modeName(mode: Int): String {
 let keys: List<NamedBytes> = [
   NamedBytes(name: "none", value: bytes.empty),
   NamedBytes(name: "short", value: bytes.fromUtf8(of: "key")),
-  NamedBytes(name: "nul", value: bytes.fromIntList(of: [0, 1, 0])),
+  NamedBytes(name: "nul", value: bytes.u8List(of: [0, 1, 0])),
   NamedBytes(name: "block", value: doubled(of: bytes.fromUtf8(of: "k"), times: 6)),
   NamedBytes(name: "long", value: bytes.concat(
     left: doubled(of: bytes.fromUtf8(of: "k"), times: 6),
@@ -242,23 +245,23 @@ let keys: List<NamedBytes> = [
   NamedBytes(name: "huge", value: pattern(count: 1024, multiplier: 13, offset: 5)),
 ]
 
-function digestCase(message: NamedBytes, mode: Int): Int {
+function digestCase(message: NamedBytes, mode: Int): Result<Int, TestFailure> {
   let suffix = message.name + " " + modeName(mode: mode)
   let sha1 = checkHex(
     label: "sha1 " + suffix,
     actual: crypto.sha1Finish(hasher: feedSha1(hasher: crypto.sha1Start(), data: message.value, at: 0, step: 0, mode: mode)),
-    expected: oracle(name: "sha1." + message.name),
+    expected: try oracle(name: "sha1." + message.name),
   )
   let sha256 = checkHex(
     label: "sha256 " + suffix,
     actual: crypto.sha256Finish(hasher: feedSha256(hasher: crypto.sha256Start(), data: message.value, at: 0, step: 0, mode: mode)),
-    expected: oracle(name: "sha256." + message.name),
+    expected: try oracle(name: "sha256." + message.name),
   )
-  return add(left: add(left: sha1, right: sha256), right: hmacCases(keys: keys, message: message, mode: mode))
+  return Ok(add(left: add(left: sha1, right: sha256), right: try hmacCases(keys: keys, message: message, mode: mode)))
 }
 
-function hmacCases(keys: List<NamedBytes>, message: NamedBytes, mode: Int): Int {
-  return match keys {
+function hmacCases(keys: List<NamedBytes>, message: NamedBytes, mode: Int): Result<Int, TestFailure> {
+  return Ok(match keys {
     [] => 0,
     [key, ...rest] => add(
       left: checkHex(
@@ -270,27 +273,27 @@ function hmacCases(keys: List<NamedBytes>, message: NamedBytes, mode: Int): Int 
           step: 0,
           mode: mode,
         )),
-        expected: oracle(name: "hmac." + key.name + "." + message.name),
+        expected: try oracle(name: "hmac." + key.name + "." + message.name),
       ),
-      right: hmacCases(keys: rest, message: message, mode: mode),
+      right: try hmacCases(keys: rest, message: message, mode: mode),
     ),
-  }
+  })
 }
 
-function digestMessages(messages: List<NamedBytes>): Int {
-  return match messages {
+function digestMessages(messages: List<NamedBytes>): Result<Int, TestFailure> {
+  return Ok(match messages {
     [] => 0,
     [message, ...rest] => {
-      let whole = digestCase(message: message, mode: 0)
-      let uneven = digestCase(message: message, mode: 2)
+      let whole = try digestCase(message: message, mode: 0)
+      let uneven = try digestCase(message: message, mode: 2)
       let bytewise = if (bytes.length(of: message.value) <= 1000) {
-        produce digestCase(message: message, mode: 1)
+        produce try digestCase(message: message, mode: 1)
       } else {
         produce 0
       }
-      produce add(left: add(left: whole, right: uneven), right: add(left: bytewise, right: digestMessages(messages: rest)))
+      produce add(left: add(left: whole, right: uneven), right: add(left: bytewise, right: try digestMessages(messages: rest)))
     },
-  }
+  })
 }
 
 function repeatSha256(hasher: =Sha256Hasher, chunk: Bytes, remaining: Int): =Sha256Hasher {
@@ -316,11 +319,11 @@ function repeatHmac(mac: =HmacSha256, chunk: Bytes, remaining: Int): =HmacSha256
 }
 
 // 70 x 1 MiB: the stream exceeds the one-shot 64 MiB input bound.
-function largeStreams(mebibyte: Bytes): Int {
+function largeStreams(mebibyte: Bytes): Result<Int, TestFailure> {
   let sha = checkHex(
     label: "sha256 70 MiB stream",
     actual: crypto.sha256Finish(hasher: repeatSha256(hasher: crypto.sha256Start(), chunk: mebibyte, remaining: 70)),
-    expected: oracle(name: "sha256.70mib"),
+    expected: try oracle(name: "sha256.70mib"),
   )
   let mac = checkHex(
     label: "hmac 70 MiB stream",
@@ -329,9 +332,9 @@ function largeStreams(mebibyte: Bytes): Int {
       chunk: mebibyte,
       remaining: 70,
     )),
-    expected: oracle(name: "hmac.70mib"),
+    expected: try oracle(name: "hmac.70mib"),
   )
-  return add(left: sha, right: mac)
+  return Ok(add(left: sha, right: mac))
 }
 
 type =SealFeed =
@@ -409,18 +412,18 @@ function streamOpen(key: Aes256GcmKey, nonce: GcmNonce, ciphertext: Bytes, tag: 
 }
 
 // Large values are compared by SHA-256 so hex encoding stays small.
-function fingerprint(of: Bytes): String {
-  return match crypto.sha256Sync(of: of) {
+function fingerprint(of: Bytes): Result<String, TestFailure> {
+  return Ok(match crypto.sha256Sync(of: of) {
     Ok(digest) => crypto.encodeHex(of: digest),
-    Err(error) => panic("fingerprint: " + error.message),
-  }
+    Err(error) => try Err(TestFailure(message: "fingerprint: " + error.message)),
+  })
 }
 
-function opens(label: String, result: Result<Bytes, CryptoError>, expected: Bytes): Int {
-  return match result {
-    Ok(value) => check(label: label, passed: fingerprint(of: value) == fingerprint(of: expected) ? Holds : Broken),
+function opens(label: String, result: Result<Bytes, CryptoError>, expected: Bytes): Result<Int, TestFailure> {
+  return Ok(match result {
+    Ok(value) => check(label: label, passed: (try fingerprint(of: value)) == (try fingerprint(of: expected)) ? Holds : Broken),
     Err(error) => check(label: label + ": " + error.message, passed: Broken),
-  }
+  })
 }
 
 // Authentication failures must surface as the opener's CryptoError.
@@ -435,38 +438,38 @@ function rejects(label: String, result: Result<Bytes, CryptoError>): Int {
 }
 
 function flipFirst(of: Bytes): Bytes {
-  let first = match bytes.readU8(of: of, at: 0) | Ok(value) => value | Err(_) => panic("flip of empty bytes")
+  let first = match bytes.readU8(of: of, at: 0) | Ok(value) => value | Err(_) => 0
   let flipped = match first % 2 | Ok(0) => add(left: first, right: 1) | _ => sub(left: first, right: 1)
   return bytes.concat(
-    left: bytes.fromIntList(of: [flipped]),
+    left: bytes.u8(of: flipped),
     right: bytes.slice(of: of, from: 1, to: bytes.length(of: of)),
   )
 }
 
 type GcmCase = GcmCase(name: String, plaintext: Bytes, associatedData: Bytes)
 
-function gcmCase(key: Aes256GcmKey, nonce: GcmNonce, gcm: GcmCase, mode: Int): Int {
+function gcmCase(key: Aes256GcmKey, nonce: GcmNonce, gcm: GcmCase, mode: Int): Result<Int, TestFailure> {
   let label = "gcm " + gcm.name + " " + modeName(mode: mode)
-  return match streamSeal(key: key, nonce: nonce, plaintext: gcm.plaintext, associatedData: gcm.associatedData, mode: mode) {
+  return Ok(match streamSeal(key: key, nonce: nonce, plaintext: gcm.plaintext, associatedData: gcm.associatedData, mode: mode) {
     Err(error) => check(label: label + " seal: " + error.message, passed: Broken),
     Ok(sealing) => {
       let sealed = bytes.concat(left: sealing.ciphertext, right: sealing.tag)
-      let tag = check(label: label + " node tag", passed: crypto.encodeHex(of: sealing.tag) == oracle(name: "gcm." + gcm.name + ".tag") ? Holds : Broken)
-      let node = checkHex(label: label + " node sealed", actual: crypto.sha256Sync(of: sealed), expected: oracle(name: "gcm." + gcm.name + ".sealed256"))
+      let tag = check(label: label + " node tag", passed: crypto.encodeHex(of: sealing.tag) == (try oracle(name: "gcm." + gcm.name + ".tag")) ? Holds : Broken)
+      let node = checkHex(label: label + " node sealed", actual: crypto.sha256Sync(of: sealed), expected: try oracle(name: "gcm." + gcm.name + ".sealed256"))
       let oneShotSeal = check(label: label + " one-shot seal", passed: match crypto.aes256GcmSealSync(
         key: key, nonce: nonce, plaintext: gcm.plaintext, associatedData: gcm.associatedData,
       ) {
-        Ok(value) => fingerprint(of: crypto.sealedBytes(sealed: value)) == fingerprint(of: sealed) ? Holds : Broken,
+        Ok(value) => (try fingerprint(of: crypto.sealedBytes(sealed: value))) == (try fingerprint(of: sealed)) ? Holds : Broken,
         Err(_) => Broken,
       })
       let oneShotOpen = check(label: label + " one-shot open", passed: match crypto.aes256GcmSealed(value: sealed) {
         Err(_) => Broken,
         Ok(wire) => match crypto.aes256GcmOpenSync(key: key, nonce: nonce, sealed: wire, associatedData: gcm.associatedData) {
-          Ok(value) => fingerprint(of: value) == fingerprint(of: gcm.plaintext) ? Holds : Broken,
+          Ok(value) => (try fingerprint(of: value)) == (try fingerprint(of: gcm.plaintext)) ? Holds : Broken,
           Err(_) => Broken,
         },
       })
-      let opened = opens(
+      let opened = try opens(
         label: label + " stream open",
         result: streamOpen(key: key, nonce: nonce, ciphertext: sealing.ciphertext, tag: sealing.tag, associatedData: gcm.associatedData, mode: mode),
         expected: gcm.plaintext,
@@ -481,7 +484,7 @@ function gcmCase(key: Aes256GcmKey, nonce: GcmNonce, gcm: GcmCase, mode: Int): I
         right: add(left: opened, right: negatives),
       )
     },
-  }
+  })
 }
 
 function gcmNegatives(key: Aes256GcmKey, nonce: GcmNonce, gcm: GcmCase, sealing: Sealing, label: String): Int {
@@ -506,26 +509,26 @@ function gcmNegatives(key: Aes256GcmKey, nonce: GcmNonce, gcm: GcmCase, sealing:
     associatedData: gcm.associatedData, mode: 2,
   ))
   let long = rejects(label: label + " 17-byte tag", result: streamOpen(
-    key: key, nonce: nonce, ciphertext: sealing.ciphertext, tag: bytes.concat(left: sealing.tag, right: bytes.fromIntList(of: [0])),
+    key: key, nonce: nonce, ciphertext: sealing.ciphertext, tag: bytes.concat(left: sealing.tag, right: bytes.u8(of: 0)),
     associatedData: gcm.associatedData, mode: 2,
   ))
   return add(left: add(left: ciphertext, right: aad), right: add(left: tag, right: add(left: short, right: long)))
 }
 
-function gcmCases(key: Aes256GcmKey, nonce: GcmNonce, cases: List<GcmCase>): Int {
-  return match cases {
+function gcmCases(key: Aes256GcmKey, nonce: GcmNonce, cases: List<GcmCase>): Result<Int, TestFailure> {
+  return Ok(match cases {
     [] => 0,
     [gcm, ...rest] => {
-      let whole = gcmCase(key: key, nonce: nonce, gcm: gcm, mode: 0)
-      let uneven = gcmCase(key: key, nonce: nonce, gcm: gcm, mode: 2)
+      let whole = try gcmCase(key: key, nonce: nonce, gcm: gcm, mode: 0)
+      let uneven = try gcmCase(key: key, nonce: nonce, gcm: gcm, mode: 2)
       let bytewise = if (bytes.length(of: gcm.plaintext) <= 1000) {
-        produce gcmCase(key: key, nonce: nonce, gcm: gcm, mode: 1)
+        produce try gcmCase(key: key, nonce: nonce, gcm: gcm, mode: 1)
       } else {
         produce 0
       }
-      produce add(left: add(left: whole, right: uneven), right: add(left: bytewise, right: gcmCases(key: key, nonce: nonce, cases: rest)))
+      produce add(left: add(left: whole, right: uneven), right: add(left: bytewise, right: try gcmCases(key: key, nonce: nonce, cases: rest)))
     },
-  }
+  })
 }
 
 // Every abort releases its native context and library handle; LeakSanitizer
@@ -583,21 +586,21 @@ function aborts(key: Aes256GcmKey, nonce: GcmNonce, oversized: Bytes): Int {
   )
 }
 
-function unwrapKey(result: Result<Aes256GcmKey, CryptoError>): Aes256GcmKey {
-  return match result | Ok(value) => value | Err(_) => panic("test key")
+function unwrapKey(result: Result<Aes256GcmKey, CryptoError>): Result<Aes256GcmKey, TestFailure> {
+  return Ok(match result | Ok(value) => value | Err(_) => try Err(TestFailure(message: "test key")))
 }
 
-function unwrapNonce(result: Result<GcmNonce, CryptoError>): GcmNonce {
-  return match result | Ok(value) => value | Err(_) => panic("test nonce")
+function unwrapNonce(result: Result<GcmNonce, CryptoError>): Result<GcmNonce, TestFailure> {
+  return Ok(match result | Ok(value) => value | Err(_) => try Err(TestFailure(message: "test nonce")))
 }
 
-export function main(): Int {
+function checks(): Result<Int, TestFailure> {
   let small = pattern(count: 1000, multiplier: 7, offset: 3)
   let medium = pattern(count: 200003, multiplier: 7, offset: 3)
-  let digests = digestMessages(messages: [
+  let digests = try digestMessages(messages: [
     NamedBytes(name: "empty", value: bytes.empty),
     NamedBytes(name: "abc", value: bytes.fromUtf8(of: "abc")),
-    NamedBytes(name: "nul", value: bytes.fromIntList(of: [0, 0, 255, 0])),
+    NamedBytes(name: "nul", value: bytes.u8List(of: [0, 0, 255, 0])),
     NamedBytes(name: "block", value: pattern(count: 64, multiplier: 7, offset: 3)),
     NamedBytes(name: "small", value: small),
     NamedBytes(name: "medium", value: medium),
@@ -605,14 +608,14 @@ export function main(): Int {
   let mebibyte = doubled(of: bytes.fromUtf8(of: "0123456789abcdef"), times: 16)
   let large = match env.get(name: "CRYPTO_STREAMING_SKIP_LARGE") {
     Some(_) => 0,
-    None => largeStreams(mebibyte: mebibyte),
+    None => try largeStreams(mebibyte: mebibyte),
   }
-  let key = unwrapKey(result: crypto.aes256GcmKey(value: pattern(count: 32, multiplier: 11, offset: 1)))
-  let nonce = unwrapNonce(result: crypto.gcmNonce(value: pattern(count: 12, multiplier: 5, offset: 9)))
+  let key = try unwrapKey(result: crypto.aes256GcmKey(value: pattern(count: 32, multiplier: 11, offset: 1)))
+  let nonce = try unwrapNonce(result: crypto.gcmNonce(value: pattern(count: 12, multiplier: 5, offset: 9)))
   let gcm = match env.get(name: "CRYPTO_STREAMING_SKIP_GCM") {
     Some(_) => 0,
     None => add(
-      left: gcmCases(key: key, nonce: nonce, cases: [
+      left: try gcmCases(key: key, nonce: nonce, cases: [
         GcmCase(name: "empty", plaintext: bytes.empty, associatedData: bytes.empty),
         GcmCase(name: "aadOnly", plaintext: bytes.empty, associatedData: bytes.fromUtf8(of: "header")),
         GcmCase(name: "small", plaintext: small, associatedData: bytes.empty),
@@ -629,5 +632,15 @@ export function main(): Int {
   if (failures == 0) {
     io.print(message: "crypto streaming: all checks passed")
   }
-  return failures
+  return Ok(failures)
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }

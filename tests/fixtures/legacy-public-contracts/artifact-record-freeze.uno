@@ -5,6 +5,6 @@ export function packet(): Packet {
 }
 export function main(): Int {
   let value = packet()
-  if (value.inner.value != 1 || value.count != 2) { panic("record field values changed") }
+  if (value.inner.value != 1 || value.count != 2) { return 1 }
   return 0
 }

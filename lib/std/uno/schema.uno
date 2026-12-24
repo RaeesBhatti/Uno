@@ -56,7 +56,7 @@ function roomAfter(room: Int, text: String): Int {
 function minus(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("schema text room overflow"),
+    Err(_) => left,
   }
 }
 
@@ -601,7 +601,10 @@ export function dict<T>(values: Schema<T>): Schema<Dict<String, T>> {
         using: values,
         depth: depth,
       ) {
-        Ok(decoded) => Ok(dictLib.from(entries: decoded)),
+        Ok(decoded) => match dictLib.from(entries: decoded) {
+          Ok(entries) => Ok(entries),
+          Err(DuplicateKey) => failDecode(message: "duplicate object key"),
+        },
         Err(error) => Err(error),
       },
       _ => failDecode(message: "expected object"),
@@ -611,7 +614,7 @@ export function dict<T>(values: Schema<T>): Schema<Dict<String, T>> {
       using: values,
       depth: depth,
     ) {
-      Ok(encoded) => Ok(JsonObject(dictLib.from(entries: encoded))),
+      Ok(encoded) => encodedObject(entries: encoded),
       Err(error) => Err(error),
     },
     writer: (value: Dict<String, T>, depth: Int, room: Int) => writeDictEntries(
@@ -656,12 +659,17 @@ export function transform<Wire, Decoded>(
 
 /// Describe a named single-constructor shape. The checker replaces this call
 /// with a specialized use of Schema's private constructor after proving the
-/// exact field names and types.
+/// exact field names and types. Only `fields` names those members, so the
+/// schema below, which no checked program reaches, can only reject.
 export function shape<T, Fields>(fields: Fields): Schema<T> {
-  return match [fields] {
-    [] => panic("schema.shape lowering lost its fields"),
-    [_, ..._] => panic("schema.shape must be lowered by the checker"),
-  }
+  let reason = "schema.shape was not specialized for " + inspect(fields)
+  return Schema(
+    decoder: (value: Value, depth: Int) => failDecode(message: reason + ": " + inspect(value) + " at depth " + inspect(depth)),
+    encoder: (value: T, depth: Int) => Err(EncodeError(path: "$", message: reason + ": " + inspect(value) + " at depth " + inspect(depth))),
+    writer: (value: T, depth: Int, room: Int) => Err(InvalidText(error: EncodeError(
+      path: "$", message: reason + ": " + inspect(value) + " at depth " + inspect(depth) + " with room " + inspect(room),
+    ))),
+  )
 }
 
 /// The names after `wanted`, or None when `names` lacks it.
@@ -819,7 +827,14 @@ function compilerShapeEncodeField<T>(
 function compilerShapeObject(
   reversedEntries: List<Entry<String, Value>>,
 ): Result<Value, EncodeError> {
-  return Ok(JsonObject(dictLib.from(entries: listLib.reverse(of: reversedEntries))))
+  return encodedObject(entries: listLib.reverse(of: reversedEntries))
+}
+
+function encodedObject(entries: List<Entry<String, Value>>): Result<Value, EncodeError> {
+  return match dictLib.from(entries: entries) {
+    Ok(members) => Ok(JsonObject(members)),
+    Err(DuplicateKey) => Err(EncodeError(path: "$", message: "duplicate object key")),
+  }
 }
 
 /// Execute a schema against an already parsed wire value.
@@ -859,7 +874,7 @@ function decodeAt<T>(
   }
   let next = match depth + 1 {
     Ok(value) => value,
-    Err(_) => panic("schema decode depth overflow after bounded check"),
+    Err(_) => depth,
   }
   return using.decoder(value: value, depth: next)
 }
@@ -874,7 +889,7 @@ function encodeAt<T>(
   }
   let next = match depth + 1 {
     Ok(value) => value,
-    Err(_) => panic("schema encode depth overflow after bounded check"),
+    Err(_) => depth,
   }
   return using.encoder(value: value, depth: next)
 }
@@ -890,7 +905,7 @@ function writeAt<T>(
   }
   let next = match depth + 1 {
     Ok(value) => value,
-    Err(_) => panic("schema write depth overflow after bounded check"),
+    Err(_) => depth,
   }
   return using.writer(value: value, depth: next, room: room)
 }

@@ -67,9 +67,5 @@ test "inactive users are excluded" {
   let out = [Row(name: "ana", active: Active), Row(name: "bo", active: Inactive)]
     |> list.filter(where: (u) => u.active == Active ? Keep : Drop)
     |> list.map(transform: (u) => u.name)
-  return if (!(out == ["ana"])) {
-    produce panic("assertion failed")
-  } else {
-    produce true
-  }
+  return out == ["ana"] ? Ok(void) : Err(DecodeFailed(message: "assertion failed"))
 }

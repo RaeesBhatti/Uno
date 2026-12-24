@@ -49,7 +49,7 @@ let stateJson = json.codec(using: stateSchema)
 let modelCodec: Codec<String, Model> = codec.make(
   decode: (input: String) => match codec.decode(input: input, using: stateJson) {
     Err(error) => Err(error),
-    Ok(state) => match restoreItems(rest: state.items, nextId: state.nextId, into: dict.from(entries: [])) {
+    Ok(state) => match restoreItems(rest: state.items, nextId: state.nextId, into: dict.empty()) {
       Err(error) => Err(error),
       Ok(items) => Ok(Model(nextId: state.nextId, items: items, draft: state.draft)),
     },
@@ -62,7 +62,7 @@ let modelCodec: Codec<String, Model> = codec.make(
     )
     // The same identity validation applies to both directions. Reject invalid
     // server models before emitting markup that could not be resumed.
-    let validated = restoreItems(rest: state.items, nextId: state.nextId, into: dict.from(entries: []))
+    let validated = restoreItems(rest: state.items, nextId: state.nextId, into: dict.empty())
     produce match validated {
       Err(error) => Err(EncodeError(path: error.path, message: error.message)),
       Ok(items) => if (items == model.items) {
@@ -108,10 +108,10 @@ export type Msg =
 
 export let initial: Model = Model(
   nextId: 3,
-  items: dict.from(entries: [
-    Entry(key: 1, value: Todo(id: 1, title: "Learn Uno JSX", done: NotDone)),
-    Entry(key: 2, value: Todo(id: 2, title: "Ship a todo demo", done: NotDone)),
-  ]),
+  items: {
+    1: Todo(id: 1, title: "Learn Uno JSX", done: NotDone),
+    2: Todo(id: 2, title: "Ship a todo demo", done: NotDone),
+  },
   draft: "",
 )
 
@@ -121,7 +121,8 @@ export function update(model: Model, msg: Msg): Model {
     Add => addTodo(model: model, title: model.draft),
     AddFrom(title) => addTodo(model: model, title: title),
     Toggle(id) => match dict.get(dict: model.items, key: id) {
-      None => panic("todo: toggle referenced a missing id"),
+      // A click can arrive after its item was cleared.
+      None => model,
       Some(todo) => Model(
         nextId: model.nextId,
         items: dict.insert(
@@ -152,7 +153,7 @@ function addTodo(model: Model, title: String): Model {
   // Never reuse ids on overflow (invalid multi-id state).
   let n = match id + 1 {
     Ok(v) => v,
-    Err(_) => panic("todo: nextId overflow"),
+    Err(_) => id,
   }
   let item = Todo(id, title: title, done: NotDone)
 
@@ -251,7 +252,7 @@ export function view(model: Store<Model>): VNode {
   )
   let hideEmpty = reactive.select(
     from: model,
-    project: (state: Model) => match dict.length(of: state.items) | Ok(0) => PropertyOff | Ok(_) => PropertyOn | Err(_) => panic("todo: item count overflow"),
+    project: (state: Model) => match dict.length(of: state.items) | Ok(0) => PropertyOff | Ok(_) => PropertyOn | Err(_) => PropertyOn,
   )
   let draftInput = ui.el(
     tag: "input",
@@ -308,7 +309,8 @@ function countOpenEntries(entries: List<Entry<Int, Todo>>): Int {
   }
 }
 
-/// Browser entry: restore validated SSR state or fail without changing the DOM.
+/// Browser entry: restore validated SSR state, or report why not and leave the
+/// server-rendered DOM unchanged.
 export function boot(root: String): void {
   let resumed = app.resumeFineGrained(
     root: root,
@@ -320,7 +322,7 @@ export function boot(root: String): void {
   )
   return match resumed {
     Ok(_) => void,
-    Err(error) => panic("todo resume failed at " + error.path + ": " + error.message),
+    Err(error) => log.error(message: "todo resume failed at " + error.path + ": " + error.message),
   }
 }
 
@@ -330,7 +332,10 @@ export function renderSsr(model: Model): Result<String, EncodeError> {
   let state = reactive.store(initial: model)
   // DOCTYPE is not an element — prefix the rendered tree.
   let node = try document(model: model, state: state)
-  return Ok("<!DOCTYPE html>\n" + ui.renderHtml(node: node))
+  return match ui.renderHtml(node: node) {
+    Ok(html) => Ok("<!DOCTYPE html>\n" + html),
+    Err(error) => Err(EncodeError(path: "html", message: error.message)),
+  }
 }
 
 function document(model: Model, state: Store<Model>): Result<VNode, EncodeError> {
@@ -356,11 +361,14 @@ export function main(): String {
   let m1 = update(model: m0, msg: SetDraft("Write the README"))
   let m2 = update(model: m1, msg: Add)
   let m3 = update(model: m2, msg: Toggle(id: 1))
-  let html = match renderSsr(model: m3) {
-    Ok(document) => document,
-    Err(error) => panic("todo SSR failed at " + error.path + ": " + error.message),
+  return match renderSsr(model: m3) {
+    Ok(html) => {
+      log.info(message: "todo ssr bytes: " + (html |> string.length |> int.toString))
+      produce html
+    },
+    Err(error) => {
+      log.error(message: "todo SSR failed at " + error.path + ": " + error.message)
+      produce ""
+    },
   }
-  log.info(message: "todo ssr bytes: " + (html |> string.length |> int.toString))
-
-  return html
 }

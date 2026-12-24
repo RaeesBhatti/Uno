@@ -278,7 +278,7 @@ export function load(source: String, pngSize: (file: String) => Result<PngSize, 
 }
 
 function build(wire: CatalogWire, currency: Currency): Result<Catalog, CatalogError> {
-  let entries = list.map(over: wire.products, transform: (item: ProductWire) => entry(wire: item, currency: currency))
+  let entries = try entriesFrom(products: wire.products, currency: currency, reversed: [])
   let collectionEntries = list.map(over: wire.collections, transform: (item: CollectionWire) => CollectionEntry(
     collection: Collection(handle: item.handle, title: item.title, description: item.description, seo: Seo(title: item.seo.title, description: item.seo.description), updatedAt: item.updatedAt),
     members: item.products,
@@ -293,11 +293,13 @@ function build(wire: CatalogWire, currency: Currency): Result<Catalog, CatalogEr
     createdAt: item.createdAt,
     updatedAt: item.updatedAt,
   ))
+  let headerMenu = try menuItems(menus: wire.menus, handle: headerMenuHandle)
+  let footerMenu = try menuItems(menus: wire.menus, handle: footerMenuHandle)
   let catalog = Catalog(
     entries: entries,
     collectionEntries: collectionEntries,
-    headerMenu: menuItems(menus: wire.menus, handle: headerMenuHandle),
-    footerMenu: menuItems(menus: wire.menus, handle: footerMenuHandle),
+    headerMenu: headerMenu,
+    footerMenu: footerMenu,
     pages: pages,
     currency: currency,
   )
@@ -311,29 +313,64 @@ function build(wire: CatalogWire, currency: Currency): Result<Catalog, CatalogEr
   return Ok(catalog)
 }
 
-function entry(wire: ProductWire, currency: Currency): Entry {
-  let variants = list.map(over: wire.variants, transform: (variant: VariantWire) => Variant(
-    id: variant.id,
-    title: joinWith(items: variant.optionValues, separator: " / "),
-    availableForSale: variant.availableForSale,
-    selectedOptions: zipOptions(options: wire.options, values: variant.optionValues),
-    price: match money.money(cents: variant.priceCents, currency: currency) | Ok(value) => value | Err(error) => panic("validated price rejected: " + error.message),
-  ))
+function entriesFrom(products: List<ProductWire>, currency: Currency, reversed: List<Entry>): Result<List<Entry>, CatalogError> {
+  return match products {
+    [] => Ok(list.reverse(of: reversed)),
+    [first, ...rest] => {
+      let built = try entry(wire: first, currency: currency)
+      produce entriesFrom(products: rest, currency: currency, reversed: list.prepend(item: built, onto: reversed))
+    },
+  }
+}
+
+function variantsFrom(wire: ProductWire, rest: List<VariantWire>, currency: Currency, reversed: List<Variant>): Result<List<Variant>, CatalogError> {
+  return match rest {
+    [] => Ok(list.reverse(of: reversed)),
+    [variant, ...others] => {
+      let price = try match money.money(cents: variant.priceCents, currency: currency) {
+        Ok(value) => Ok(value),
+        Err(error) => rejected(wire: wire, problem: error.message),
+      }
+      let built = Variant(
+        id: variant.id,
+        title: joinWith(items: variant.optionValues, separator: " / "),
+        availableForSale: variant.availableForSale,
+        selectedOptions: zipOptions(options: wire.options, values: variant.optionValues),
+        price: price,
+      )
+      produce variantsFrom(wire: wire, rest: others, currency: currency, reversed: list.prepend(item: built, onto: reversed))
+    },
+  }
+}
+
+function rejected<T>(wire: ProductWire, problem: String): Result<T, CatalogError> {
+  return Err(CatalogError(problems: ["Product '" + wire.handle + "': " + problem]))
+}
+
+function entry(wire: ProductWire, currency: Currency): Result<Entry, CatalogError> {
+  let variants = try match try variantsFrom(wire: wire, rest: wire.variants, currency: currency, reversed: []) {
+    [first, ...rest] => Ok(Variants(first: first, rest: rest)),
+    [] => rejected(wire: wire, problem: "has no variants"),
+  }
   let images = list.map(over: wire.images, transform: (image: ImageWire) => Image(file: image.file, altText: image.altText, width: image.width, height: image.height))
+  let gallery = try match images {
+    [first, ...rest] => Ok(Gallery(featured: first, rest: rest)),
+    [] => rejected(wire: wire, problem: "has no images"),
+  }
   let built = Product(
     id: wire.id,
     handle: wire.handle,
     title: wire.title,
     description: wire.description,
     options: list.map(over: wire.options, transform: (option: OptionWire) => ProductOption(id: option.id, name: option.name, values: option.values)),
-    variants: match variants | [first, ...rest] => Variants(first: first, rest: rest) | [] => panic("validated product without variants"),
-    gallery: match images | [first, ...rest] => Gallery(featured: first, rest: rest) | [] => panic("validated product without images"),
+    variants: variants,
+    gallery: gallery,
     seo: Seo(title: wire.seo.title, description: wire.seo.description),
     tags: wire.tags,
     updatedAt: wire.updatedAt,
   )
   let haystack = text.toLowerCase(of: joinWith(items: list.prepend(item: wire.title, onto: list.prepend(item: wire.description, onto: wire.tags)), separator: "\n"))
-  return Entry(product: built, rank: wire.bestSellingRank, createdAt: wire.createdAt, related: wire.relatedProducts, haystack: haystack)
+  return Ok(Entry(product: built, rank: wire.bestSellingRank, createdAt: wire.createdAt, related: wire.relatedProducts, haystack: haystack))
 }
 
 function zipOptions(options: List<OptionWire>, values: List<String>): List<SelectedOption> {
@@ -346,10 +383,10 @@ function zipOptions(options: List<OptionWire>, values: List<String>): List<Selec
   }
 }
 
-function menuItems(menus: List<MenuWire>, handle: String): List<MenuItem> {
+function menuItems(menus: List<MenuWire>, handle: String): Result<List<MenuItem>, CatalogError> {
   return match list.head(of: list.filter(over: menus, where: (menu: MenuWire) => menu.handle == handle ? Keep : Drop)) {
-    None => panic("required menu vanished after validation: " + handle),
-    Some(menu) => list.map(over: menu.items, transform: (item: MenuItemWire) => MenuItem(title: item.title, path: item.path)),
+    None => Err(CatalogError(problems: ["required menu '" + handle + "' is missing"])),
+    Some(menu) => Ok(list.map(over: menu.items, transform: (item: MenuItemWire) => MenuItem(title: item.title, path: item.path))),
   }
 }
 
@@ -476,7 +513,7 @@ function scanMarkup(input: Bytes, position: Int, at: String, found: List<String>
   return match bytes.indexOf(in: input, needle: bytes.u8(of: 62), from: position) {
     None => list.append(item: at + ": Unbalanced angle bracket in body text", onto: found),
     Some(close) => {
-      let tag = match bytes.toUtf8(of: bytes.slice(of: input, from: position, to: step(at: close))) | Some(value) => value | None => panic("UTF-8 slice at ASCII delimiters")
+      let tag = match bytes.toUtf8(of: bytes.slice(of: input, from: position, to: step(at: close))) | Some(value) => value | None => ""
       let nested = match bytes.indexOf(in: bytes.slice(of: input, from: step(at: position), to: close), needle: bytes.u8(of: 60), from: 0) | Some(_) => Invalid | None => Valid
       produce scanMarkup(
         input: input,
@@ -505,7 +542,7 @@ function hrefValue(rest: String): Validity {
   if (length < 3) {
     return Invalid
   }
-  let valueEnd = match length - 2 | Ok(found) => found | Err(_) => panic("bounded")
+  let valueEnd = match length - 2 | Ok(found) => found | Err(_) => length
   if (string.slice(of: rest, from: valueEnd, to: length) != "\">") {
     return Invalid
   }
@@ -623,9 +660,9 @@ function isTimestamp(value: String): Validity {
 }
 
 function daysIn(month: Int, year: Int): Int {
-  let by4 = match year % 4 | Ok(value) => value | Err(_) => panic("constant divisor")
-  let by100 = match year % 100 | Ok(value) => value | Err(_) => panic("constant divisor")
-  let by400 = match year % 400 | Ok(value) => value | Err(_) => panic("constant divisor")
+  let by4 = match year % 4 | Ok(value) => value | Err(_) => year
+  let by100 = match year % 100 | Ok(value) => value | Err(_) => year
+  let by400 = match year % 400 | Ok(value) => value | Err(_) => year
   let leapYear = by4 == 0 && (by100 != 0 || by400 == 0)
   return match month {
     2 => leapYear ? 29 : 28,
@@ -798,13 +835,13 @@ function concatAll<T>(lists: List<List<T>>): List<T> {
 }
 
 function countOf<T>(items: List<T>): Int {
-  return match list.length(of: items) | Ok(value) => value | Err(_) => panic("list length overflow")
+  return match list.length(of: items) | Ok(value) => value | Err(_) => 0
 }
 
 function valueAt<T>(values: List<T>, index: Int): Option<T> {
   return match values {
     [] => None,
-    [first, ...rest] => index == 0 ? Some(first) : valueAt(values: rest, index: match index - 1 | Ok(value) => value | Err(_) => panic("bounded index")),
+    [first, ...rest] => index == 0 ? Some(first) : valueAt(values: rest, index: match index - 1 | Ok(value) => value | Err(_) => index),
   }
 }
 
@@ -840,13 +877,13 @@ function joinWith(items: List<String>, separator: String): String {
 
 function byteAt(input: Bytes, at: Int): Int {
   return match bytes.get(of: input, at: at) {
-    None => panic("byte index out of range"),
+    None => 0,
     Some(value) => u8.toInt(of: value),
   }
 }
 
 function step(at: Int): Int {
-  return match at + 1 | Ok(value) => value | Err(_) => panic("bounded index overflow")
+  return match at + 1 | Ok(value) => value | Err(_) => at
 }
 
 function maxZero(value: Result<Int, ArithError>): Int {

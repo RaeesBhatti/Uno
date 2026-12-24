@@ -74,7 +74,7 @@ export function decodeHex(of: String): Result<Bytes, CryptoError> {
   }
   return match hexToInts(s: of, i: 0, acc: []) {
     Err(e) => Err(e),
-    Ok(xs) => Ok(bytes.fromIntList(of: list.reverse(of: xs))),
+    Ok(xs) => Ok(bytes.u8List(of: list.reverse(of: xs))),
   }
 }
 
@@ -86,7 +86,7 @@ export function xorBytes(left: Bytes, right: Bytes): Result<Bytes, CryptoError> 
   let b = bytes.toIntList(of: right)
   return match xorLists(a: a, b: b, acc: []) {
     Err(e) => Err(e),
-    Ok(xs) => Ok(bytes.fromIntList(of: list.reverse(of: xs))),
+    Ok(xs) => Ok(bytes.u8List(of: list.reverse(of: xs))),
   }
 }
 

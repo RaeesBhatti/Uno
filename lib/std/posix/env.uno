@@ -4,15 +4,10 @@
 // construction.
 
 import "uno:bytes" as bytes
-import "uno:int" as int
+import { type Bytes } from "uno:bytes"
 import "uno:list" as list
 import "uno:ffi/storage" as managedStorage
-import {
-  type =Reservation,
-  type =Storage,
-  NullStorage,
-  PresentStorage,
-} from "uno:ffi/storage"
+import { type =Storage, ReservedStorage } from "uno:ffi/storage"
 import "uno:string" as string
 import {
   type CStringStorage,
@@ -27,8 +22,6 @@ extern "rt:compiler/env" {
 extern "<stdlib.h>" for posix {
   constant "NULL" as nullHostString: CStringStorage
   function "getenv" as hostGet(name: *String): CStringStorage
-  function "malloc" as hostAllocate(capacity: HostSize): =Storage
-  function "free" as hostRelease(storage: =Storage): void
 }
 
 extern "<string.h>" for posix {
@@ -46,39 +39,29 @@ extern "<string.h>" for posix {
   ): void
 }
 
-type =HostStringCopy = HostStringCopy(
-  storage: =Storage,
-  reservation: =Reservation,
-  initializedBytes: Int,
-  allocatedBytes: Int,
-)
-
 /// Command-line arguments (`argv`), including the program name at index 0.
-/// Pass `0` for `unused` (nullary functions are illegal outside `main` / `extern`).
+/// Pass `0` for `unused`; its value is ignored. Bytes that are not UTF-8 become
+/// U+FFFD.
 export function args(unused: Int): List<String> {
-  if (unused != 0) {
-    return panic("env.args unused must be 0")
-  }
-  let count = hostArgumentCount()
-  if (count < 0) {
-    return panic("host returned a negative argc")
-  }
+  let count = unused == 0 ? hostArgumentCount() : hostArgumentCount()
   return copyArguments(
     index: match count - 1 { Ok(value) => value, Err(_) => -1 },
     result: [],
   )
 }
 
-/// Look up an environment variable by name.
+/// Look up an environment variable by name. Bytes of its value that are not UTF-8
+/// become U+FFFD.
 export function get(name: String): Option<String> {
-  if (string.contains(of: name, substring: string.fromCodePoint(of: 0))) {
-    return panic("env.get name must not contain NUL")
+  // The host would look up the text before the NUL instead.
+  if (string.contains(of: name, substring: "\u{0}")) {
+    return None
   }
   let storage = hostGet(name: *name)
   return if (storage == nullHostString) {
     produce None
   } else {
-    produce Some(copyHostString(storage: storage, context: "environment variable " + name))
+    produce Some(copyHostString(storage: storage))
   }
 }
 
@@ -87,69 +70,51 @@ function copyArguments(index: Int, result: List<String>): List<String> {
     return result
   }
   let storage = hostArgumentAt(index: index)
-  if (storage == nullHostString) {
-    return panic("host argv contains NULL at index " + int.toString(of: index))
-  }
   return copyArguments(
     index: match index - 1 { Ok(value) => value, Err(_) => -1 },
-    result: list.prepend(
-      item: copyHostString(
-        storage: storage,
-        context: "argv[" + int.toString(of: index) + "]",
-      ),
-      onto: result,
-    ),
+    result: storage == nullHostString ? result : list.prepend(item: copyHostString(storage: storage), onto: result),
   )
 }
 
-function copyHostString(storage: CStringStorage, context: String): String {
-  let initializedBytes = hostLength(storage: *storage).value
-  let allocatedBytes = match initializedBytes + 1 {
-    Ok(value) => value,
-    Err(_) => panic(context + " length exceeds Uno Int"),
-  }
-  let =reservation = managedStorage.reserve(bytes: allocatedBytes)
-  let =destination = hostAllocate(
-    capacity: HostSize(value: allocatedBytes),
+function copyHostString(storage: CStringStorage): String {
+  let length = hostLength(storage: *storage).value
+  let ReservedStorage(=buffer, =reservation) = managedStorage.allocate(bytes: next(at: length))
+  hostCopy(
+    destination: *buffer,
+    source: *storage,
+    length: HostSize(value: length),
   )
-  return match managedStorage.observe(storage: destination) {
-    NullStorage(=missing) => {
-      hostRelease(storage: missing)
-      managedStorage.release(reservation: reservation)
-      produce panic("out of memory copying " + context)
-    },
-    PresentStorage(=present) => {
-      let =owned = HostStringCopy(
-        storage: present,
-        reservation: reservation,
-        initializedBytes: initializedBytes,
-        allocatedBytes: allocatedBytes,
-      )
-      let HostStringCopy(=buffer, =reserved, length, capacity) = owned
-      if (length < 0 || length >= capacity) {
-        hostRelease(storage: buffer)
-        managedStorage.release(reservation: reserved)
-        produce panic("environment string allocation invariant")
-      }
-      hostCopy(
-        destination: *buffer,
-        source: *storage,
-        length: HostSize(value: length),
-      )
-      hostFill(
-        destination: *buffer atBytes length,
-        value: CInt(value: 0),
-        length: HostSize(value: 1),
-      )
-      let copied = bytes.adoptStorage(
-        storage: buffer,
-        initializedBytes: length,
-        reservation: reserved,
-      )
-      produce match bytes.toUtf8(of: copied) {
-        Some(value) => value,
-        None => panic(context + " is not valid UTF-8"),
+  hostFill(
+    destination: *buffer atBytes length,
+    value: CInt(value: 0),
+    length: HostSize(value: 1),
+  )
+  let copied = bytes.adoptStorage(
+    storage: buffer,
+    initializedBytes: length,
+    reservation: reservation,
+  )
+  return match bytes.toUtf8(of: copied) {
+    Some(value) => value,
+    None => replaceInvalid(contents: copied, at: 0, reversed: []),
+  }
+}
+
+/// Decode host bytes that are not all UTF-8, one sequence at a time.
+function replaceInvalid(contents: Bytes, at: Int, reversed: List<String>): String {
+  return match bytes.readU8(of: contents, at: at) {
+    Err(_) => string.join(items: list.reverse(of: reversed), separator: ""),
+    Ok(lead) => {
+      let width = lead < 128 ? 1 : (lead < 224 ? 2 : (lead < 240 ? 3 : 4))
+      let end = match at + width { Ok(value) => value, Err(_) => at }
+      produce match bytes.toUtf8(of: bytes.slice(of: contents, from: at, to: end)) {
+        Some(text) => replaceInvalid(contents: contents, at: end, reversed: list.prepend(item: text, onto: reversed)),
+        None => replaceInvalid(contents: contents, at: next(at: at), reversed: list.prepend(item: "\u{FFFD}", onto: reversed)),
       }
     },
   }
+}
+
+function next(at: Int): Int {
+  return match at + 1 { Ok(value) => value, Err(_) => at }
 }

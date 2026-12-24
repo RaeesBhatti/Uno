@@ -66,7 +66,7 @@ bind-then-await the heterogeneous parallelism idiom.*
 declarations may claim any Uno type and are trusted as written — the language
 performs no boundary validation; an extern block is its author's assertion that
 the foreign code honors Uno's runtime representations (§12.2). Guarantee 1 is
-reworded honestly: sound modulo extern declarations and panics, with the whole
+reworded honestly: sound modulo extern declarations, with the whole
 trust surface greppable as `extern`. The stdlib ships spec-typed platform
 bindings (`web/*` carries the DOM spec's types); schemas and codecs validate
 wire data. Extern blocks gain `as`-renames.*
@@ -98,13 +98,13 @@ A Uno program that compiles has these properties:
    language there is no `any`, no cast, no assertion. At the boundary, `extern`
 declarations are **trusted assertions by their author** (§12.2): the entire
    trust surface of a program is its `extern` blocks — explicit, enumerable,
-   greppable, developer-owned. Uno is *sound modulo extern declarations and
-   panics*. The stdlib's platform bindings carry the platform's types; schemas
+   greppable, developer-owned. Uno is *sound modulo extern
+   declarations*. The stdlib's platform bindings carry the platform's types; schemas
    and codecs (§12.1) validate structured wire data.
 2. **Absence is typed.** No `null`, no `undefined`. `Option<T>` is the only encoding
    of "maybe no value."
 3. **Failure is typed.** No exceptions in normal control flow; fallible functions
-   return `Result<T, E>`. Panics exist only for bugs (§7.4) and abort the program.
+   return `Result<T, E>`. No expression aborts the program (§7.4).
 4. **Bindings never change; data never mutates.** There is no assignment, no
    mutable capture, and no `Cell`. Mutable state lives only inside platform
    handles (abstract types / `extern`) (§9.2).
@@ -248,13 +248,13 @@ directly after `{` in expression position is a record field.)
 
 ```
 let function type export import from as if else match return
-async await extern test panic inspect discard true false
+async await extern test inspect discard true false
 ```
 
 `from` is contextual: reserved only inside `import` forms; elsewhere it is an
-ordinary identifier. `panic` and `inspect` are **keyword
-expression-forms** with call-like syntax (§7.4, §10.3), not stdlib functions —
-their operands are exempt from the labeling rule the way operator operands are.
+ordinary identifier. `inspect` is a **keyword expression-form** with call-like
+syntax (§10.3), not a stdlib function — its operand is exempt from the labeling
+rule the way operator operands are.
 `law`, `proof`, `calc`, `by`, `definition`, and `congruence` are contextual
 proof words (§13.2); they remain usable as ordinary identifiers outside their
 proof-syntax positions.
@@ -268,12 +268,12 @@ proof-syntax positions.
 | Type | Companion module | Semantics |
 |---|---|---|
 | `Bool` | `std/bool` | `true` / `false` |
-| `Int` | `std/int` | JS safe-integer semantics: integral values in ±(2⁵³−1), stored as JS numbers. Literals outside the range are a **compile error**. Numeric `+ - * / %` and non-literal unary `-` yield **`Result<Ok, ArithError>`** (R-ARITH-RESULT): overflow and division-by-zero are `Err`, not panics; Ok type is the lub of the operands (fixed-width preserved when both sides match). `/` truncates toward zero. Helpers: `int.toString`, `int.toFloat`. |
+| `Int` | `std/int` | JS safe-integer semantics: integral values in ±(2⁵³−1), stored as JS numbers. Literals outside the range are a **compile error**. Numeric `+ - * / %` and non-literal unary `-` yield **`Result<Ok, ArithError>`** (R-ARITH-RESULT): overflow and division-by-zero are `Err`; Ok type is the lub of the operands (fixed-width preserved when both sides match). `/` truncates toward zero. Helpers: `int.toString`, `int.toFloat`. |
 | `UInt` | `std/uint` | Safe integer ≥ 0 (same JS number carrier). No bare integral literal of this type — use `uint.fromInt` / `uint.from`. Arithmetic is closed: `UInt` op `UInt` only. |
 | `Float` | `std/float` | IEEE-754 double. `0.0 / 0.0` is `NaN`; `1.0 / 0.0` is `Infinity`. `float.nan`, `float.infinity` are provided; there are no NaN/Infinity literals. |
 | `String` | `std/string` | The JS string type. `string.length` and all `std/string` functions count **Unicode code points** unless a function's doc says otherwise; `string.utf16Length` exposes the raw JS length for FFI work. Strings are immutable. |
 | `Bytes` | `std/bytes` | Contiguous bytes → JS `Uint8Array`. Construct via `std/bytes` (no dedicated literal in v1). Not a Dict/Set key. |
-| `Never` | — | The type of expressions that do not produce a value: `panic(…)`, `return e`, and the propagating arm of `try`. `Never` unifies with every type — this is what makes `let checked = n > 0 ? n : panic("expected a positive number")` well-typed (`checked : Int`). `Never` may be named only as the return annotation of a diverging `function` or extern function (`function fail(message: String): Never`); anywhere else (parameters, `let` annotations, type arguments) it is **E0311**. There is **no** `Nil` / unit type. |
+| `Never` | — | The type of expressions that do not produce a value: `return e`, the propagating arm of `try`, and a call to a function that never returns, such as `posix:process` `exit`. `Never` unifies with every type — this is what makes `let port = match int.fromString(of: text) { Ok(n) => n, Err(_) => process.exit(code: 2) }` well-typed (`port : Int`). `Never` may be named only as the return annotation of a diverging `function` or extern function (`function usage(message: String): Never`); anywhere else (parameters, `let` annotations, type arguments) it is **E0311**. There is **no** `Nil` / unit type. |
 
 A **companion module** names where the stdlib's functions *for* a language
 scalar live (`int.toString`, `string.compare`). That association is **semantic
@@ -934,9 +934,8 @@ function sum(of: List<Int>, acc: Int): Int {
 
 Mutual tail recursion is **not** eliminated (a documented limitation — restructure
 into one function with an ADT state parameter). Non-tail recursion deeper than the
-JS stack **panics** with a `StackExhausted` message naming the function; this is a
-*language-level* panic (§7.4), not a stdlib one — the stdlib's own list/dict
-functions are stack-safe on arbitrarily large inputs.
+stack **stops the program** (§7.4). The stdlib's own list/dict functions are
+stack-safe on arbitrarily large inputs.
 
 ---
 
@@ -1031,7 +1030,7 @@ name; `try` marks, at the start of a binding, exactly where failure exits.
 
 ---
 
-## 7. Option, Result, panics
+## 7. Option and Result
 
 ### 7.1 Option
 
@@ -1044,12 +1043,8 @@ match document.query(selector: "#greeting") {
 document.query(selector: "#greeting") |?> element.setText(to: "Hello!")   // same, when None is fine
 ```
 
-No `!` assertion exists. The sanctioned escape is explicit and self-documenting:
-
-```ts
-let el = document.query(selector: "#app") |> option.expect(because: "index.html always has #app")
-// panics with the message if None — for impossibilities, not for expected absence
-```
+No `!` assertion exists, and no function unwraps an `Option` by stopping the
+program. Handle `None` with `match`, or turn it into an `Err` there.
 
 ### 7.2 Result and `try`
 
@@ -1106,16 +1101,25 @@ stages are a deliberate, documented cost (no type classes ⇒ no `From`).
 
 ### 7.3 There is no `catch` or `throw`.
 
-### 7.4 Panics
+### 7.4 There is no `panic`.
 
-`panic("message")` (a keyword expression-form of type `Never`) aborts the program
-with a stack trace. There is no `assert` keyword — write an explicit
-`if (!cond) { panic("…") }` when a condition must hold. Panics are for bugs:
+No expression aborts the program, and there is no `assert`. `panic` is not a
+keyword or a prelude name: `panic("…")` is an unbound value (**E0300**) unless
+the program declares its own `panic`.
 
-- **language-level**: Int overflow, `/`/`%` by zero, `StackExhausted` (§5.4),
-  undeclared extern throws (§12.3 — the bug is the binding's);
-- **stdlib API misuse**, documented per function: `option.expect`, and nothing that
-  merely received bad *data* — data errors are `Result`s.
+- A function that can fail returns `Result` with an error type that names the
+  failure. This includes stdlib functions given arguments they cannot accept.
+- A branch that cannot be reached still needs a value. Prefer a shape that has no
+  such branch, such as matching a list instead of indexing it. Otherwise return a
+  value that is safe to continue with, or an `Err`.
+- A host program that must stop reports the error in `main` and returns a
+  nonzero `Int`, or calls `posix:process` `exit` or `abort`, whose return type is
+  `Never`.
+
+The runtime itself stops a program that cannot continue: managed memory or its
+budget is exhausted, the stack is exhausted, or an extern broke its contract
+(§12.3). It prints `uno panic: <reason>` on standard error and aborts on `posix`;
+on `web` it throws an `Error`. A program cannot start or catch such a stop.
 
 ---
 
@@ -1249,7 +1253,7 @@ be a Dict/Set key in the enclosing function's signature.
 
 ### 10.3 Debug representation
 
-`inspect(x)` (a keyword expression-form, like `panic` — callable everywhere with no
+`inspect(x)` (a keyword expression-form — callable everywhere with no
 import, returns `String`) renders any value for humans; functions render as
 `<function>`; abstract types render as their underlying value
 (erasure means the runtime cannot know the name — a debugging trade of §3.4's
@@ -1565,7 +1569,7 @@ not itself the authority to signal, detach, or reap the process.
 ### 12.3 Exceptions at the boundary
 
 Every extern call is wrapped: **a synchronous throw from an extern function
-panics**, carrying the JS error's message — an undeclared throw is a bug *in the
+stops the program** (§7.4), carrying the JS error's message — an undeclared throw is a bug *in the
 binding*. (This is not a trust policy but a representation fact: Uno has no
 exceptions, so an escaping throw has no type to arrive at.) Bindings that expect
 throws catch on the JS side and return encoded results, or declare `AsyncResult`. A
@@ -1575,7 +1579,7 @@ type (`web/http` uses `HttpError`, §13).
 ### 12.4 Functions across the boundary
 
 Uno functions passed to extern code are wrapped so that JS calling conventions
-hold (a throw inside the Uno callback is impossible; a panic aborts). Extern
+hold (Uno code inside the callback cannot throw). Extern
 functions passed into Uno arrive typed as declared — trusted per §12.2, like
 every extern claim.
 
@@ -1615,7 +1619,8 @@ Conventions (normative):
 
 - Every partial operation returns `Option` or `Result` (`list.first : Option`,
   `string.toInt : Option`, `dict.get : Option`).
-- No stdlib function throws; panics only on documented API misuse (§7.4).
+- No stdlib function throws or stops the program on bad arguments; it returns
+  `Result`, or its documentation says how it clamps them (§7.4).
 - **Variadics are named `List` parameters**: a function that would be variadic
   elsewhere takes one — `task.all(of: […])`, `string.concat(parts: […])`,
   `dict.from(entries: […])`, `set.from(items: […])`. Arity families (`par2`/`par3`/…) are variadics in
@@ -1631,7 +1636,7 @@ Conventions (normative):
   `result.mapErr(of: r, to: f)` · `codec.decode(input: s, using: c)` ·
   `string.slice(of: s, from: 2, to: 5)` ·
   `string.replacing(of: s, target: "a", with: "b")` ·
-  `option.expect(of: o, because: "…")` — a label like `f:` or `arg:` that names
+  `string.split(of: s, separator: ",")` — a label like `f:` or `arg:` that names
   the parameter's *kind* instead of its *role* fails review. Generic subjects
   take `of:`; subjects with a sharper role take its name (`path:`, `message:`).
 - **A module that declares an abstract type exports its lifecycle**: the
@@ -1678,24 +1683,26 @@ test "sorting is stable" {
 
 A `test` block is checked like a function body returning any coherent success
 payload `T` or `Result<T, E>`; `return` targets the block, and a body may
-also complete without `return` (it then passes unless it panicked). `try` is
-not available in a test (**E0840**); match on the `Result` or `return` it. There are no `async` test blocks. A test **fails on panic or on
-an `Err` result**, printed via `inspect`; any other returned value (including
-`false`) passes. Prefer explicit `if (!(x == y)) { panic("…") }` (or a
-`return` of a `Result`) over hidden checks. Test blocks never reach build
+also complete without `return` (it then passes). `try` is
+not available in a test (**E0840**); match on the `Result` or `return` it. There are no `async` test blocks. A test **fails on
+an `Err` result**, printed via `inspect`, or when its process ends before the body
+does; any other returned value (including
+`false`) passes. State a check as a `return` of a `Result`, for example
+`return x == y ? Ok(void) : Err(Mismatch(found: x))`; helpers that check several
+things return `Result` too. Test blocks never reach build
 output. A sample test does not establish a law for every typed input.
 
 `uno test [--filter TEXT] [--native-profile release|fast] [--] <file.uno|dir>...`
 checks each source's POSIX module graph as `uno check` does (so a source that
 imports `web:*` is rejected; tests run only on the `posix` target), compiles one
-harness per source, and runs each selected test in its own process, so a panic
-fails only that test. A directory stands for the `*.uno` files below it that
+harness per source, and runs each selected test in its own process, so a test
+that ends its process fails only itself. A directory stands for the `*.uno` files below it that
 declare a `test` block or do not parse (hidden entries and `node_modules` are
 skipped). A test whose body completes without `return` passes; a test that
 returns a linear value cannot be rendered and its source is rejected.
 `--filter` keeps tests whose name contains the text; the default profile is
 `release`. Each test prints `PASS <file>: <name>` or `FAIL <file>: <name>`
-followed by the returned `Err`, or the panic, and the test's own output; the
+followed by the returned `Err`, or how the process ended, and the test's own output; the
 run ends with `N passed, M failed`. The exit status is 0 only when every
 selected test passed, 1 when a test failed, a source was rejected by the
 checker, or no test ran, and 2 for argument errors or tool and I/O failures.
@@ -1738,7 +1745,7 @@ The current fragment admits inspectable ADTs, `Option<T>` and `List<T>` over
 eligible concrete `T`, and direct pure source calls with stack-safe structural
 self-recursion. It admits the exact specified `rt:uno/list` prepend/append
 sequence primitives while rejecting other `extern` calls, effects, async,
-panic, module-level values, unsupported arithmetic/dictionaries, and
+module-level values, unsupported arithmetic/dictionaries, and
 unresolved or non-tail recursion. It rejects `Float` anywhere within a
 compared value. A target-specific `implements` or whole-module `.web.mjs`
 override cannot be proved from its Uno fallback source. Runtime `==` keeps
@@ -1778,7 +1785,7 @@ generation, runtime shims, or external systems.
 - **Self-tail calls** → `while` loops (§5.4). **`try`** → early return. **`match`** →
   chained conditionals on `tag` (multi-constructor ADTs) or on length/value (list
   and literal patterns), with destructuring.
-- Source maps always; panics carry Uno stack traces.
+- Source maps always.
 
 ---
 
@@ -1834,8 +1841,8 @@ Hints are offered only when the suggested edit compiles (scope- and type-checked
 
 ## 16. Deletions
 
-From JavaScript/TypeScript: `null`/`undefined` (→ Option) · exceptions (→ Result,
-panic) · classes/`this`/prototypes (→ records + modules + pipes) · **method
+From JavaScript/TypeScript: `null`/`undefined` (→ Option) · exceptions
+(→ Result) · classes/`this`/prototypes (→ records + modules + pipes) · **method
 syntax on values** (→ the mental-execution law: the dot reads data; behavior
 carries its address — `x |> module.verb(…)`) · mutation & reassignment ·
 implicit coercion & `===` (nothing left to distinguish) · `any`/casts/`!`
@@ -1959,11 +1966,7 @@ test "inactive users are excluded" {
   let out = [Row(name: "ana", active: Active), Row(name: "bo", active: Inactive)]
     |> list.filter(where: (u) => u.active == Active ? Keep : Drop)
     |> list.map(transform: (u) => u.name)
-  return if (!(out == ["ana"])) {
-    produce panic("assertion failed")
-  } else {
-    produce true
-  }
+  return out == ["ana"] ? Ok(void) : Err(DecodeFailed(message: "assertion failed"))
 }
 ```
 
@@ -1982,5 +1985,5 @@ never a scalar; every dot in the program reads a field —
 rule forces their name** — `Row` — and `schema.shape` targets it (§3.2 R2,
 §12.1); the test fixture is a `List<Row>` for the same reason; lambdas are
 typed by the signatures of the functions receiving them (§6.2); `main` matches
-§8.5; the test block returns a real success payload; equality checks use
+§8.5; the test block returns a `Result`; equality checks use
 comparable types (§13.1, §10.1).

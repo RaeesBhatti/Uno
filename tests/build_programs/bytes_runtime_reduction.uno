@@ -8,30 +8,30 @@ export function main(): Int {
   }
 
   let joined = bytes.concatAll(
-    chunks: [bytes.fromIntList(of: [0, 255]), bytes.empty, bytes.fromIntList(of: [1]), bytes.fromIntList(of: [2, 3]), bytes.fromIntList(of: [4])],
+    chunks: [bytes.u8List(of: [0, 255]), bytes.empty, bytes.u8List(of: [1]), bytes.u8List(of: [2, 3]), bytes.u8List(of: [4])],
   )
   if (bytes.toIntList(of: joined) != [0, 255, 1, 2, 3, 4]) {
     return 2
   }
 
-  let haystack = bytes.fromIntList(of: [0, 1, 0, 1, 0, 255])
-  if (bytes.indexOf(in: haystack, needle: bytes.fromIntList(of: [0, 1, 0]), from: -9) != Some(0)) {
+  let haystack = bytes.u8List(of: [0, 1, 0, 1, 0, 255])
+  if (bytes.indexOf(in: haystack, needle: bytes.u8List(of: [0, 1, 0]), from: -9) != Some(0)) {
     return 3
   }
 
-  if (bytes.indexOf(in: haystack, needle: bytes.fromIntList(of: [0, 1, 0]), from: 1) != Some(2)) {
+  if (bytes.indexOf(in: haystack, needle: bytes.u8List(of: [0, 1, 0]), from: 1) != Some(2)) {
     return 4
   }
 
-  if (bytes.indexOf(in: haystack, needle: bytes.fromIntList(of: [255]), from: 0) != Some(5)) {
+  if (bytes.indexOf(in: haystack, needle: bytes.u8List(of: [255]), from: 0) != Some(5)) {
     return 5
   }
 
-  if (bytes.indexOf(in: haystack, needle: bytes.fromIntList(of: [1, 0, 255]), from: 3) != Some(3)) {
+  if (bytes.indexOf(in: haystack, needle: bytes.u8List(of: [1, 0, 255]), from: 3) != Some(3)) {
     return 6
   }
 
-  if (bytes.indexOf(in: haystack, needle: bytes.fromIntList(of: [0, 1, 0, 1, 0, 255, 0]), from: 0) != None) {
+  if (bytes.indexOf(in: haystack, needle: bytes.u8List(of: [0, 1, 0, 1, 0, 255, 0]), from: 0) != None) {
     return 7
   }
 
@@ -59,11 +59,11 @@ export function main(): Int {
     return 13
   }
 
-  if (bytes.readI16Be(of: bytes.fromIntList(of: [128, 0]), at: 0) != Ok(-32768) || bytes.readI16Be(of: bytes.fromIntList(of: [1]), at: 0) != Err(OutOfRange) || bytes.readI16Be(of: haystack, at: -1) != Err(OutOfRange)) {
+  if (bytes.readI16Be(of: bytes.u8List(of: [128, 0]), at: 0) != Ok(-32768) || bytes.readI16Be(of: bytes.u8List(of: [1]), at: 0) != Err(OutOfRange) || bytes.readI16Be(of: haystack, at: -1) != Err(OutOfRange)) {
     return 14
   }
 
-  if (bytes.readI32Be(of: bytes.fromIntList(of: [128, 0, 0, 0]), at: 0) != Ok(-2147483648) || bytes.readI32Be(of: bytes.fromIntList(of: [0, 0, 0]), at: 0) != Err(OutOfRange) || bytes.readI32Be(of: haystack, at: 3) != Err(OutOfRange)) {
+  if (bytes.readI32Be(of: bytes.u8List(of: [128, 0, 0, 0]), at: 0) != Ok(-2147483648) || bytes.readI32Be(of: bytes.u8List(of: [0, 0, 0]), at: 0) != Err(OutOfRange) || bytes.readI32Be(of: haystack, at: 3) != Err(OutOfRange)) {
     return 15
   }
 

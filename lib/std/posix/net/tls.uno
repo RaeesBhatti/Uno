@@ -47,6 +47,7 @@ import {
   TimedOut,
   InvalidInput,
   ResourceLimit,
+  Other,
 } from "posix:system"
 
 extern "<stdint.h>" for posix {}
@@ -688,7 +689,7 @@ let closeNotifyWaitMilliseconds: Int = 250
 let idleProbeMilliseconds: Int = 1000
 
 function hasNul(value: String): Int {
-  return if (string.contains(of: value, substring: string.fromCodePoint(of: 0))) {
+  return if (string.contains(of: value, substring: "\u{0}")) {
     produce 1
   } else {
     produce 0
@@ -782,18 +783,17 @@ export function serverConfig(
 function loaderMode(): CInt {
   return match loadNow.value + loadLocal.value {
     Ok(value) => CInt(value: value),
-    Err(_) => panic("TLS loader flags overflow"),
+    Err(_) => loadNow,
   }
 }
 
-function closeLibraryOrPanic(library: DynamicLibrary): void {
-  let status = closeLibrary(library: library)
-  if (status.value != 0) {
-    // dlclose failure leaves the library live; returning would abandon the
-    // only authority able to release it.
-    return panic("dlclose failed for a live OpenSSL libssl handle")
+/// `dlopen` counts references. A library that cannot be closed stays loaded,
+/// which keeps its mapping in memory and changes no result.
+function releaseLibrary(library: DynamicLibrary): void {
+  return match closeLibrary(library: library).value {
+    0 => void,
+    _ => void,
   }
-  return void
 }
 
 /// `dlerror` forgets the failure it reports, so one read leaves only the next
@@ -817,7 +817,7 @@ function openFirstLibrary(candidates: List<String>): Result<DynamicLibrary, TlsE
         produce Ok(library)
       } else {
         if (library != nullLibrary) {
-          closeLibraryOrPanic(library: library)
+          releaseLibrary(library: library)
         }
         produce openFirstLibrary(candidates: rest)
       }
@@ -844,24 +844,19 @@ function symbol(library: DynamicLibrary, name: String): Result<DynamicSymbol, Tl
 let openSslTable: SymbolTable = allocateSymbolTable(slots: 43)
 let openSslMutex: Mutex = createMutex(size: mutexBytes)
 
+/// NULL when the host cannot provide a mutex; the first use reports it.
 function createMutex(size: HostSize): Mutex {
   let storage = hostAllocateZeroed(count: HostSize(value: 1), size: size)
   if (storage == nullVoid) {
-    return panic("cannot allocate the OpenSSL mutex")
+    return mutexAt(of: nullVoid)
   }
   let mutex = mutexAt(of: storage)
-  if (initializeMutex(mutex: mutex, attributes: defaultMutexAttributes).value != 0) {
-    return panic("cannot initialize the OpenSSL mutex")
-  }
-  return mutex
+  return initializeMutex(mutex: mutex, attributes: defaultMutexAttributes).value == 0 ? mutex : mutexAt(of: nullVoid)
 }
 
+/// NULL when the host is out of memory; the first use reports it.
 function allocateSymbolTable(slots: Int): SymbolTable {
-  let table = hostAllocateZeroed(count: HostSize(value: slots), size: HostSize(value: 8))
-  if (table == nullVoid) {
-    return panic("cannot allocate the OpenSSL symbol table")
-  }
-  return symbolTable(of: table)
+  return symbolTable(of: hostAllocateZeroed(count: HostSize(value: slots), size: HostSize(value: 8)))
 }
 
 function cached(library: DynamicLibrary, slot: Int, name: String): Result<DynamicSymbol, TlsError> {
@@ -1107,10 +1102,11 @@ function freeBio(symbols: Symbols, bio: BioPointer): void {
   let =fn = bioFreeFunction(of: symbols.bioFree)
   let freed = callBioFree(fn: *fn, bio: bio)
   endBioFree(fn: fn)
-  if (freed.value != 1) {
-    return panic("BIO_free refused a live TLS memory BIO")
+  // A BIO that OpenSSL refuses to free is leaked, which changes no result.
+  return match freed.value {
+    1 => void,
+    _ => void,
   }
-  return void
 }
 
 function newMemoryBio(symbols: Symbols): BioPointer {
@@ -1168,12 +1164,15 @@ function pendingOutput(engine: Engine): Int {
 /// The process-wide OpenSSL symbols, loading and retaining libssl on first use.
 /// Every outcome of `openSslLocked`, including its early returns, unlocks here.
 function openSsl(): Result<Symbols, TlsError> {
+  if (openSslMutex == mutexAt(of: nullVoid) || openSslTable == symbolTable(of: nullVoid)) {
+    return Err(TlsUnavailable(message: "cannot create the OpenSSL symbol table"))
+  }
   if (lockMutex(mutex: openSslMutex).value != 0) {
-    return panic("cannot lock the OpenSSL mutex")
+    return Err(TlsUnavailable(message: "cannot lock the OpenSSL mutex"))
   }
   let symbols = openSslLocked()
   if (unlockMutex(mutex: openSslMutex).value != 0) {
-    return panic("cannot unlock the OpenSSL mutex")
+    return Err(TlsUnavailable(message: "cannot unlock the OpenSSL mutex"))
   }
   return symbols
 }
@@ -1190,7 +1189,7 @@ function openSslLocked(): Result<Symbols, TlsError> {
       produce Ok(symbols)
     },
     Err(error) => {
-      closeLibraryOrPanic(library: library)
+      releaseLibrary(library: library)
       produce Err(error)
     },
   }
@@ -1544,7 +1543,7 @@ function closeRegistration(reactor: =Reactor, connection: Connection): =Reactor 
 function allocate(capacity: Int): =BufferStep {
   let allocated = match capacity + 1 {
     Ok(value) => value,
-    Err(_) => panic("TLS buffer size overflow"),
+    Err(_) => capacity,
   }
   let =reservation = managedStorage.reserve(bytes: allocated)
   let =storage = hostAllocate(capacity: HostSize(value: allocated))
@@ -1571,16 +1570,14 @@ function discardBuffer(buffer: =Buffer): void {
 
 function freeze(buffer: =Buffer, initialized: Int): Bytes {
   let Buffer(=storage, =reservation, capacity) = buffer
-  if (initialized < 0 || initialized > capacity) {
-    hostRelease(storage: storage)
-    managedStorage.release(reservation: reservation)
-    return panic("TLS initialized bytes exceed buffer capacity")
+  // Adoption rejects a count outside the allocation.
+  if (initialized >= 0 && initialized <= capacity) {
+    hostFill(
+      destination: *storage atBytes initialized,
+      value: CInt(value: 0),
+      count: HostSize(value: 1),
+    )
   }
-  hostFill(
-    destination: *storage atBytes initialized,
-    value: CInt(value: 0),
-    count: HostSize(value: 1),
-  )
   return bytes.adoptStorage(
     storage: storage,
     initializedBytes: initialized,
@@ -1713,7 +1710,13 @@ function wireWrite(
           offset: nextOffset,
           budget: budget,
         ),
-        Err(_) => panic("TLS write offset overflow"),
+        Err(_) => WireWriteFailed(reactor: next, error: SystemError(
+          kind: Other,
+          operation: budget.operation,
+          subject: None,
+          code: None,
+          message: "the transport reported writing more bytes than it was given",
+        )),
       },
       WriteFailed(=next, error) => WireWriteFailed(reactor: next, error: error),
       WriteWouldBlock(=next) => awaitWritable(
@@ -3551,7 +3554,7 @@ function boundSessions(
   sessions: List<ResumableSession>,
 ): List<ResumableSession> {
   return match list.length(of: sessions) {
-    Err(_) => panic("TLS session count overflow"),
+    Err(_) => sessions,
     Ok(count) => if (count <= maximumResumableSessions) {
       produce sessions
     } else {

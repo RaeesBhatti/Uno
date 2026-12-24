@@ -122,9 +122,10 @@ export function checkTodoStateBoundary(todo, scriptState) {
     for (const [state, message] of invalid) {
       element = state;
       const before = errors.length;
-      assert.throws(() => todo.boot("#app"), message);
-      assert(errors.length > before, "each rejected resume logs actionable context");
-      assert.match(errors.at(-1), /uno-state/);
+      todo.boot("#app");
+      const logged = errors.slice(before).join("\n");
+      assert.match(logged, message, "each rejected resume logs its reason");
+      assert.match(logged, /uno-state/);
       assert.equal(domTouches, 0, "invalid state leaves SSR DOM and listeners untouched");
     }
 

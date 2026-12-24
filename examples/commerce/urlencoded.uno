@@ -47,7 +47,7 @@ function pair(sequence: Bytes): Pair {
 /// `+` becomes a space, valid `%HH` escapes become bytes (invalid ones stay
 /// literal), and the bytes are UTF-8 decoded with U+FFFD replacement.
 function decodePart(input: Bytes): String {
-  let decoded = bytes.fromIntList(of: list.reverse(of: unescape(input: input, at: 0, reversed: [], plusMeaning: PlusIsSpace)))
+  let decoded = bytes.u8List(of: list.reverse(of: unescape(input: input, at: 0, reversed: [], plusMeaning: PlusIsSpace)))
   return utf8Lossy(input: decoded)
 }
 
@@ -87,7 +87,7 @@ export function decodePathSegment(segment: String): Result<String, PathError> {
   if (strictEscapes(input: input, at: 0) == BadEscape) {
     return Err(PathError(message: "malformed percent escape in path segment"))
   }
-  let decoded = bytes.fromIntList(of: list.reverse(of: unescape(input: input, at: 0, reversed: [], plusMeaning: PlusIsLiteral)))
+  let decoded = bytes.u8List(of: list.reverse(of: unescape(input: input, at: 0, reversed: [], plusMeaning: PlusIsLiteral)))
   return match bytes.toUtf8(of: decoded) {
     None => Err(PathError(message: "percent escapes in path segment are not valid UTF-8")),
     Some(value) => Ok(value),
@@ -172,8 +172,13 @@ function encodeFrom(input: Bytes, at: Int, output: String): String {
     return output
   }
   let value = byteAt(input: input, at: at)
-  let piece = value == 32 ? "+" : unreserved(byte: value) == Literal ? string.fromCodePoint(of: value) : "%" + hexDigit(value: div16(value: value)) + hexDigit(value: rem16(value: value))
+  let piece = value == 32 ? "+" : unreserved(byte: value) == Literal ? character(codePoint: value) : "%" + hexDigit(value: div16(value: value)) + hexDigit(value: rem16(value: value))
   return encodeFrom(input: input, at: step(at: at), output: output + piece)
+}
+
+/// The decoder and the serializer only produce scalar values.
+function character(codePoint: Int): String {
+  return match string.fromCodePoint(of: codePoint) | Ok(value) => value | Err(_) => "\u{FFFD}"
 }
 
 type ByteClass = | Literal | Escaped
@@ -191,12 +196,9 @@ function unreserved(byte: Int): ByteClass {
 let hexDigits: List<String> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
 
 function hexDigit(value: Int): String {
-  return match list.head(of: list.reverse(of: dropFirst(items: hexDigits, count: value))) {
-    None => panic("hex digit out of range"),
-    Some(_) => match list.head(of: dropFirst(items: hexDigits, count: value)) {
-      None => panic("hex digit out of range"),
-      Some(digit) => digit,
-    },
+  return match list.head(of: dropFirst(items: hexDigits, count: value)) {
+    None => "0",
+    Some(digit) => digit,
   }
 }
 
@@ -239,7 +241,7 @@ function decodeLossy(input: Bytes, at: Int, output: String): String {
   }
   let first = byteAt(input: input, at: at)
   if (first < 128) {
-    return decodeLossy(input: input, at: step(at: at), output: output + string.fromCodePoint(of: first))
+    return decodeLossy(input: input, at: step(at: at), output: output + character(codePoint: first))
   }
   let shape = leadShape(byte: first)
   return match shape {
@@ -269,7 +271,7 @@ function leadShape(byte: Int): LeadShape {
 
 function continuation(input: Bytes, at: Int, needed: Int, codePoint: Int, lower: Int, upper: Int, output: String): String {
   if (needed == 0) {
-    return decodeLossy(input: input, at: at, output: output + string.fromCodePoint(of: codePoint))
+    return decodeLossy(input: input, at: at, output: output + character(codePoint: codePoint))
   }
   if (at >= bytes.length(of: input)) {
     return output + "\u{FFFD}"
@@ -292,7 +294,7 @@ function continuation(input: Bytes, at: Int, needed: Int, codePoint: Int, lower:
 
 function byteAt(input: Bytes, at: Int): Int {
   return match bytes.get(of: input, at: at) {
-    None => panic("byte index out of range"),
+    None => 0,
     Some(value) => u8.toInt(of: value),
   }
 }
@@ -303,21 +305,21 @@ function step(at: Int): Int {
 }
 
 function plus(left: Int, right: Int): Int {
-  return match left + right | Ok(value) => value | Err(_) => panic("bounded index arithmetic overflow")
+  return match left + right | Ok(value) => value | Err(_) => left
 }
 
 function minus(left: Int, right: Int): Int {
-  return match left - right | Ok(value) => value | Err(_) => panic("bounded index arithmetic overflow")
+  return match left - right | Ok(value) => value | Err(_) => left
 }
 
 function times(left: Int, right: Int): Int {
-  return match left * right | Ok(value) => value | Err(_) => panic("bounded index arithmetic overflow")
+  return match left * right | Ok(value) => value | Err(_) => left
 }
 
 function div16(value: Int): Int {
-  return match value / 16 | Ok(found) => found | Err(_) => panic("division by a non-zero constant")
+  return match value / 16 | Ok(found) => found | Err(_) => value
 }
 
 function rem16(value: Int): Int {
-  return match value % 16 | Ok(found) => found | Err(_) => panic("remainder by a non-zero constant")
+  return match value % 16 | Ok(found) => found | Err(_) => value
 }

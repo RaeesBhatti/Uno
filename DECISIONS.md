@@ -3694,3 +3694,36 @@ failure, and any other ignored value is dead work or a missed outcome.
 - **Cleanup after a failure** keeps the first failure as the reported cause.
   `SystemError` and the transfer errors append a failed cleanup to their message;
   elsewhere an explicit `match` shows that the cleanup error is ignored.
+
+## R-NO-PANIC — no expression aborts the program (recorded 2026-12)
+
+`panic(...)` is gone from the language. It let a function promise a value and
+stop the process instead, so a signature did not say that the function could
+fail. `panic` is an ordinary identifier now; `panic("…")` is E0300 unless the
+program declares that name. `inspect` stays a keyword form.
+
+- **Library functions that could be handed bad arguments return `Result`**, or
+  clamp the argument and say so. `dict.from` is
+  `Result<Dict<K, V>, DictError>` and `dict.empty()` is the empty dictionary;
+  `bytes.fromIntList`, `string.fromCodePoint` and `string.fromCodePoints` are
+  `Result<_, OutOfRange>`; rendering `uno:html` reports an unsafe name instead of
+  stopping.
+- **Checked arithmetic is unchanged.** Every `+ - * / %` on `Int` still returns
+  `Result<Int, ArithError>`. Where a bound makes the `Err` impossible, private
+  helpers fall back to a value that is safe to continue with (usually an operand)
+  instead of reporting it.
+- **The runtime still stops a program that cannot continue:** out of memory, over
+  the heap budget, out of stack, or an `extern` that broke its contract. These
+  stops live only in the generated native runtime and in `uno_runtime.mjs`, and
+  Uno code cannot start one. Native allocation wrappers hand a NULL from `malloc`
+  to the runtime, so memory exhaustion has one report.
+- **`Never` stays** for `return`, `posix:process` `exit` and `abort`, and functions
+  that end in one of them. Library modules call `abort` only where a failed
+  cleanup leaves another thread or process with access to live memory.
+- **Compiler defects.** Emission passes return text and thread no error. A pass
+  that meets a state checking has ruled out writes a mark (`src/defect.uno`), and
+  the emitter refuses output that contains one, so a compiler defect ends in a
+  diagnostic and a nonzero exit instead of a wrong program.
+- **Tests** return `Result` from a `test` block or report the failure in `main`.
+  Fixtures that hold linear resources when a check fails print the failure and
+  call `posix:process` `exit`, because `try` cannot leave a live linear value.

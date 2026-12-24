@@ -31,13 +31,14 @@ test("interleaved slices of one large source encode it once", () => {
     target = appendedBuilder(builder.appendSlice(target, "&amp;", 0, 5));
   }
   const output = builder.finish(target);
-  assert.equal(output, (run + "&amp;").repeat(slices));
+  assert.equal(output.value, (run + "&amp;").repeat(slices));
   // One encode of the large source plus the small chunks; quadratic re-encoding
   // would count about `slices * source.length` (~6.4e9) code units.
   assert.ok(encodedUnits <= source.length + slices * 16, `encoded ${encodedUnits} code units for a ${source.length}-unit source`);
 });
 
-test("a slice outside its source is still rejected", () => {
-  const target = builder.create(1024, 16);
-  assert.throws(() => builder.appendSlice(target, "abc", 1, 4), /bounded text slice is outside the source string/);
+test("a slice outside its source is clamped to it", () => {
+  const target = appendedBuilder(builder.appendSlice(builder.create(1024, 16), "abc", 1, 4));
+  const complete = appendedBuilder(builder.appendSlice(target, "abc", -1, 1));
+  assert.equal(builder.finish(complete).value, "bca");
 });

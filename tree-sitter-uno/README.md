@@ -97,7 +97,7 @@ Parses major Uno constructs from the spec:
 - Literals: int / float / hex, strings with escapes, templates with `${}`, tagged templates
 - Operators including `|>` `|?>` `?.` `??` `==` `!=` and arithmetic / logic
 - Declarations: import forms, `function`, `type` ADT / abstract, `let`, `extern`, `test`
-- Expressions: labeled calls, records, blocks, lists, match, lambdas, if/else, field access, pipes, `await`, `return`, `produce`, `panic`, `inspect`, **JSX** (R-JSX / R-JSX-TEXT / R-JSX-EMBED: free text, `${…}` splices, `script`/`style` embeds)
+- Expressions: labeled calls, records, blocks, lists, match, lambdas, if/else, field access, pipes, `await`, `return`, `produce`, `inspect`, **JSX** (R-JSX / R-JSX-TEXT / R-JSX-EMBED: free text, `${…}` splices, `script`/`style` embeds)
   - Host tags + PascalCase components, fragments `<>…</>`
   - Attrs: HTML names (`class`, `type`, hyphenated `data-id`), string or `{expr}` values
   - Children: free text + `${expr}` splices + nested tags (attrs still `{expr}`)

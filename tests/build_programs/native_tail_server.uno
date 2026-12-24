@@ -106,6 +106,6 @@ function largeBody(remaining: Int, acc: String): String {
   if (remaining == 0) { return acc }
   return match remaining - 1 {
     Ok(next) => largeBody(remaining: next, acc: acc + "x"),
-    Err(error) => panic("fixture body size invariant: " + inspect(error)),
+    Err(_) => acc,
   }
 }

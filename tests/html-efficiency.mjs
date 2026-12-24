@@ -30,9 +30,9 @@ const rawUnit = "🙂<&\"'";
 const snapshot = '🙂中文é&lt;&amp;&gt;&quot;&#39;\0\r\n<div title="🙂&lt;&amp;&gt;&quot;&#39;"><b>trusted</b>x&amp;</div><input /><script>🙂<\\/ScRiPt><&>\"\'<\\/script></script><style>a<\\/style>🙂</style><SCRIPT><\\/SCRIPT></SCRIPT>';
 const invalidChildren = [
   ...["input", "INPUT", "InPuT", "br", "BR", "Br"].flatMap((tag) =>
-    ["text", "empty-text", "raw", "fragment", "element"].map((kind) => ({ tag, kind, message: /uno:html void elements must not have children:/ }))),
+    ["text", "empty-text", "raw", "fragment", "element"].map((kind) => ({ tag, kind, message: /void element `\w+` must not have children/ }))),
   ...["script", "SCRIPT", "ScRiPt", "style", "STYLE", "sTyLe"].flatMap((tag) =>
-    ["raw", "fragment", "element"].map((kind) => ({ tag, kind, message: /uno:html script\/style children must be text nodes/ }))),
+    ["raw", "fragment", "element"].map((kind) => ({ tag, kind, message: /script\/style children must be text nodes/ }))),
 ];
 
 function run({ program, args, env = environment, timeout = 180_000 }) {
@@ -74,24 +74,24 @@ import "posix:env" as env
 import "posix:io" as io
 import "uno:int" as int
 function required(name: String): String {
-  return match env.get(name: name) { Some(value) => value, None => panic("missing HTML benchmark input: " + name) }
+  return match env.get(name: name) { Some(value) => value, None => "missing HTML benchmark input: " + name }
 }
 export function main(): Int {
-  if (fixture.main() != 0) { panic("HTML semantics failed") }
+  if (fixture.main() != 0) { return 3 }
   let kind = required(name: "UNO_HTML_KIND")
-  let count = match int.fromString(of: required(name: "UNO_HTML_COUNT")) { Ok(value) => value, Err(_) => panic("invalid HTML benchmark count") }
+  let count = match int.fromString(of: required(name: "UNO_HTML_COUNT")) { Ok(value) => value, Err(_) => -1 }
+  if (count < 0) { return 4 }
   // R-M2-41: inside a block, \`else\` continues the closing brace's line.
   let output = if (kind == "escape") { produce fixture.escape(of: fixture.input(count: count)) } else if (kind == "invalid") {
     produce fixture.invalidRaw()
   } else if (kind == "invalid-split") {
     produce fixture.invalidSplitRaw()
   } else if (kind == "invalid-children") {
-    let built = fixture.invalidChildren(tag: required(name: "UNO_HTML_TAG"), kind: required(name: "UNO_HTML_CHILD"))
-    produce panic("invalid HTML children unexpectedly constructed: " + inspect(built))
+    produce fixture.invalidChildren(tag: required(name: "UNO_HTML_TAG"), kind: required(name: "UNO_HTML_CHILD"))
   } else {
     produce fixture.renderTree(of: fixture.tree(kind: kind, count: count))
   }
-  return match io.write(message: output) { Ok(_) => 0, Err(error) => panic("HTML benchmark output failed: " + error.message) }
+  return match io.write(message: output) { Ok(_) => 0, Err(_) => 5 }
 }
 `);
   run({ program: compiler, args: ["build", "html_efficiency.uno", "--target", "web", "--out", join(scratch, "web")] });
@@ -99,11 +99,11 @@ export function main(): Int {
   const compiled = await import(pathToFileURL(bundle.entry).href);
   assert.equal(await compiled.main(), 0);
   assert.equal(compiled.snapshot(), snapshot);
-  assert.throws(() => compiled.invalidRaw(), /uno:html script\/style children must be text nodes/);
-  assert.throws(() => compiled.invalidSplitRaw(), /uno:html script\/style children must be text nodes/);
+  assert.equal(compiled.invalidRaw(), "refused: script/style children must be text nodes");
+  assert.equal(compiled.invalidSplitRaw(), "refused: script/style children must be text nodes");
   assert.equal(compiled.splitClosing(), "<script><\\/script><p>injected</script>");
   for (const { tag, kind, message } of invalidChildren) {
-    assert.throws(() => compiled.invalidChildren(tag, kind), message, "invalid trees must reject at construction");
+    assert.match(compiled.invalidChildren(tag, kind), message, "invalid trees must be refused");
   }
   for (const tag of ["script", "SCRIPT", "ScRiPt", "style", "STYLE", "sTyLe"]) {
     const output = compiled.splitRaw(tag);
@@ -111,10 +111,10 @@ export function main(): Int {
     assert.equal((output.match(/<\//g) ?? []).length, 1, "only the generated closing tag may contain a closing delimiter");
   }
   for (const tag of ["", "1div", "_div", ":div", "div x", "div/", "div\0", "d🙂"]) {
-    assert.throws(() => compiled.element(tag, "title", "x"), /uno:html unsafe tag name:/);
+    assert.match(compiled.element(tag, "title", "x"), /^refused: (?:empty tag name$|unsafe tag name: )/);
   }
   for (const name of ["", "1attr", "-attr", ".attr", "a b", "a=", "a\0", "a🙂"]) {
-    assert.throws(() => compiled.element("div", name, "x"), /uno:html unsafe attribute name:/);
+    assert.match(compiled.element("div", name, "x"), /^refused: (?:empty attribute name$|unsafe attribute name: )/);
   }
   for (const [tag, attribute] of [["app-item", "data-id"], ["svg:path", ":ns"], ["div.test", "_private"], ["A1", "data.value"]]) {
     assert.equal(compiled.element(tag, attribute, "🙂<&\"'"), `<${tag} ${attribute}="${unit}">${unit}</${tag}>`);
@@ -156,9 +156,8 @@ export function main(): Int {
   for (const kind of ["invalid", "invalid-split"]) {
     const invalid = spawnSync(executable, [], { cwd: workspace, env: { ...nativeEnvironment, UNO_HTML_KIND: kind, UNO_HTML_COUNT: "0" }, encoding: "utf8", timeout: 10_000 });
     assert.ifError(invalid.error);
-    assert.equal(invalid.signal, "SIGABRT");
-    assert.equal(invalid.stdout, "");
-    assert.match(invalid.stderr, /uno:html script\/style children must be text nodes/);
+    assert.equal(invalid.status, 0, invalid.stderr);
+    assert.equal(invalid.stdout, "refused: script/style children must be text nodes");
   }
   for (const { tag, kind, message } of invalidChildren) {
     const invalid = spawnSync(executable, [], {
@@ -166,10 +165,8 @@ export function main(): Int {
       encoding: "utf8", timeout: 10_000,
     });
     assert.ifError(invalid.error);
-    assert.equal(invalid.signal, "SIGABRT");
-    assert.equal(invalid.stdout, "");
-    assert.match(invalid.stderr, message, "invalid native trees must reject at construction");
-    assert.doesNotMatch(invalid.stderr, /unexpectedly constructed/);
+    assert.equal(invalid.status, 0, invalid.stderr);
+    assert.match(invalid.stdout, message, "invalid native trees must be refused");
   }
   completed = true;
 } finally {

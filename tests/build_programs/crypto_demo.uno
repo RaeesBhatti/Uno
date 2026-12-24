@@ -3,7 +3,7 @@ import "uno:crypto" as crypto
 import { type CryptoError } from "uno:crypto"
 
 export async function main(): AsyncResult<Int, CryptoError> {
-  let urlBytes = bytes.fromIntList(of: [251, 255, 239])
+  let urlBytes = bytes.u8List(of: [251, 255, 239])
   if (crypto.encodeBase64UrlUnpadded(of: urlBytes) != "-__v") {
     return Ok(8)
   }
@@ -51,7 +51,7 @@ export async function main(): AsyncResult<Int, CryptoError> {
     return Ok(4)
   }
 
-  let xored = try crypto.xor(left: bytes.fromIntList(of: [1, 2, 3]), right: bytes.fromIntList(of: [3, 2, 1]))
+  let xored = try crypto.xor(left: bytes.u8List(of: [1, 2, 3]), right: bytes.u8List(of: [3, 2, 1]))
   if (bytes.toIntList(of: xored) != [2, 0, 2]) {
     return Ok(5)
   }

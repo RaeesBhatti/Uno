@@ -6,12 +6,12 @@ function countFrames(remaining: Int): Int {
   }
   let next = match remaining - 1 {
     Ok(value) => value,
-    Err(_) => panic("startup stack decrement invariant"),
+    Err(_) => remaining,
   }
   let below = countFrames(remaining: next)
   return match below + 1 {
     Ok(value) => value,
-    Err(_) => panic("startup stack increment invariant"),
+    Err(_) => below,
   }
 }
 

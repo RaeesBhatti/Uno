@@ -15,7 +15,7 @@
 import "uno:list"
 import { Keep, Drop } from "uno:core"
 import "uno:html" as html
-import { type Node } from "uno:html"
+import { type Node, type HtmlError } from "uno:html"
 import { type Dict } from "uno:dict"
 import "file:./reactive.uno" as reactive
 import { type Store, type Signal } from "file:./reactive.uno"
@@ -52,6 +52,8 @@ export type VNode =
   /// Use only for SSR composition of pre-escaped fragments (e.g. document
   /// shell around view HTML). Never pass untrusted input.
   | Raw(html: String)
+  /// An element that `el` rejected. Rendering or mounting the tree reports it.
+  | Malformed(private error: HtmlError)
 
 /// Only `Text` nodes (R-ADT-SUBSET). Raw-text elements (`script` / `style`) take these.
 export type TextVNode = { Text } of VNode
@@ -88,7 +90,7 @@ extern "./ui_dom_shim.mjs" {
   function startApp as rawStartApp<Model>(
     root: String,
     initial: Model,
-    viewHtml: (model: Model) => String,
+    viewHtml: (model: Model) => Result<String, HtmlError>,
     step: (model: Model, kind: String, action: String, payload: String, value: String, control: KeyState, alt: KeyState, shift: KeyState, meta: KeyState) => Option<Model>,
     mount: Mount,
   ): void
@@ -129,7 +131,7 @@ export function el(tag: String, props: List<Prop>, children: List<VNode>): VNode
   // Child grammar needs text capability and cardinality, not recursive
   // rendering of every subtree. Derive that projection from VNode variants
   // and let the portable element validation remain the grammar authority.
-  html.validateElement(
+  let valid = html.validateElement(
     tag: tag,
     attributes: list.map(over: props, transform: (prop: Prop) => match prop {
       Prop(name, value: _) | BoundAttr(name, current: _, binding: _) | BoundBoolProperty(name, current: _, binding: _) => name,
@@ -140,7 +142,10 @@ export function el(tag: String, props: List<Prop>, children: List<VNode>): VNode
       _ => html.frag(children: []),
     }),
   )
-  return El(name: tag, props, children)
+  return match valid {
+    Ok(_) => El(name: tag, props, children),
+    Err(error) => Malformed(error: error),
+  }
 }
 
 /// Text node (string holes and literal text).
@@ -160,16 +165,15 @@ export function signalNode<T>(of: Signal<T>, render: (value: T) => VNode): VNode
   return rawSignalNode(of, render)
 }
 
-/// Bind one string-valued DOM attribute/property.
+/// Bind one string-valued DOM attribute/property. `el` validates its name.
 export function signalAttr<T>(name: String, of: Signal<T>, render: (value: T) => String): Prop {
-  let validated = html.prop(name: name, value: "")
-  return rawSignalAttr(name: validated.name, of, render)
+  return rawSignalAttr(name, of, render)
 }
 
-/// Bind one boolean DOM property (and its reflected attribute).
+/// Bind one boolean DOM property (and its reflected attribute). `el` validates
+/// its name.
 export function signalBoolProperty(name: String, of: Signal<PropertyState>): Prop {
-  let validated = html.prop(name: name, value: "")
-  return rawSignalBoolProperty(name: validated.name, of)
+  return rawSignalBoolProperty(name, of)
 }
 
 /// Render a Signal<Dict> as a key-preserving repeated region. The callback is
@@ -203,7 +207,7 @@ export function raw(trustedHtml: String): VNode {
 }
 
 /// Render a tree to an HTML string (no DOM). Safe for SSR / CLI demos.
-export function renderHtml(node: VNode): String {
+export function renderHtml(node: VNode): Result<String, HtmlError> {
   return html.render(node: snapshotNode(node: node))
 }
 
@@ -538,6 +542,7 @@ function snapshotNode(node: VNode): Node {
       ),
     ),
     Raw(markup) => html.raw(trustedHtml: markup),
+    Malformed(error) => html.malformed(error: error),
   }
 }
 

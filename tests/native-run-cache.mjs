@@ -71,7 +71,7 @@ try {
   await writeWrapper({ revision: 1 });
   await writeFile(join(scratch, "hello.uno"), 'import "posix:io"\nexport function main(): Int {\n  io.print(message: "cached hello")\n  return 0\n}\n');
   await writeFile(join(scratch, "exit3.uno"), "export function main(): Int { return 3 }\n");
-  await writeFile(join(scratch, "aborts.uno"), 'export function main(): Int { return panic("deliberate abort") }\n');
+  await writeFile(join(scratch, "aborts.uno"), 'import "posix:process"\nexport function main(): Int { return process.abort(reason: "deliberate abort") }\n');
   await writeFile(join(scratch, "invalid.uno"), 'export function main(): Int { return "not an Int" }\n');
   await writeFile(join(scratch, "library.uno"), "export function helper(): Int { return 1 }\n");
 

@@ -1059,9 +1059,6 @@ module.exports = grammar({
     produce_expression: ($) =>
       prec.right(seq("produce", field("argument", $._expression))),
 
-    panic_expression: ($) =>
-      seq("panic", "(", field("argument", $._expression), ")"),
-
     inspect_expression: ($) =>
       seq("inspect", "(", field("argument", $._expression), ")"),
 
@@ -1076,7 +1073,6 @@ module.exports = grammar({
         $.match_expression,
         $.return_expression,
         $.produce_expression,
-        $.panic_expression,
         $.inspect_expression,
         // R-JSX: elements / fragments as primaries (desugar in compiler).
         $.jsx_element,

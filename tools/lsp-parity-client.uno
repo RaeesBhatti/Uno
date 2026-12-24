@@ -101,7 +101,7 @@ function runClient(binary: String): Int {
     + "type Failure = Failure\n"
     + "/// Performs asynchronous work.\n"
     + "export async function work(value: Int): AsyncResult<Int, Failure> {\n"
-    + "  return panic(\"hover fixture\")\n"
+    + "  return Err(Failure)\n"
     + "}\n"
     + "extern \"m\" {\n"
     + "  function host(value: Int): String\n"
@@ -868,7 +868,7 @@ function pressureJson(
   }
   let remaining = match target - used {
     Ok(value) => value,
-    Err(_) => panic("pressure fixture length underflow"),
+    Err(_) => 0,
   }
   let tail = string.slice(of: rawUnit, from: 0, to: remaining)
   return "\"" + acc + escapeJson(rest: tail, acc: "") + "\""
@@ -902,6 +902,6 @@ function indexOf(haystack: String, needle: String, at: Int): Int {
 function checkedAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("LSP parity client integer overflow"),
+    Err(_) => left,
   }
 }

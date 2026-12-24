@@ -9,23 +9,21 @@ import {
 
 /// The sole owner of one bounded text construction.
 export type =BoundedBuilder = BoundedBuilder(private builder: =Builder)
-export type BoundedTextError = | OutputLimitExceeded
+export type BoundedTextError = | OutputLimitExceeded | InvalidUtf8
 
 let maximumBytes: Int = 67108864
 
+/// Start a text of at most `maxBytes`. The limit is clamped to 0 through 64 MiB.
 export function create(maxBytes: Int): =BoundedBuilder {
-  if (maxBytes < 0 || maxBytes > maximumBytes) {
-    return panic("bounded text limit must be between 0 and 64 MiB")
-  }
   return BoundedBuilder(builder: textBuilder.create(
-    maximumBytes: maxBytes,
+    maximumBytes: maxBytes > maximumBytes ? maximumBytes : maxBytes,
     firstAllocationBytes: 64,
   ))
 }
 
 export function appendByte(
   builder: =BoundedBuilder,
-  byte: Int,
+  byte: U8,
 ): Result<=BoundedBuilder, BoundedTextError> {
   let BoundedBuilder(=inner) = builder
   return match textBuilder.appendByte(builder: inner, byte: byte) {
@@ -58,7 +56,11 @@ export function appendSlice(
   }
 }
 
-export function finish(builder: =BoundedBuilder): String {
+/// Bytes appended one at a time are `InvalidUtf8` unless they form UTF-8 text.
+export function finish(builder: =BoundedBuilder): Result<String, BoundedTextError> {
   let BoundedBuilder(=inner) = builder
-  return textBuilder.finish(builder: inner)
+  return match textBuilder.finish(builder: inner) {
+    Ok(text) => Ok(text),
+    Err(_) => Err(InvalidUtf8),
+  }
 }

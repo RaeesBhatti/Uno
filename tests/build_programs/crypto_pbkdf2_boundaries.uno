@@ -43,7 +43,7 @@ async function repeat(remaining: Int, expected: Expectation): AsyncResult<Int, C
   if (!matched) {
     return Ok(2)
   }
-  let next = match remaining - 1 | Ok(value) => value | Err(_) => panic("invalid repeat count")
+  let next = match remaining - 1 | Ok(value) => value | Err(_) => remaining
   return await repeat(remaining: next, expected: expected)
 }
 
@@ -64,7 +64,7 @@ export async function main(): AsyncResult<Int, CryptoError> {
         produce Ok(checked)
       } else {
         let large = try crypto.randomBytes(count: 67108864)
-        let oversized = bytes.concat(left: large, right: bytes.fromIntList(of: [0]))
+        let oversized = bytes.concat(left: large, right: bytes.u8(of: 0))
         let passwordRejected = match await crypto.pbkdf2Sha256(password: oversized, salt: bytes.empty, iterations: 1, keyLength: 32) | Err(_) => true | Ok(_) => false
         let saltRejected = match await crypto.pbkdf2Sha256(password: bytes.empty, salt: oversized, iterations: 1, keyLength: 32) | Err(_) => true | Ok(_) => false
         produce Ok(passwordRejected && saltRejected ? 0 : 3)

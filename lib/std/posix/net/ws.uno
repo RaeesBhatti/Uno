@@ -242,14 +242,11 @@ export function startServer(config: WsConfig, compression: Compression): =WsCode
 }
 
 function startCodec(link: Link): =WsCodec {
-  let decoderConfig = match frames.decoderConfig(
+  let decoderConfig = frames.decoderConfigClamped(
     peer: link.peer,
     compression: link.compression,
     maxPayloadBytes: link.config.maxPayloadBytes,
-  ) {
-    Ok(value) => value,
-    Err(_) => panic("WebSocket payload limit invariant"),
-  }
+  )
   return WsCodec(
     phase: Active(decoder: frames.startDecoder(config: decoderConfig), sending: MaySend),
     link: link,
@@ -637,7 +634,7 @@ function inflatePayload(payload: Bytes, maxPayloadBytes: Int): Result<Bytes, Fra
   let length = bytes.length(of: payload)
   let lastAt = match length - 1 | Ok(value) => value | Err(_) => 0
   let last = bytes.slice(of: payload, from: lastAt, to: length)
-  let zero = bytes.fromIntList(of: [0])
+  let zero = bytes.u8(of: 0)
   return match gzip.startDecompressFormat(
     format: RawDeflate,
     maximumOutputBytes: maxPayloadBytes,
@@ -653,8 +650,8 @@ function inflatePayload(payload: Bytes, maxPayloadBytes: Int): Result<Bytes, Fra
           produce MustContinue(chunk: last)
         },
         MayHaveEnded(chunk: zero),
-        MustContinue(chunk: bytes.fromIntList(of: [0, 255, 255])),
-        MayHaveEnded(chunk: bytes.fromIntList(of: [3])),
+        MustContinue(chunk: bytes.u8List(of: [0, 255, 255])),
+        MayHaveEnded(chunk: bytes.u8(of: 3)),
         MustContinue(chunk: zero),
       ],
       inflated: [],
@@ -1175,6 +1172,6 @@ function closeTransport(transport: =Transport): void {
 function sum(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("WebSocket byte count invariant"),
+    Err(_) => left,
   }
 }

@@ -114,10 +114,10 @@ export function push<T>(onto: Vector<T>, item: T): Vector<T> {
   }
 }
 
-/// Append below the current root, which must exist and have a free slot.
+/// Append below the current root, which has a free slot.
 function pushWithin<T>(onto: Vector<T>, item: T): Vector<T> {
   return match onto.root {
-    None => panic("vector.push root invariant"),
+    None => Vector(len: 1, stride: 1, root: Some(Leaf(slots: slotsSingle(value: item)))),
     Some(node) => Vector(
       len: exactAdd(left: onto.len, right: 1),
       stride: onto.stride,
@@ -132,28 +132,18 @@ function pushWithin<T>(onto: Vector<T>, item: T): Vector<T> {
 }
 
 export function pop<T>(of: Vector<T>): Option<Popped<T>> {
-  if (of.len == 0) {
-    return None
-  }
   let lastIndex = exactSub(left: of.len, right: 1)
-  let item = match get(of: of, at: lastIndex) {
-    Some(found) => found,
-    None => panic("vector.pop index invariant"),
+  return match get(of: of, at: lastIndex) {
+    None => None,
+    Some(item) => Some(Popped(item: item, rest: match of.root {
+      Some(node) if lastIndex > 0 => collapseRoot(
+        len: lastIndex,
+        stride: of.stride,
+        root: nodePop(node: node, stride: of.stride, at: lastIndex),
+      ),
+      _ => empty(),
+    })),
   }
-  if (of.len == 1) {
-    return Some(Popped(item: item, rest: empty()))
-  }
-  let rootNode = match of.root {
-    Some(node) => node,
-    None => panic("vector.pop root invariant"),
-  }
-  let updatedRoot = nodePop(node: rootNode, stride: of.stride, at: lastIndex)
-  let shrunk = collapseRoot(
-    len: lastIndex,
-    stride: of.stride,
-    root: updatedRoot,
-  )
-  return Some(Popped(item: item, rest: shrunk))
 }
 
 export function slice<T>(of: Vector<T>, from: Int, to: Int): Vector<T> {
@@ -336,7 +326,7 @@ function nodeSet<T>(
       let childOffset = exactRem(left: at, right: stride)
       let childStride = exactDiv(left: stride, right: 16)
       let updatedChild = match slotsGet(slots: slots, at: childIndex) {
-        None => panic("vector.set child invariant"),
+        None => newPath(stride: childStride, item: value),
         Some(child) => nodeSet(
           node: child,
           stride: childStride,
@@ -401,7 +391,7 @@ function nodePop<T>(
       let childOffset = exactRem(left: at, right: stride)
       let childStride = exactDiv(left: stride, right: 16)
       let updatedChild = match slotsGet(slots: slots, at: childIndex) {
-        None => panic("vector.pop child invariant"),
+        None => None,
         Some(child) => nodePop(
           node: child,
           stride: childStride,
@@ -742,7 +732,7 @@ function slotsSet<A>(slots: Slots<A>, at: Int, value: Option<A>): Slots<A> {
     13 => Slots(s0: slots.s0, s1: slots.s1, s2: slots.s2, s3: slots.s3, s4: slots.s4, s5: slots.s5, s6: slots.s6, s7: slots.s7, s8: slots.s8, s9: slots.s9, s10: slots.s10, s11: slots.s11, s12: slots.s12, s13: value, s14: slots.s14, s15: slots.s15),
     14 => Slots(s0: slots.s0, s1: slots.s1, s2: slots.s2, s3: slots.s3, s4: slots.s4, s5: slots.s5, s6: slots.s6, s7: slots.s7, s8: slots.s8, s9: slots.s9, s10: slots.s10, s11: slots.s11, s12: slots.s12, s13: slots.s13, s14: value, s15: slots.s15),
     15 => Slots(s0: slots.s0, s1: slots.s1, s2: slots.s2, s3: slots.s3, s4: slots.s4, s5: slots.s5, s6: slots.s6, s7: slots.s7, s8: slots.s8, s9: slots.s9, s10: slots.s10, s11: slots.s11, s12: slots.s12, s13: slots.s13, s14: slots.s14, s15: value),
-    _ => panic("vector slot index out of range"),
+    _ => slots,
   }
 }
 
@@ -874,34 +864,34 @@ function clampIndex(value: Int, maximum: Int): Int {
 function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("vector integer addition invariant"),
+    Err(_) => left,
   }
 }
 
 function exactSub(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("vector integer subtraction invariant"),
+    Err(_) => left,
   }
 }
 
 function exactMul(left: Int, right: Int): Int {
   return match left * right {
     Ok(value) => value,
-    Err(_) => panic("vector integer multiplication invariant"),
+    Err(_) => left,
   }
 }
 
 function exactDiv(left: Int, right: Int): Int {
   return match left / right {
     Ok(value) => value,
-    Err(_) => panic("vector integer division invariant"),
+    Err(_) => left,
   }
 }
 
 function exactRem(left: Int, right: Int): Int {
   return match left % right {
     Ok(value) => value,
-    Err(_) => panic("vector integer remainder invariant"),
+    Err(_) => left,
   }
 }

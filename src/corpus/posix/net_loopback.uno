@@ -9,6 +9,9 @@ import {
   type PendingConnection,
   type WaitTimeout,
 } from "posix:net"
+import "uno:log"
+
+type TestFailure = TestFailure(message: String)
 
 type =ClientStep =
   | ClientReady(reactor: =Reactor, connection: Connection)
@@ -22,11 +25,11 @@ type =ReadProbe =
   | ProbeRead(reactor: =Reactor, bytes: Bytes)
   | ProbeReadFailed(reactor: =Reactor)
 
-function closeReactor(reactor: =Reactor): void {
-  return match net.close(reactor: reactor) {
+function closeReactor(reactor: =Reactor): Result<void, TestFailure> {
+  return Ok(match net.close(reactor: reactor) {
     Ok(_) => void,
-    Err(error) => panic("reactor close failed: " + error.message),
-  }
+    Err(error) => try Err(TestFailure(message: "reactor close failed: " + error.message)),
+  })
 }
 
 function previous(value: Int): Int {
@@ -173,7 +176,7 @@ function closeAfterClient(
   client: Connection,
   server: Connection,
   result: Int,
-): Int {
+): Result<Int, TestFailure> {
   let =afterClient = match net.closeConnection(
     reactor: reactor,
     connection: client,
@@ -195,8 +198,8 @@ function closeAfterClient(
     RegistrationClosed(=next) => next,
     RegistrationCloseFailed(=next, _) => next,
   }
-  closeReactor(reactor: afterListener)
-  return result
+  try closeReactor(reactor: afterListener)
+  return Ok(result)
 }
 
 function runProbe(
@@ -204,18 +207,18 @@ function runProbe(
   listener: Listener,
   timeout: WaitTimeout,
   port: Int,
-): Int {
-  return match net.remoteAddress(host: "127.0.0.1", port: port) {
+): Result<Int, TestFailure> {
+  return Ok(match net.remoteAddress(host: "127.0.0.1", port: port) {
     Err(_) => {
-      closeReactor(reactor: reactor)
+      try closeReactor(reactor: reactor)
       produce 11
     },
     Ok(remote) => match net.connect(reactor: reactor, address: remote) {
       ConnectFailed(=next, _) => {
-        closeReactor(reactor: next)
+        try closeReactor(reactor: next)
         produce 12
       },
-      ConnectedImmediately(=next, client) => continueProbe(
+      ConnectedImmediately(=next, client) => try continueProbe(
         reactor: next,
         listener: listener,
         client: client,
@@ -228,10 +231,10 @@ function runProbe(
         remaining: 20,
       ) {
         ClientFailed(=afterClient) => {
-          closeReactor(reactor: afterClient)
+          try closeReactor(reactor: afterClient)
           produce 13
         },
-        ClientReady(=afterClient, client) => continueProbe(
+        ClientReady(=afterClient, client) => try continueProbe(
           reactor: afterClient,
           listener: listener,
           client: client,
@@ -239,7 +242,7 @@ function runProbe(
         ),
       },
     },
-  }
+  })
 }
 
 function continueProbe(
@@ -247,15 +250,15 @@ function continueProbe(
   listener: Listener,
   client: Connection,
   timeout: WaitTimeout,
-): Int {
-  return match awaitServer(
+): Result<Int, TestFailure> {
+  return Ok(match awaitServer(
     reactor: reactor,
     listener: listener,
     timeout: timeout,
     remaining: 20,
   ) {
     ServerFailed(=next) => {
-      closeReactor(reactor: next)
+      try closeReactor(reactor: next)
       produce 14
     },
     ServerReady(=next, server) => match writeAll(
@@ -264,7 +267,7 @@ function continueProbe(
       contents: bytes.fromUtf8(of: "ping"),
       offset: 0,
     ) {
-      ClientFailed(=afterWrite) => closeAfterClient(
+      ClientFailed(=afterWrite) => try closeAfterClient(
         reactor: afterWrite,
         listener: listener,
         client: client,
@@ -277,14 +280,14 @@ function continueProbe(
         timeout: timeout,
         remaining: 20,
       ) {
-        ProbeReadFailed(=afterRead) => closeAfterClient(
+        ProbeReadFailed(=afterRead) => try closeAfterClient(
           reactor: afterRead,
           listener: listener,
           client: writtenClient,
           server: server,
           result: 16,
         ),
-        ProbeRead(=afterRead, value) => closeAfterClient(
+        ProbeRead(=afterRead, value) => try closeAfterClient(
           reactor: afterRead,
           listener: listener,
           client: writtenClient,
@@ -297,11 +300,11 @@ function continueProbe(
         ),
       },
     },
-  }
+  })
 }
 
-export function main(): Int {
-  return match net.capacity(maximumRegistrations: 8) {
+function checks(): Result<Int, TestFailure> {
+  return Ok(match net.capacity(maximumRegistrations: 8) {
     Err(_) => 1,
     Ok(capacity) => match net.bindAddress(host: "127.0.0.1", port: 0) {
       Err(_) => 2,
@@ -317,7 +320,7 @@ export function main(): Int {
               backlog: backlog,
             ) {
               ListenFailed(=next, _) => {
-                closeReactor(reactor: next)
+                try closeReactor(reactor: next)
                 produce 6
               },
               Listening(=next, listener) => match net.localPort(
@@ -325,10 +328,10 @@ export function main(): Int {
                 listener: listener,
               ) {
                 LocalPortFailed(=afterPort, _) => {
-                  closeReactor(reactor: afterPort)
+                  try closeReactor(reactor: afterPort)
                   produce 7
                 },
-                LocalPort(=afterPort, port) => runProbe(
+                LocalPort(=afterPort, port) => try runProbe(
                   reactor: afterPort,
                   listener: listener,
                   timeout: timeout,
@@ -339,6 +342,16 @@ export function main(): Int {
           },
         },
       },
+    },
+  })
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
     },
   }
 }

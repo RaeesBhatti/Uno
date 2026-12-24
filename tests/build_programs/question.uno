@@ -1,5 +1,8 @@
 import "uno:log"
 
+type TestFailure =
+  | TestFailure(message: String)
+
 type Fail =
   | Nope
   | ArithFail
@@ -26,28 +29,36 @@ function pipeline(flag: Switch): Result<Int, Fail> {
   }
 }
 
-export function main(): Int {
+function checks(): Result<Int, TestFailure> {
   match pipeline(flag: On) {
     Ok(n) => {
       if (!(n == 43)) {
-        panic("assertion failed")
+        try Err(TestFailure(message: "assertion failed"))
       }
-
       produce void
     },
-    Err(e) => panic("expected Ok: " + inspect(e)),
+    Err(e) => try Err(TestFailure(message: "expected Ok: " + inspect(e))),
   }
   match pipeline(flag: Off) {
-    Ok(v) => panic("expected Err: " + inspect(v)),
+    Ok(v) => try Err(TestFailure(message: "expected Err: " + inspect(v))),
     Err(e) => {
       if (!(e == Nope)) {
-        panic("assertion failed")
+        try Err(TestFailure(message: "assertion failed"))
       }
-
       produce void
     },
   }
   log.info(message: "question ok")
 
-  return 0
+  return Ok(0)
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }

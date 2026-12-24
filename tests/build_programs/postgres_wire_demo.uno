@@ -37,7 +37,7 @@ let dataRowFrame: Bytes = {
   )
 }
 
-let readyFrame: Bytes = bytes.fromIntList(of: [90, 0, 0, 0, 5, 73])
+let readyFrame: Bytes = bytes.u8List(of: [90, 0, 0, 0, 5, 73])
 
 export function main(): Int {
   let signedI32 = match bytes.readI32Be(of: bytes.i32Be(of: -1), at: 0) {
@@ -93,7 +93,7 @@ export function main(): Int {
     return decodeCode
   }
 
-  let malformed = bytes.fromIntList(of: [68, 0, 0, 0, 7, 0, 0, 42])
+  let malformed = bytes.u8List(of: [68, 0, 0, 0, 7, 0, 0, 42])
   let malformedRejected = match wire.decode(buffer: malformed) {
     DecodeFailed(_) => true,
     _ => false,
@@ -167,7 +167,7 @@ export function main(): Int {
       let tailOk = match len - 5 {
         Err(_) => false,
         Ok(syncAt) => bytes.slice(of: batchBytes, from: syncAt, to: len)
-          == bytes.fromIntList(of: [83, 0, 0, 0, 4]),
+          == bytes.u8List(of: [83, 0, 0, 0, 4]),
       }
       produce if (bytes.readU8(of: batchBytes, at: 0) != Ok(80) || !tailOk) {
         produce 27

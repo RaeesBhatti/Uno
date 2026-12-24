@@ -15,12 +15,15 @@ import {
 } from "posix:process"
 import "uno:list"
 import { SystemError, NotFound } from "posix:system"
+import "uno:log"
 
-function requiredPath(value: String): Path {
-  return match path.fromString(value: value) {
+type TestFailure = TestFailure(message: String)
+
+function requiredPath(value: String): Result<Path, TestFailure> {
+  return Ok(match path.fromString(value: value) {
     Ok(found) => found,
-    Err(error) => panic("invalid open-mode fixture path: " + error.message),
-  }
+    Err(error) => try Err(TestFailure(message: "invalid open-mode fixture path: " + error.message)),
+  })
 }
 
 function writeAndClose(file: =WriteFile, contents: Bytes): Int {
@@ -78,29 +81,29 @@ function closeOnExec(pathValue: Path): Int {
   }
 }
 
-export function main(): Int {
-  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => panic("fixture requires TMPDIR") }
-  let filePath = requiredPath(value: tempRoot + "/uno-fs-open-modes.bin")
-  let missingPath = requiredPath(value: tempRoot + "/uno-fs-open-modes-missing.bin")
-  let directoryPath = requiredPath(value: tempRoot)
+function checks(): Result<Int, TestFailure> {
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => try Err(TestFailure(message: "fixture requires TMPDIR")) }
+  let filePath = try requiredPath(value: tempRoot + "/uno-fs-open-modes.bin")
+  let missingPath = try requiredPath(value: tempRoot + "/uno-fs-open-modes-missing.bin")
+  let directoryPath = try requiredPath(value: tempRoot)
   let first = bytes.fromUtf8(of: "first")
   let second = bytes.fromUtf8(of: "-second")
 
   let created = create(pathValue: filePath, contents: first)
-  if (created != 0) { return created }
+  if (created != 0) { return Ok(created) }
   let appended = append(pathValue: filePath, contents: second)
-  if (appended != 0) { return appended }
+  if (appended != 0) { return Ok(appended) }
   if (
     fs.readBytes(path: filePath, maximumBytes: 12)
       != Ok(bytes.fromUtf8(of: "first-second"))
   ) {
-    return 30
+    return Ok(30)
   }
 
   let truncated = create(pathValue: filePath, contents: bytes.empty)
-  if (truncated != 0) { return truncated }
+  if (truncated != 0) { return Ok(truncated) }
   if (fs.readBytes(path: filePath, maximumBytes: 0) != Ok(bytes.empty)) {
-    return 50
+    return Ok(50)
   }
 
   let =missing = fs.openRead(path: missingPath)
@@ -118,7 +121,7 @@ export function main(): Int {
     },
     Err(_) => 54,
   }
-  if (missingCode != 0) { return missingCode }
+  if (missingCode != 0) { return Ok(missingCode) }
 
   let =rejectedCreate = fs.createWrite(path: directoryPath)
   let createCode = match rejectedCreate {
@@ -135,10 +138,20 @@ export function main(): Int {
     },
     Err(_) => 58,
   }
-  if (createCode != 0) { return createCode }
+  if (createCode != 0) { return Ok(createCode) }
 
   let leakCode = closeOnExec(pathValue: filePath)
-  return leakCode
+  return Ok(leakCode)
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }
 
 type FixtureError = FixtureError(message: String)

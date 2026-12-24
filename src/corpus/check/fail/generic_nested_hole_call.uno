@@ -1,6 +1,8 @@
+import "posix:process"
+
 function first<T>(values: List<Option<T>>): T {
   return match values {
-    [] => panic("empty"),
+    [] => process.exit(code: 1),
     [Some(value), ..._] => value,
     [None, ...rest] => first(values: rest),
   }

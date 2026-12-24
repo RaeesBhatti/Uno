@@ -125,14 +125,14 @@ type Scenario =
   | PipelinedAfterChunkedBody
   | ChunkQueueLimit
 
-let nul: String = string.fromCodePoint(of: 0)
+let nul: String = "\u{0}"
 
 let allScenarios: List<Scenario> = [
   ChunkedKeepAlive, ServerSentEvents, ChunkedRejections,
   ContentLengthUpload, ChunkedUpload, ChunkedUploadLimits,
   MalformedChunkedBody(framing: "5;ext=a\n" + nul + "\u{D}bad\u{D}\nhello\u{D}\n0\u{D}\n\u{D}\n"),
   MalformedChunkedBody(framing: "5;ext=a\nb\u{D}\nhello\u{D}\n0\u{D}\n\u{D}\n"),
-  MalformedChunkedBody(framing: "5;ext=" + string.fromCodePoint(of: 233) + "\u{D}\nhello\u{D}\n0\u{D}\n\u{D}\n"),
+  MalformedChunkedBody(framing: "5;ext=" + "\u{E9}" + "\u{D}\nhello\u{D}\n0\u{D}\n\u{D}\n"),
   MalformedChunkedBody(framing: "5\u{D}\nhello\u{D}\n0\u{D}\n:empty-name\u{D}\n\u{D}\n"),
   MalformedChunkedBody(framing: "5\u{D}\nhello\u{D}\n0\u{D}\n obs-folded: yes\u{D}\n\u{D}\n"),
   MalformedChunkedBody(framing: "5\u{D}\nhello\u{D}\n0\u{D}\nbad header name: val\u{D}\n\u{D}\n"),
@@ -784,7 +784,7 @@ function uploadRest(
 }
 
 function uploadBody(size: Int): Bytes {
-  let block = bytes.fromIntList(of: byteRange(from: 0, to: 251, acc: []))
+  let block = bytes.u8List(of: byteRange(from: 0, to: 251, acc: []))
   return bytes.slice(of: repeatBytes(block: block, count: blocksFor(size: size), acc: []), from: 0, to: size)
 }
 
@@ -1010,9 +1010,9 @@ function sseCode(): Int {
   if (match trailing | Ok(value) => text(of: value) != "data: a\ndata: \n\n" | Err(_) => true) { return 112 }
   let rejected = [
     SseEvent(id: Some("1\n2"), event: None, data: "x", retryMilliseconds: None),
-    SseEvent(id: Some("1" + string.fromCodePoint(of: 0)), event: None, data: "x", retryMilliseconds: None),
+    SseEvent(id: Some("1" + "\u{0}"), event: None, data: "x", retryMilliseconds: None),
     SseEvent(id: None, event: Some("a\u{D}b"), data: "x", retryMilliseconds: None),
-    SseEvent(id: None, event: Some("a" + string.fromCodePoint(of: 0)), data: "x", retryMilliseconds: None),
+    SseEvent(id: None, event: Some("a" + "\u{0}"), data: "x", retryMilliseconds: None),
     SseEvent(id: None, event: None, data: "x", retryMilliseconds: Some(-1)),
   ]
   return allSseRejected(events: rejected, code: 113)
@@ -1049,7 +1049,7 @@ function boundaryCode(): Int {
     "multipart/form-data; boundary",
     "multipart/form-data; boundary =AaB03x",
     "multipart/form-data; boundary= AaB03x",
-    "multipart/form-data; boundary=\"a" + string.fromCodePoint(of: 10) + "b\"",
+    "multipart/form-data; boundary=\"a" + "\n" + "b\"",
   ]
   if (None == errorOf(result: http.extractMultipartBoundary(
     contentType: "multipart/form-data; boundary=" + repeat(text: "a", count: 70, acc: ""),
@@ -1144,11 +1144,11 @@ function delimiterLineCode(): Int {
     return 153
   }
   let strict = [
-    "--AaB03x\u{D}\nContent-Disposition: form-data; name=\"a" + string.fromCodePoint(of: 1) + "\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
-    "--AaB03x\u{D}\nContent-Disposition: form-data; name=\"a\"\u{D}\nX-A: b" + string.fromCodePoint(of: 127) + "\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
+    "--AaB03x\u{D}\nContent-Disposition: form-data; name=\"a" + "\u{1}" + "\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
+    "--AaB03x\u{D}\nContent-Disposition: form-data; name=\"a\"\u{D}\nX-A: b" + "\u{7F}" + "\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
     "--AaB03x\u{D}\nContent-Disposition: form-data; name =\"a\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
     "--AaB03x\u{D}\nContent-Disposition: form-data; name= \"a\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
-    "--AaB03x\u{D}\nContent-Disposition: form-data; name=\"a\u{9}" + string.fromCodePoint(of: 27) + "b\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
+    "--AaB03x\u{D}\nContent-Disposition: form-data; name=\"a\u{9}" + "\u{1B}" + "b\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
   ]
   let strictCode = allMultipartRejected(values: strict, code: 160)
   if (strictCode != 0) { return strictCode }

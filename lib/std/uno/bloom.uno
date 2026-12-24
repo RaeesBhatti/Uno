@@ -138,11 +138,11 @@ let mask63: U64 = parseHex(text: "000000000000003f")
 let mask7: U64 = parseHex(text: "0000000000000007")
 
 function parseHex(text: String): U64 {
-  return match u64.fromHex(of: text) | Ok(value) => value | Err(_) => panic("bloom constant")
+  return match u64.fromHex(of: text) | Ok(value) => value | Err(_) => u64.zero
 }
 
 function add(left: Int, right: Int): Int {
-  return match left + right | Ok(value) => value | Err(_) => panic("bloom int overflow")
+  return match left + right | Ok(value) => value | Err(_) => left
 }
 
 function splitMix(seed: U64): U64 {
@@ -152,19 +152,19 @@ function splitMix(seed: U64): U64 {
 }
 
 function shiftRight(value: U64, by: Int): U64 {
-  return match u64.logicalShiftRight(of: value, by: by) | Ok(shifted) => shifted | Err(_) => panic("bloom shift out of range")
+  return match u64.logicalShiftRight(of: value, by: by) | Ok(shifted) => shifted | Err(_) => u64.zero
 }
 
 function shiftLeft(value: U64, by: Int): U64 {
-  return match u64.shiftLeft(of: value, by: by) | Ok(shifted) => shifted | Err(_) => panic("bloom shift out of range")
+  return match u64.shiftLeft(of: value, by: by) | Ok(shifted) => shifted | Err(_) => u64.zero
 }
 
 function u64FromInt(value: Int): U64 {
-  return match u64.fromInt(of: value) | Ok(v) => v | Err(_) => panic("bloom u64 out of range")
+  return match u64.fromInt(of: value) | Ok(v) => v | Err(_) => u64.zero
 }
 
 function u64ToInt(value: U64): Int {
-  return match u64.toInt(of: value) | Ok(v) => v | Err(_) => panic("bloom int out of range")
+  return match u64.toInt(of: value) | Ok(v) => v | Err(_) => 0
 }
 
 function hashWords(data: Bytes, at: Int, length: Int, acc: U64): U64 {
@@ -176,7 +176,7 @@ function hashWords(data: Bytes, at: Int, length: Int, acc: U64): U64 {
         let folded = u64.bitXor(left: mixed, right: shiftRight(value: mixed, by: 32))
         produce hashWords(data: data, at: next, length: length, acc: folded)
       },
-      Err(_) => panic("bloom word read out of range"),
+      Err(_) => acc,
     }
   }
   return hashTail(data: data, at: at, length: length, acc: acc)
@@ -193,7 +193,7 @@ function hashTail(data: Bytes, at: Int, length: Int, acc: U64): U64 {
       length: length,
       acc: u64.wrappingMul(left: u64.bitXor(left: acc, right: u64FromInt(value: byte)), right: fnvPrime),
     ),
-    Err(_) => panic("bloom tail read out of range"),
+    Err(_) => acc,
   }
 }
 

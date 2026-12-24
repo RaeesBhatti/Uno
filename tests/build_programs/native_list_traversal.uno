@@ -1,4 +1,10 @@
 import "uno:list"
+import "uno:log"
+
+function failed(message: String): Int {
+  log.error(message: message)
+  return 1
+}
 
 function build(remaining: Int, items: List<Int>): Result<List<Int>, ArithError> {
   if (remaining == 0) {
@@ -25,23 +31,22 @@ export function main(): Result<Int, ArithError> {
   let extended = list.append(item: 5, onto: appended)
   let prepended = list.prepend(item: 0, onto: appended)
   if (!(original == [1, 2, 3]) || !(appended == [1, 2, 3, 4])) {
-    panic("List snapshots changed after traversal and append")
+    return Ok(failed(message: "List snapshots changed after traversal and append"))
   }
   if (!(extended == [1, 2, 3, 4, 5]) || !(prepended == [0, 1, 2, 3, 4])) {
-    panic("List append or prepend changed element order")
+    return Ok(failed(message: "List append or prepend changed element order"))
   }
-  match prepended {
-    [0, 1, ...suffix] => {
-      if (!(suffix == [2, 3, 4])) {
-        panic("List suffix changed element order")
-      }
-    },
-    _ => panic("List prefix pattern did not match"),
+  let suffix = match prepended {
+    [0, 1, ...rest] => rest,
+    _ => [],
+  }
+  if (!(suffix == [2, 3, 4])) {
+    return Ok(failed(message: "List prefix pattern lost elements or their order"))
   }
   let items = try build(remaining: 40000, items: [])
   let actual = try sum(items: items, total: 0)
   if (!(actual == 799980000) || !(firstSum == 10)) {
-    panic("List traversal sum changed")
+    return Ok(failed(message: "List traversal sum changed"))
   }
   return Ok(0)
 }

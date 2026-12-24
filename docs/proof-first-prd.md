@@ -28,7 +28,7 @@ and host-boundary checks remain necessary until those links are verified.
 - Uno already has immutable data, ADTs, exhaustive matching, nominal abstract
   types, and typed `Option`/`Result`. These should carry invariants before a
   separate proof is requested.
-- Ordinary Uno functions do not track effects (§9.1), can panic or diverge,
+- Ordinary Uno functions do not track effects (§9.1), can diverge,
   and `extern` signatures are trusted assertions (§12.2). A sound proof feature
   cannot reason about arbitrary calls as though they were pure and total.
 - A sample-based test establishes a fact about selected executions. The desired
@@ -61,7 +61,7 @@ and host-boundary checks remain necessary until those links are verified.
 
 - Full dependent types in executable Uno, general theorem proving, or a tactic
   macro language.
-- Proving arbitrary I/O, async, `extern`, host APIs, panic behavior, or
+- Proving arbitrary I/O, async, `extern`, host APIs, or
   potentially nonterminating computation.
 - Proving that module initialization or whole-program startup succeeds. A
   function law is conditional on a successfully initialized module; a startup
@@ -351,7 +351,7 @@ shim alone must not make `uno prove` report success.
    source semantics. Uno guarantees stack safety for self-tail calls, not for
    arbitrary structural recursion. `Option` and `Result` are ordinary data
    and may be eligible when their constructors and operations have specified
-   source semantics. Reject transitive `extern` calls, host effects, panic,
+   source semantics. Reject transitive `extern` calls, host effects,
    async, unproved or stack-unsafe recursion, unsupported primitives, and
    unsupported numeric/float semantics. A law or called function that reads a
    module-level `let` is ineligible until that value has proof-safe semantics.
@@ -412,7 +412,7 @@ proved**, never success.
 
 Specify a small source fragment and its reduction rules, including exact ADT
 matching, equality, and the treatment of errors. The checker rejects a law
-that reaches an unsupported construct, `extern`, panic, or nonterminating
+that reaches an unsupported construct, `extern`, or nonterminating
 recursion. It reports the dependency path.
 
 ### 2. Equational laws and a strict CLI gate

@@ -4,7 +4,7 @@ import "uno:bytes" as bytes
 function repeated(text: String, remaining: Int): String {
   return if (remaining == 0) { produce text } else {
     produce repeated(text: text + text, remaining: match remaining - 1 {
-      Ok(value) => value, Err(_) => panic("byte search fixture size underflow"),
+      Ok(value) => value, Err(_) => remaining,
     })
   }
 }
@@ -20,9 +20,9 @@ export function main(): Int {
   if (bytes.indexOf(in: overlap, needle: bytes.empty, from: 5) != Some(5)) { return 6 }
   if (bytes.indexOf(in: overlap, needle: bytes.empty, from: 6) != None) { return 7 }
   if (bytes.indexOf(in: overlap, needle: bytes.fromUtf8(of: "ababab"), from: 0) != None) { return 8 }
-  let binary = bytes.fromIntList(of: [255, 0, 255, 0, 65])
-  if (bytes.indexOf(in: binary, needle: bytes.fromIntList(of: [255, 0]), from: 1) != Some(2)) { return 9 }
-  if (bytes.indexOf(in: binary, needle: bytes.fromIntList(of: [0, 65]), from: 0) != Some(3)) { return 10 }
+  let binary = bytes.u8List(of: [255, 0, 255, 0, 65])
+  if (bytes.indexOf(in: binary, needle: bytes.u8List(of: [255, 0]), from: 1) != Some(2)) { return 9 }
+  if (bytes.indexOf(in: binary, needle: bytes.u8List(of: [0, 65]), from: 0) != Some(3)) { return 10 }
   let utf8 = bytes.fromUtf8(of: "😀λ\n😀")
   if (bytes.indexOf(in: utf8, needle: bytes.fromUtf8(of: "λ"), from: 0) != Some(4)) { return 11 }
   if (bytes.indexOf(in: utf8, needle: bytes.fromUtf8(of: "😀"), from: 1) != Some(7)) { return 12 }

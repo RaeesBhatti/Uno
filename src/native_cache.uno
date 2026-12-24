@@ -185,7 +185,7 @@ function evictBeyond(cache: RunCache, names: List<String>, kept: Int): Result<vo
   return match names {
     [] => Ok(void),
     [name, ...rest] => if (kept < maximumEntries) {
-      produce evictBeyond(cache: cache, names: rest, kept: match kept + 1 { Ok(value) => value, Err(_) => panic("run cache entry count overflow") })
+      produce evictBeyond(cache: cache, names: rest, kept: match kept + 1 { Ok(value) => value, Err(_) => kept })
     } else {
       if (util.contains(s: name, needle: ".graph.") == Yes) {
         let context = firstLine(text: replaceAll(text: name, find: ".graph.", with: "\n"))
@@ -198,7 +198,7 @@ function evictBeyond(cache: RunCache, names: List<String>, kept: Int): Result<vo
         }
         try runEffect(program: "rm", arguments: ["-rf", "--", cache.root + "/entries/" + name], input: RunClosedInput, operation: "evict source cache generation " + name)
       } else {
-        let stem = string.slice(of: name, from: 0, to: match string.length(of: name) - 4 { Ok(value) => value, Err(_) => panic("run cache entry name underflow") })
+        let stem = string.slice(of: name, from: 0, to: match string.length(of: name) - 4 { Ok(value) => value, Err(_) => string.length(of: name) })
         try runEffect(program: "rm", arguments: ["-f", "--", cache.root + "/entries/" + name, cache.root + "/entries/" + stem + ".sha256"], input: RunClosedInput, operation: "evict run cache entry " + name)
       }
       produce evictBeyond(cache: cache, names: rest, kept: kept)
@@ -274,7 +274,7 @@ function isHex(text: String, at: Int): Pred {
   if (util.contains(s: "0123456789abcdef", needle: ch) == No) {
     return No
   }
-  return isHex(text: text, at: match at + 1 { Ok(value) => value, Err(_) => panic("hex digest index overflow") })
+  return isHex(text: text, at: match at + 1 { Ok(value) => value, Err(_) => at })
 }
 
 function firstLine(text: String): String {
@@ -284,7 +284,8 @@ function firstLine(text: String): String {
   }
 }
 
-/// Split on a non-empty separator; empty segments are retained.
+/// Split on a separator; empty segments are retained. An empty separator occurs
+/// nowhere, so the whole text is the only segment.
 function splitOn(text: String, separator: String): List<String> {
   if (
     string.utf8ByteLength(of: text) == string.length(of: text)
@@ -294,7 +295,7 @@ function splitOn(text: String, separator: String): List<String> {
     let sepBytes = bytes.fromUtf8(of: separator)
     let sepLen = bytes.length(of: sepBytes)
     if (sepLen == 0) {
-      panic("run cache text search needs a non-empty needle")
+      return [text]
     }
     return splitAsciiFrom(
       text: text,
@@ -351,10 +352,7 @@ function replaceAll(text: String, find: String, with: String): String {
 function indexFrom(text: String, needle: String, at: Int): Option<Int> {
   let width = string.length(of: needle)
   let total = string.length(of: text)
-  if (width == 0) {
-    panic("run cache text search needs a non-empty needle")
-  }
-  if (advance(index: at, by: width) > total) {
+  if (width == 0 || advance(index: at, by: width) > total) {
     return None
   }
   if (string.slice(of: text, from: at, to: advance(index: at, by: width)) == needle) {
@@ -366,7 +364,7 @@ function indexFrom(text: String, needle: String, at: Int): Option<Int> {
 function advance(index: Int, by: Int): Int {
   return match index + by {
     Ok(value) => value,
-    Err(_) => panic("run cache text index overflow"),
+    Err(_) => index,
   }
 }
 
@@ -565,7 +563,7 @@ export function sourceStore(cache: RunCache, key: SourceKey, prepared: PreparedN
   // Do not keep the generated adapter path in the input records; it belongs
   // to the artifact section, whose directory survives this invocation.
   let staging = firstLine(text: try runTool(program: "mktemp", arguments: ["-d", cache.root + "/work/run.XXXXXX"], input: RunClosedInput, operation: "stage source cache artifacts"))
-  let bundle = cache.root + "/entries/" + key.digest + ".graph." + string.slice(of: staging, from: match string.length(of: staging) - 6 { Ok(value) => value, Err(_) => panic("short staging name") }, to: string.length(of: staging))
+  let bundle = cache.root + "/entries/" + key.digest + ".graph." + string.slice(of: staging, from: match string.length(of: staging) - 6 { Ok(value) => value, Err(_) => string.length(of: staging) }, to: string.length(of: staging))
   try runEffect(program: "cp", arguments: ["-Rl", "--", directory + "/.", staging], input: RunClosedInput, operation: "copy source cache artifacts")
   let artifactRecords = replaceAll(text: try hashFiles(cache: cache, files: try treeFiles(directory: staging)), find: staging + "/", with: bundle + "/")
   try runEffect(program: "mv", arguments: ["--", staging, bundle], input: RunClosedInput, operation: "publish source cache artifacts")

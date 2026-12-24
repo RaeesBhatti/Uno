@@ -189,7 +189,7 @@ async function protectedRoute(settings: Settings,request: Request,auth: Auth,val
       let query = try decodeRequest(result: contract.field(values: values,name: "query"))
       let pageText = try decodeRequest(result: contract.field(values: values,name: "page"))
       let current = try pageNumber(value: pageText)
-      let offset = match (match current - 1 | Ok(value) => value | Err(_) => panic("validated page subtraction invariant")) * 6 | Ok(value) => value | Err(_) => panic("validated page multiplication invariant")
+      let offset = match (match current - 1 | Ok(value) => value | Err(_) => current) * 6 | Ok(value) => value | Err(_) => 0
       let data = try fromDb(result: await db.invoices(configuration: settings.database,query: query,offset: offset))
       produce (request.path == "/api/invoices") ? jsonResponse(value: data,using: contract.invoicesCodec) : page(settings: settings,csrf: auth.csrf,value: InvoicesScreen(data: data,query: query,page: current))
     },
@@ -280,7 +280,10 @@ async function handle(input: RequestContext<Settings>): AsyncResult<Transition<S
 function timestamp(unit: void): Result<String, Error> {
   unit
   let milliseconds = try match clock.unixMilliseconds(unused: 0) | Ok(value) => Ok(value) | Err(error) => failure(operation: "clock",message: inspect(error))
-  return Ok(date.toUTCString(date: date.fromTime(ms: milliseconds)))
+  return match date.fromTime(ms: milliseconds) {
+    Ok(now) => Ok(date.toUTCString(date: now)),
+    Err(_) => failure(operation: "clock",message: "the wall clock is outside the calendar range"),
+  }
 }
 export async function main(): AsyncResult<Int, Error> {
   let transport = try required(name: "DASHBOARD_DATABASE_TRANSPORT")

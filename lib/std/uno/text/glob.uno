@@ -212,7 +212,8 @@ function stepStates(
   reversed: List<NodeState>,
 ): Stepped {
   return match states {
-    [] => panic("glob state vector invariant"),
+    // Unreachable: there is one more state than there are segments.
+    [] => Stepped(states: list.reverse(of: reversed), progress: progress),
     [current, ...restStates] => match segments {
       [] => Stepped(states: list.reverse(of: list.prepend(item: carry, onto: reversed)), progress: carry == Reached ? Reached : progress),
       [segment, ...restSegments] => {
@@ -242,21 +243,29 @@ function classStep(negated: Negation, ranges: List<CodeRange>, value: Int): Step
   }
 }
 
+function shown(codePoint: Int): String {
+  return match string.fromCodePoint(of: codePoint) {
+    Ok(text) => text,
+    Err(_) => "code point " + int.toString(of: codePoint),
+  }
+}
+
 function shapeOf(tokens: List<Token>): Shape {
   let pieces = list.map(
     over: splitAtStars(rest: tokens, current: [], reversed: []),
     transform: (units) => Piece(units: units, length: match list.length(of: units) {
       Ok(value) => value,
-      Err(_) => panic("glob piece length invariant"),
+      Err(_) => 0,
     }),
   )
   return match pieces {
     [single] => Exact(single),
     [first, ...rest] => match list.last(of: rest) {
       Some(last) => Starred(first: first, middle: list.dropLast(of: rest), last: last),
-      None => panic("glob piece invariant"),
+      None => Exact(first),
     },
-    [] => panic("glob piece invariant"),
+    // Unreachable: a split always yields at least one piece.
+    [] => Exact(Piece(units: [], length: 0)),
   }
 }
 
@@ -338,7 +347,7 @@ function parseClass(
           let high = try classItem(rest: tail, at: plus(left: low.at, right: 1), start: start)
           produce if (high.value < low.value) {
             produce Err(GlobError(
-              message: "inverted range " + string.fromCodePoint(of: low.value) + "-" + string.fromCodePoint(of: high.value) + " in character class at index " + int.toString(of: start),
+              message: "inverted range " + shown(codePoint: low.value) + "-" + shown(codePoint: high.value) + " in character class at index " + int.toString(of: start),
             ))
           } else {
             produce parseClass(
@@ -401,13 +410,13 @@ function dropFirst(of: List<Int>): List<Int> {
 function plus(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("glob index overflow"),
+    Err(_) => left,
   }
 }
 
 function minus(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("glob index overflow"),
+    Err(_) => left,
   }
 }

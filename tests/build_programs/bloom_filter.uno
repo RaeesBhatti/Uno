@@ -51,11 +51,11 @@ export function main(): Result<Int, Failure> {
   try require(condition: falsePositives < 35 ? Holds : Broken, message: "false positive rate exceeded 7%")
 
   let left = bloom.fromStrings(items: ["", "a", "ab", "1234567", "12345678", "123456789"])
-  let right = bloom.insert(filter: bloom.empty, item: bytes.fromIntList(of: [0, 1, 255, 128, 42]))
+  let right = bloom.insert(filter: bloom.empty, item: bytes.u8List(of: [0, 1, 255, 128, 42]))
   let both = bloom.union(left: left, right: right)
   try require(condition: bloom.checkString(filter: both, item: "") == MaybePresent ? Holds : Broken, message: "union missing empty")
   try require(condition: bloom.checkString(filter: both, item: "12345678") == MaybePresent ? Holds : Broken, message: "union missing 8-byte")
-  try require(condition: bloom.check(filter: both, item: bytes.fromIntList(of: [0, 1, 255, 128, 42])) == MaybePresent ? Holds : Broken, message: "union missing raw bytes")
+  try require(condition: bloom.check(filter: both, item: bytes.u8List(of: [0, 1, 255, 128, 42])) == MaybePresent ? Holds : Broken, message: "union missing raw bytes")
   try require(condition: bloom.checkString(filter: both, item: "not-in-either") == Absent ? Holds : Broken, message: "unexpected hit on tiny filter")
 
   // Structured keys varying at word-boundary top bytes (7 and 15) must not systematically collide.
@@ -66,8 +66,8 @@ export function main(): Result<Int, Failure> {
   try require(condition: structuredPresent < 75 ? Holds : Broken, message: "structured key false positive rate too high")
 
   // Paired sign-bit flips at byte 7 and byte 15 must not cancel.
-  let pairA = bytes.fromIntList(of: [0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 64])
-  let pairB = bytes.fromIntList(of: [0, 0, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0, 192])
+  let pairA = bytes.u8List(of: [0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 64])
+  let pairB = bytes.u8List(of: [0, 0, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0, 192])
   let one = bloom.insert(filter: bloom.empty, item: pairA)
   try require(condition: bloom.check(filter: one, item: pairA) == MaybePresent ? Holds : Broken, message: "pairA missing")
   try require(condition: bloom.check(filter: one, item: pairB) == Absent ? Holds : Broken, message: "sign-bit pair collided")

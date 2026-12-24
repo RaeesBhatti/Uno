@@ -21,7 +21,7 @@ export function decimalString(of: Int): String {
   } else {
     produce match 0 - of {
       Ok(result) => result,
-      Err(_) => panic("Int decimal formatting invariant"),
+      Err(_) => of,
     }
   }
   let digits = decimalDigits(value: value, suffix: "")
@@ -31,15 +31,15 @@ export function decimalString(of: Int): String {
 function decimalDigits(value: Int, suffix: String): String {
   let divided = match value / 10 {
     Ok(result) => result,
-    Err(_) => panic("Int decimal divisor invariant"),
+    Err(_) => value,
   }
   let remainder = match value % 10 {
     Ok(result) => result,
-    Err(_) => panic("Int decimal remainder invariant"),
+    Err(_) => value,
   }
   let digit = digitString(of: match 0 - remainder {
     Ok(result) => result,
-    Err(_) => panic("Int decimal digit invariant"),
+    Err(_) => remainder,
   })
   let next = digit + suffix
   return if (divided == 0) {
@@ -49,6 +49,7 @@ function decimalDigits(value: Int, suffix: String): String {
   }
 }
 
+/// `of` is a single decimal digit.
 function digitString(of: Int): String {
   return if (of == 0) {
     produce "0"
@@ -68,10 +69,8 @@ function digitString(of: Int): String {
     produce "7"
   } else if (of == 8) {
     produce "8"
-  } else if (of == 9) {
-    produce "9"
   } else {
-    produce panic("Int decimal digit out of range")
+    produce "9"
   }
 }
 

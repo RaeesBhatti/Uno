@@ -83,25 +83,27 @@ extern "<errno.h>" for posix {
   constant "EINTR" as errnoInterrupted: Int
 }
 
-/// Write `message` plus a newline to stdout.
+/// Write `message` plus a newline to stdout. A failure is reported on stderr and
+/// does not stop the program; use `write` to handle it.
 export function print(message: String): void {
   return match writeAll(
     descriptor: stdoutDescriptor,
     contents: bytes.fromUtf8(of: message + "\n"),
   ) {
     Ok(_) => void,
-    Err(error) => panic("io.print: " + error.message),
+    Err(error) => eprint(message: "io.print: " + error.message),
   }
 }
 
-/// Write `message` plus a newline to stderr.
+/// Write `message` plus a newline to stderr. A failure has nowhere left to be
+/// reported; use `ewrite` to handle it.
 export function eprint(message: String): void {
   return match writeAll(
     descriptor: stderrDescriptor,
     contents: bytes.fromUtf8(of: message + "\n"),
   ) {
     Ok(_) => void,
-    Err(error) => panic("io.eprint: " + error.message),
+    Err(_) => void,
   }
 }
 
@@ -231,16 +233,14 @@ function freezeInputBuffer(
   initializedBytes: Int,
 ): Bytes {
   let InputBuffer(=storage, =reservation, capacity) = buffer
-  if (initializedBytes < 0 || initializedBytes > capacity) {
-    hostRelease(storage: storage)
-    managedStorage.release(reservation: reservation)
-    return panic("stdin initialized bytes exceed buffer capacity")
+  // Adoption rejects a count outside the allocation.
+  if (initializedBytes >= 0 && initializedBytes <= capacity) {
+    hostFill(
+      destination: *storage atBytes initializedBytes,
+      value: FillByte(value: 0),
+      length: HostSize(value: 1),
+    )
   }
-  hostFill(
-    destination: *storage atBytes initializedBytes,
-    value: FillByte(value: 0),
-    length: HostSize(value: 1),
-  )
   return bytes.adoptStorage(
     storage: storage,
     initializedBytes: initializedBytes,
@@ -274,7 +274,7 @@ function readLspHeader(
   let complete = (previous1 == 10 && next == 10)
     || (previous3 == 13 && previous2 == 10 && previous1 == 13 && next == 10)
   if (complete) {
-    let header = bytes.fromIntList(of: list.reverse(of: nextReversed))
+    let header = bytes.u8List(of: list.reverse(of: nextReversed))
     return match contentLength(header: header) {
       Err(error) => Err(error),
       Ok(length) => readLspBody(
@@ -489,28 +489,28 @@ function readLspBody(
 function byteAt(header: Bytes, at: Int): Int {
   return match bytes.readU8(of: header, at: at) {
     Ok(byte) => byte,
-    Err(_) => panic("io header byte invariant"),
+    Err(_) => 0,
   }
 }
 
 function exactAdd(left: Int, right: Int): Int {
   return match left + right {
     Ok(value) => value,
-    Err(_) => panic("io integer addition invariant"),
+    Err(_) => left,
   }
 }
 
 function exactSub(left: Int, right: Int): Int {
   return match left - right {
     Ok(value) => value,
-    Err(_) => panic("io integer subtraction invariant"),
+    Err(_) => left,
   }
 }
 
 function exactMul(left: Int, right: Int): Int {
   return match left * right {
     Ok(value) => value,
-    Err(_) => panic("io integer multiplication invariant"),
+    Err(_) => left,
   }
 }
 

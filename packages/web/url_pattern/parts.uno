@@ -724,7 +724,7 @@ export function matchParts(
   input: String,
   options: PatternOptions,
 ): Option<Dict<String, String>> {
-  let st0 = MatchState(pos: 0, groups: dict.from(entries: []))
+  let st0 = MatchState(pos: 0, groups: dict.empty())
   return match matchFrom(parts, input, options, st: st0) {
     None => None,
     Some(st) => st.pos == string.length(of: input) ? Some(st.groups) : None,

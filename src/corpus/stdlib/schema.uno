@@ -91,11 +91,7 @@ function dictRejects(source: String, path: String): Int {
 }
 
 function constructedDictOrder(unused: Int): Int {
-  let value = dict.from(entries: [
-    Entry(key: "10", value: 10),
-    Entry(key: "2", value: 2),
-    Entry(key: "alpha", value: 1),
-  ])
+  let value = { "10": 10, "2": 2, "alpha": 1 }
   let encoded = match codec.encode(value: value, using: scoresJson) {
     Ok("{\"10\":10,\"2\":2,\"alpha\":1}") => 1,
     Ok(_) => 0,

@@ -29,6 +29,9 @@ import {
   TextMessage,
   Unmasked,
 } from "uno:websocket"
+import "uno:log"
+
+type TestFailure = TestFailure(message: String)
 
 type Outcome =
   | Waiting
@@ -60,75 +63,85 @@ function feed(decoder: =FrameDecoder, chunks: List<Bytes>): Outcome {
   }
 }
 
-function encoded(final: FrameFinality, text: String): Bytes {
-  return match websocket.encodeFrame(
+function encoded(final: FrameFinality, text: String): Result<Bytes, TestFailure> {
+  return Ok(match websocket.encodeFrame(
     frame: MessageFrame(kind: TextKind, coding: Plain, final: final, payload: bytes.fromUtf8(of: text)),
     masking: Unmasked,
   ) {
     Ok(frame) => frame,
-    Err(error) => panic(error.message),
-  }
+    Err(error) => try Err(TestFailure(message: error.message)),
+  })
 }
 
-export function main(): Int {
+function checks(): Result<Int, TestFailure> {
   if (websocket.computeAcceptKey(clientKey: "dGhlIHNhbXBsZSBub25jZQ==") != Ok("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")) {
-    return 1
+    return Ok(1)
   }
 
   // RFC 6455 §5.7: "Hello" from a client, whole and split across reads.
-  let maskedHello = bytes.fromIntList(of: [129, 133, 55, 250, 33, 61, 127, 159, 77, 81, 88])
+  let maskedHello = bytes.u8List(of: [129, 133, 55, 250, 33, 61, 127, 159, 77, 81, 88])
   if (read(peer: ClientPeer, chunks: [maskedHello]) != Received(event: TextMessage(text: "Hello"))) {
-    return 2
+    return Ok(2)
   }
   let head = bytes.slice(of: maskedHello, from: 0, to: 4)
   let tail = bytes.slice(of: maskedHello, from: 4, to: 11)
   if (read(peer: ClientPeer, chunks: [head]) != Waiting
     || read(peer: ClientPeer, chunks: [head, tail]) != Received(event: TextMessage(text: "Hello"))) {
-    return 3
+    return Ok(3)
   }
 
-  let key = match websocket.maskKey(of: bytes.fromIntList(of: [55, 250, 33, 61])) {
+  let key = match websocket.maskKey(of: bytes.u8List(of: [55, 250, 33, 61])) {
     Ok(value) => value,
-    Err(error) => panic(error.message),
+    Err(error) => try Err(TestFailure(message: error.message)),
   }
   let masked = websocket.encodeFrame(
     frame: MessageFrame(kind: TextKind, coding: Plain, final: FinalFrame, payload: bytes.fromUtf8(of: "Hello")),
     masking: Masked(key: key),
   )
   if (masked != Ok(maskedHello)) {
-    return 4
+    return Ok(4)
   }
 
   // A fragmented message arrives as one event; a ping between its fragments
   // arrives first.
-  let first = encoded(final: MoreFrames, text: "Hel")
+  let first = try encoded(final: MoreFrames, text: "Hel")
   let last = match websocket.encodeFrame(
     frame: ContinuationFrame(final: FinalFrame, payload: bytes.fromUtf8(of: "lo")),
     masking: Unmasked,
   ) {
     Ok(frame) => frame,
-    Err(error) => panic(error.message),
+    Err(error) => try Err(TestFailure(message: error.message)),
   }
   let ping = match websocket.encodeFrame(frame: PingFrame(payload: bytes.empty), masking: Unmasked) {
     Ok(frame) => frame,
-    Err(error) => panic(error.message),
+    Err(error) => try Err(TestFailure(message: error.message)),
   }
   if (read(peer: ServerPeer, chunks: [first, last]) != Received(event: TextMessage(text: "Hello"))
     || read(peer: ServerPeer, chunks: [first, ping, last]) != Received(event: PingReceived(payload: bytes.empty))) {
-    return 5
+    return Ok(5)
   }
 
   // Clients must mask and servers must not.
-  if (read(peer: ClientPeer, chunks: [encoded(final: FinalFrame, text: "A")]) != Rejected(violation: ProtocolViolation)
+  if (read(peer: ClientPeer, chunks: [try encoded(final: FinalFrame, text: "A")]) != Rejected(violation: ProtocolViolation)
     || read(peer: ServerPeer, chunks: [maskedHello]) != Rejected(violation: ProtocolViolation)) {
-    return 6
+    return Ok(6)
   }
 
   // A Close payload is empty or starts with a two-byte sendable code.
-  if (read(peer: ServerPeer, chunks: [bytes.fromIntList(of: [136, 0])]) != Received(event: CloseReceived(status: None))
-    || read(peer: ServerPeer, chunks: [bytes.fromIntList(of: [136, 1, 3])]) != Rejected(violation: ProtocolViolation)) {
-    return 7
+  if (read(peer: ServerPeer, chunks: [bytes.u8List(of: [136, 0])]) != Received(event: CloseReceived(status: None))
+    || read(peer: ServerPeer, chunks: [bytes.u8List(of: [136, 1, 3])]) != Rejected(violation: ProtocolViolation)) {
+    return Ok(7)
   }
   let reserved = match websocket.closeStatus(code: 1005, reason: "") | Ok(_) => false | Err(_) => true
-  return reserved ? 0 : 8
+  return Ok(reserved ? 0 : 8)
+}
+
+export function main(): Int {
+  return match checks() {
+    Ok(code) => code,
+    Err(failure) => {
+      log.error(message: failure.message)
+      produce 1
+    },
+  }
 }
