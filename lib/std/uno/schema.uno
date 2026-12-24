@@ -201,34 +201,41 @@ export let bool: Schema<Bool> = Schema(decoder: decodeBool, encoder: encodeBool,
 
 /// JSON `true` and `false` as the two domain values they stand for:
 /// `schema.flag(whenTrue: EmailVerified, whenFalse: EmailUnverified)`. A value
-/// that is neither of them does not encode.
+/// that is neither of them does not encode. Two equal values cannot keep `true`
+/// apart from `false`, so such a schema neither decodes nor encodes.
 export function flag<T>(whenTrue: T, whenFalse: T): Schema<T> {
-  // The checker admits only comparable types here. Comparing their complete
-  // structural text, not `==` on `T`, lets compilers built before that rule
-  // still bootstrap from this tree.
-  let trueText = inspect(whenTrue)
-  let falseText = inspect(whenFalse)
   return Schema(
-    decoder: (value: Value, depth: Int) => match decodeBool(value: value, depth: depth) {
-      Ok(decoded) => Ok(decoded ? whenTrue : whenFalse),
-      Err(error) => Err(error),
+    decoder: (value: Value, depth: Int) => if (whenTrue == whenFalse) {
+      produce failDecode(message: equalFlagValues)
+    } else {
+      produce match decodeBool(value: value, depth: depth) {
+        Ok(decoded) => Ok(decoded ? whenTrue : whenFalse),
+        Err(error) => Err(error),
+      }
     },
-    encoder: (value: T, depth: Int) => if (inspect(value) == trueText) {
+    encoder: (value: T, depth: Int) => if (whenTrue == whenFalse) {
+      produce Err(EncodeError(path: "", message: equalFlagValues))
+    } else if (value == whenTrue) {
       produce encodeBool(value: true, depth: depth)
-    } else if (inspect(value) == falseText) {
+    } else if (value == whenFalse) {
       produce encodeBool(value: false, depth: depth)
     } else {
-      produce Err(EncodeError(path: "", message: "expected one of the two flag values"))
+      produce Err(EncodeError(path: "", message: unknownFlagValue))
     },
-    writer: (value: T, depth: Int, room: Int) => if (inspect(value) == trueText) {
+    writer: (value: T, depth: Int, room: Int) => if (whenTrue == whenFalse) {
+      produce failText(message: equalFlagValues)
+    } else if (value == whenTrue) {
       produce writeBool(value: true, depth: depth, room: room)
-    } else if (inspect(value) == falseText) {
+    } else if (value == whenFalse) {
       produce writeBool(value: false, depth: depth, room: room)
     } else {
-      produce failText(message: "expected one of the two flag values")
+      produce failText(message: unknownFlagValue)
     },
   )
 }
+
+let equalFlagValues = "the two flag values are equal"
+let unknownFlagValue = "expected one of the two flag values"
 
 export function decodeError(path: String, message: String): DecodeError {
   return core.makeDecodeError(path: path, message: message)

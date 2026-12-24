@@ -1504,8 +1504,8 @@ R-NO-PROP covers stored fields as well as results.
 
 ## R-NO-PROP — `Bool` does not cross a function or data boundary (2026-07-22, extended 2026-12-24)
 
-**Law:** A function’s result type must not be pure **`Bool`**, and no parameter
-or stored field may have a type that contains `Bool`.
+**Law:** A function’s result type must not be pure **`Bool`**, and no parameter,
+stored field or exported value may have a type that contains `Bool`.
 
 Why: `true` answers the condition that computed it and nothing else. At a call
 (`open(path, true)`) or in a stored value (`closed: false`) the reader must look
@@ -1521,7 +1521,8 @@ and a third outcome has no place to go. A named constructor fixes all three.
    not `Option<Bool>`, `List<Bool>`, `Result<Bool, E>` or any other type
    argument, and not a function type that takes or returns `Bool`. This covers
    functions (also `async`), lambdas (also when the parameter type is inferred),
-   constructor payloads and shape fields.
+   constructor payloads, shape fields, the fields of a record literal
+   (`{ flag: true }`), and every exported `let`.
 4. **Bool remains** for `if` / `?:` / guard conditions (via R-TOBOOL on non-Bool
    operands), relational and logical operators, match on Bool, and `let`
    bindings of a condition. A generic function may still be called with a Bool.
@@ -1535,24 +1536,27 @@ and a third outcome has no place to go. A named constructor fixes all three.
    place in the standard library, so a user module cannot claim one:
    - `uno:bool`: the parameters of `toString`, `toBool` and `eq`;
    - `uno:json_value`: the payload of `JsonBool`;
-   - `uno:schema`: the parameters of `encodeBool` and `writeBool`, which
-     implement `schema.bool`;
+   - `uno:schema`: the exported value `bool`, and the parameters of `encodeBool`
+     and `writeBool`, which implement it;
    - types that C chooses: extern signatures, a function that an extern block
-     names as a callback's implementation, and an unexported shape that receives
-     a `pod` output.
+     names as a callback's implementation (always private, E0503), and an
+     unexported shape that receives a `pod` output. No exported type, function or value may name
+     such a shape, directly or through a private type that stores it.
 
 JSON flags decode straight into the domain:
 `schema.flag(whenTrue: EmailVerified, whenFalse: EmailUnverified)`. `flag`
-compares its type parameter, so like `list.find` it admits only comparable types
-(E0810).
+compares with `==`, so like `list.find` it admits only comparable types (E0810).
+If its two values are equal, `false` would come back as `true`, so the schema
+returns an error whenever it decodes or encodes.
 
 Code that runs on a foreign thread cannot use an ADT, because a constructor is
 managed memory. It names its modes as host scalars instead, for example
 `type "int" as HeaderMode(value: Int)`.
 
 Error: **E0410** — `function must not return a pure proposition`,
-``function parameter `x` must not have type `Bool` `` (or `lambda parameter`), and
-``type field `x` must not have type `Bool` ``.
+``function parameter `x` must not have type `Bool` `` (or `lambda parameter`),
+``type field `x` must not have type `Bool` `` (or `record field`, `exported value`),
+and ``exported function `f` exposes `S`, which stores a `Bool` that C chose``.
 
 Presence without pure-Bool APIs:
 

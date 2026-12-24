@@ -5,11 +5,10 @@ import "uno:list" as list
 import { type Bytes } from "uno:bytes"
 import "file:./host_fs.uno" as hostFs
 import "uno:string" as string
-import "uno:schema" as schema
-import "uno:json" as json
-import "uno:codec" as codec
-import { type Schema } from "uno:schema"
-import { type DecodeError } from "uno:core"
+import "uno:dict" as dict
+import { Entry } from "uno:dict"
+import "uno:json_value" as jsonValue
+import { type Value, JsonString, JsonArray, JsonObject } from "uno:json_value"
 import "file:./modules.uno" as modules
 import { type LoadedModule, SourceImplementation } from "file:./modules.uno"
 import "file:./util.uno" as util
@@ -33,63 +32,8 @@ export type Prepared = Prepared(
   private externs: List<ExternBinding>,
 )
 
-type Format = | UnoWebV1
 type ArtifactPath = ArtifactPath(value: String)
 type Artifact = Artifact(source: String, output: ArtifactPath)
-type Manifest = Manifest(
-  format: Format,
-  entry: ArtifactPath,
-  sourceRoot: String,
-  libraryRoot: String,
-  runtimeOutput: ArtifactPath,
-  modules: List<Artifact>,
-  externs: List<Artifact>,
-)
-
-function decodeFormat(value: String): Result<Format, DecodeError> {
-  return if (value == "uno-web-v1") {
-    produce Ok(UnoWebV1)
-  } else {
-    produce Err(schema.decodeError(path: "", message: "unsupported web manifest format"))
-  }
-}
-
-function encodeFormat(value: Format): String {
-  let UnoWebV1 = value
-  return "uno-web-v1"
-}
-
-function decodeArtifactPath(value: String): Result<ArtifactPath, DecodeError> {
-  return match artifactPath(value: value) {
-    Ok(path) => Ok(path),
-    Err(error) => Err(schema.decodeError(path: "", message: error.message)),
-  }
-}
-
-function encodeArtifactPath(value: ArtifactPath): String {
-  return value.value
-}
-
-let formatSchema: Schema<Format> = schema.transform(
-  from: schema.string, decode: decodeFormat, encode: encodeFormat,
-)
-let pathSchema: Schema<ArtifactPath> = schema.transform(
-  from: schema.string, decode: decodeArtifactPath, encode: encodeArtifactPath,
-)
-let artifactSchema: Schema<Artifact> = schema.shape({
-  source: schema.required(values: schema.string),
-  output: schema.required(values: pathSchema),
-})
-let manifestSchema: Schema<Manifest> = schema.shape({
-  format: schema.required(values: formatSchema),
-  entry: schema.required(values: pathSchema),
-  sourceRoot: schema.required(values: schema.string),
-  libraryRoot: schema.required(values: schema.string),
-  runtimeOutput: schema.required(values: pathSchema),
-  modules: schema.required(values: schema.list(of: artifactSchema)),
-  externs: schema.required(values: schema.list(of: artifactSchema)),
-})
-let manifestJson = json.codec(using: manifestSchema)
 
 /// Serialize the exact checked graph with the same layout owner as emitted imports.
 export function prepare(
@@ -128,19 +72,23 @@ export function prepare(
 }
 
 export function encode(prepared: Prepared): Result<String, ManifestError> {
-  let manifest = Manifest(
-    format: UnoWebV1,
-    entry: prepared.entry,
-    sourceRoot: prepared.sourceRoot,
-    libraryRoot: prepared.libraryRoot,
-    runtimeOutput: prepared.runtimeOutput,
-    modules: prepared.modules,
-    externs: list.map(over: externFiles(prepared: prepared), transform: (file: ExternFile) => Artifact(source: file.source, output: ArtifactPath(value: file.output))),
-  )
-  return match codec.encode(value: manifest, using: manifestJson) {
+  let manifest = JsonObject(dict.from(entries: [
+    Entry(key: "format", value: JsonString("uno-web-v1")),
+    Entry(key: "entry", value: JsonString(prepared.entry.value)),
+    Entry(key: "sourceRoot", value: JsonString(prepared.sourceRoot)),
+    Entry(key: "libraryRoot", value: JsonString(prepared.libraryRoot)),
+    Entry(key: "runtimeOutput", value: JsonString(prepared.runtimeOutput.value)),
+    Entry(key: "modules", value: JsonArray(list.map(over: prepared.modules, transform: (artifact: Artifact) => artifactJson(source: artifact.source, output: artifact.output.value)))),
+    Entry(key: "externs", value: JsonArray(list.map(over: externFiles(prepared: prepared), transform: (file: ExternFile) => artifactJson(source: file.source, output: file.output)))),
+  ]))
+  return match jsonValue.stringify(value: manifest) {
     Ok(value) => Ok(value + "\n"),
     Err(error) => Err(ManifestError(message: "web manifest " + error.path + ": " + error.message)),
   }
+}
+
+function artifactJson(source: String, output: String): Value {
+  return JsonObject(dict.from(entries: [Entry(key: "source", value: JsonString(source)), Entry(key: "output", value: JsonString(output))]))
 }
 
 function artifactPath(value: String): Result<ArtifactPath, ManifestError> {

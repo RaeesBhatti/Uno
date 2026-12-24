@@ -1,1 +1,1 @@
-export let initialized: Bool = true
+export let initialized: Int = 1

@@ -238,10 +238,12 @@ test("structural keys follow eq, separate constructors from fields, and reject i
     runtime.nullaryCtor("A"), runtime.nullaryCtor("B"), runtime.record({}),
     runtime.list([]), runtime.list([1]), runtime.list(["1"]), runtime.list([runtime.list([])]),
     new Uint8Array([1, 2]), new Uint8Array([1]), new Uint8Array([]),
-    "", "1", 1, 0, -0, true, false, null, "T", "z",
+    "", "1", 1, 0, true, false, null, "T", "z",
     runtime.list(["a,b"]), runtime.list(["a", "b"]),
   ];
   const keys = distinct.map(key);
+  assert.equal(runtime.eq(-0, 0), true);
+  assert.equal(key(runtime.list([-0])), key(runtime.list([0])));
   assert.equal(new Set(keys).size, distinct.length);
   for (const [i, left] of distinct.entries()) {
     for (const [j, right] of distinct.entries()) {

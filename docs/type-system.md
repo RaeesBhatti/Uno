@@ -131,8 +131,9 @@ function label(count: Int): String {
 ```
 
 Logical operators `!` / `&&` / `||` are language primitives. A function must not
-return `Bool`, and no parameter or stored field may contain one (R-NO-PROP /
-E0410). Compute the condition where it is used, and pass a named outcome:
+return `Bool`, and no parameter, stored field, record-literal field or exported
+value may contain one (R-NO-PROP / E0410). Compute the condition where it is used,
+and pass a named outcome:
 
 ```ts
 type Visibility =
@@ -512,7 +513,8 @@ External formats are **boundary grammars**, not the app’s type system.
 returns to that structure. Primitive schemas cover `Bool`, `Int`, `Float`, and
 `String`; `list`, `dict`, `object`, `nullable`, and `transform` compose them.
 `schema.flag(whenTrue:, whenFalse:)` decodes a JSON boolean straight into two
-domain values, so no field or `transform` callback handles a `Bool`.
+domain values, so no field or `transform` callback handles a `Bool`. Two equal
+values are an error on every decode and encode.
 Domain invariants belong in nominal types and enter a schema through
 `schema.transform`, never through generic validators that still return a plain
 carrier type.

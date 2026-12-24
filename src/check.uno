@@ -520,7 +520,7 @@ export function prepareModuleCheckIn(
     env: env2,
     tenv: tenv1,
     lin: lin,
-    headerDiags: checkBoolBoundaries(decls: module.decls, moduleIdentity: moduleIdentity, diags: checkModuleLetOrder(decls: checkedModule.decls, tenv: tenv1, diags: callbackDiags)),
+    headerDiags: checkBoolBoundaries(decls: module.decls, tenv: tenv1, diags: checkModuleLetOrder(decls: checkedModule.decls, tenv: tenv1, diags: callbackDiags)),
     relevantDiags: relDiags,
     linearImportDiags: linImpDiags,
   )
@@ -661,7 +661,7 @@ export function checkModuleIn(
     decls: checkedModule.decls,
     env: env2,
     tenv: tenv1,
-    diags: checkBoolBoundaries(decls: module.decls, moduleIdentity: moduleIdentity, diags: checkModuleLetOrder(decls: checkedModule.decls, tenv: tenv1, diags: callbackDiags)),
+    diags: checkBoolBoundaries(decls: module.decls, tenv: tenv1, diags: checkModuleLetOrder(decls: checkedModule.decls, tenv: tenv1, diags: callbackDiags)),
   )
   // R-RELEVANT (E0414): every named value binding must be used ≥1.
   // Linear bindings suppress E0414 (E0419 is the precise unused diagnostic).
@@ -8685,21 +8685,30 @@ function boolParameterDiagnostic(kind: String, param: Param, ty: Ty, diags: List
   }
 }
 
-function boolFieldDiagnostic(name: String, ty: TypeExpr, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
-  return match boolTypeProblem(ty: teToTy(te: ty)) {
+function boolFieldDiagnostic(kind: String, name: String, ty: Ty, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return match boolTypeProblem(ty: ty) {
     None => diags,
-    Some(problem) => boolBoundaryDiagnostic(span: span, message: "type field `" + name + "` " + problem, hint: "use a domain ADT (e.g. `Enabled | Disabled`) instead of Bool", diags: diags),
+    Some(problem) => boolBoundaryDiagnostic(span: span, message: kind + " `" + name + "` " + problem, hint: "use a domain ADT (e.g. `Enabled | Disabled`) instead of Bool", diags: diags),
   }
 }
 
-/// The parameters and stored fields of every declaration in one module.
-function checkBoolBoundaries(decls: List<Decl>, moduleIdentity: String, diags: List<Diagnostic>): List<Diagnostic> {
+/// The fields of one record literal. A nested literal reports its own fields.
+function checkBoolRecordFields(fields: List<NamedValue<Expr>>, tenv: TypeEnv, diags: List<Diagnostic>): List<Diagnostic> {
+  return list.fold(over: fields, from: diags, with: (checked: List<Diagnostic>, field: NamedValue<Expr>) => match field.value {
+    ERecord(fields: _, span: _) => checked,
+    value => boolFieldDiagnostic(kind: "record field", name: field.name, ty: synthExpr(e: value, tenv: tenv), span: exprSpan(e: value), diags: checked),
+  })
+}
+
+/// The parameters, stored fields and exported values of one module.
+function checkBoolBoundaries(decls: List<Decl>, tenv: TypeEnv, diags: List<Diagnostic>): List<Diagnostic> {
+  let moduleIdentity = moduleIdentityOf(tenv: tenv)
   // Collected once: a scan of every declaration for each one is quadratic.
   let externs = list.filter(over: decls, where: (decl: Decl) => match decl {
     DExternTarget(path: _, target: _, body: _, span: _) => Keep,
     _ => Drop,
   })
-  return list.fold(over: decls, from: diags, with: (checked: List<Diagnostic>, decl: Decl) => match decl {
+  let found = list.fold(over: decls, from: diags, with: (checked: List<Diagnostic>, decl: Decl) => match decl {
     DFunction(name: name, generics: _, params: params, ret: _, body: _, exported: _, isAsync: _, span: _) =>
       if (ownsBoolParameters(name: name, moduleIdentity: moduleIdentity) == Yes || externCallbackImplementedBy(externs: externs, name: name) == Yes) {
         produce checked
@@ -8714,14 +8723,120 @@ function checkBoolBoundaries(decls: List<Decl>, moduleIdentity: String, diags: L
         produce list.fold(over: ctors, from: checked, with: (acc: List<Diagnostic>, ctor: Ctor) => match ctor {
           CtorNullary(name: _) => acc,
           CtorPayload(name: ctorName, ty: ty) => if (moduleIdentity == "uno:json_value" && ctorName == "JsonBool") { produce acc } else {
-            produce boolFieldDiagnostic(name: ctorName, ty: ty, span: span, diags: acc)
+            produce boolFieldDiagnostic(kind: "type field", name: ctorName, ty: teToTy(te: ty), span: span, diags: acc)
           },
           CtorShape(name: _, fields: fields) => list.fold(over: fields, from: acc, with: (found: List<Diagnostic>, field: CtorField) =>
-            boolFieldDiagnostic(name: field.name, ty: field.ty, span: span, diags: found)),
+            boolFieldDiagnostic(kind: "type field", name: field.name, ty: teToTy(te: field.ty), span: span, diags: found)),
         })
+      },
+    DLet(name: name, linear: _, ty: ty, value: _, exported: Exported, span: span) =>
+      if (moduleIdentity == "uno:schema" && name == "bool") { produce checked } else {
+        produce boolFieldDiagnostic(kind: "exported value", name: name, ty: match ty {
+          Some(written) => teToTy(te: written),
+          None => lookupTy(tenv: tenv, name: name),
+        }, span: span, diags: checked)
       },
     _ => checked,
   })
+  return match boolShapeNames(decls: decls, externs: externs) {
+    [] => found,
+    shapes => checkBoolShapesStayPrivate(decls: decls, shapes: boolShapeHolders(decls: decls, known: shapes), diags: found),
+  }
+}
+
+/// The private shapes whose `Bool` fields C chose.
+function boolShapeNames(decls: List<Decl>, externs: List<Decl>): List<String> {
+  return match externs {
+    [] => [],
+    _ => list.fold(over: decls, from: [], with: (names: List<String>, decl: Decl) => match decl {
+      DType(name: name, linear: _, generics: _, ctors: ctors, exported: Internal, span: _) =>
+        if (externPodOutputNamed(externs: externs, name: name) == Yes && anyTyMentionsBool(types: constructorFieldTypes(ctors: ctors)) == Yes) {
+          produce list.prepend(item: name, onto: names)
+        } else {
+          produce names
+        },
+      _ => names,
+    }),
+  }
+}
+
+/// `known` and every private type that stores one of them, however deeply.
+function boolShapeHolders(decls: List<Decl>, known: List<String>): List<String> {
+  let grown = list.fold(over: decls, from: known, with: (names: List<String>, decl: Decl) => match decl {
+    DType(name: name, linear: _, generics: _, ctors: ctors, exported: Internal, span: _) =>
+      if (nameInList(names: names, name: name) == No && firstTypeNamed(types: constructorFieldTypes(ctors: ctors), names: names) != None) {
+        produce list.prepend(item: name, onto: names)
+      } else {
+        produce names
+      },
+    DTypeSubset(name: name, linear: _, generics: _, constructors: _, parent: parent, exported: Internal, span: _) =>
+      if (nameInList(names: names, name: name) == No && nameInList(names: names, name: parent) == Yes) {
+        produce list.prepend(item: name, onto: names)
+      } else {
+        produce names
+      },
+    _ => names,
+  })
+  return grown == known ? known : boolShapeHolders(decls: decls, known: grown)
+}
+
+/// An exported declaration that names one of `shapes` would let other modules
+/// read the `Bool` fields that only C interop may have.
+function checkBoolShapesStayPrivate(decls: List<Decl>, shapes: List<String>, diags: List<Diagnostic>): List<Diagnostic> {
+  return list.fold(over: decls, from: diags, with: (checked: List<Diagnostic>, decl: Decl) => match decl {
+    DType(name: name, linear: _, generics: _, ctors: ctors, exported: Exported, span: span) =>
+      boolShapeExposure(kind: "type", name: name, exposed: firstTypeNamed(types: constructorFieldTypes(ctors: ctors), names: shapes), span: span, diags: checked),
+    DTypeSubset(name: name, linear: _, generics: _, constructors: _, parent: parent, exported: Exported, span: span) =>
+      boolShapeExposure(kind: "type", name: name, exposed: nameInList(names: shapes, name: parent) == Yes ? Some(parent) : None, span: span, diags: checked),
+    DFunction(name: name, generics: _, params: params, ret: ret, body: _, exported: Exported, isAsync: _, span: span) =>
+      boolShapeExposure(kind: "function", name: name, exposed: firstTypeNamed(types: list.prepend(item: teToTy(te: ret), onto: list.map(over: params, transform: (param: Param) => teToTy(te: param.ty))), names: shapes), span: span, diags: checked),
+    DLet(name: name, linear: _, ty: Some(ty), value: _, exported: Exported, span: span) =>
+      boolShapeExposure(kind: "value", name: name, exposed: firstTypeNamed(types: [teToTy(te: ty)], names: shapes), span: span, diags: checked),
+    _ => checked,
+  })
+}
+
+function boolShapeExposure(kind: String, name: String, exposed: Option<String>, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return match exposed {
+    None => diags,
+    Some(shape) => boolBoundaryDiagnostic(
+      span: span,
+      message: "exported " + kind + " `" + name + "` exposes `" + shape + "`, which stores a `Bool` that C chose",
+      hint: "convert it to a domain type before it leaves the module",
+      diags: diags,
+    ),
+  }
+}
+
+function constructorFieldTypes(ctors: List<Ctor>): List<Ty> {
+  return list.fold(over: ctors, from: [], with: (types: List<Ty>, ctor: Ctor) => match ctor {
+    CtorNullary(name: _) => types,
+    CtorPayload(name: _, ty: ty) => list.prepend(item: teToTy(te: ty), onto: types),
+    CtorShape(name: _, fields: fields) => list.fold(over: fields, from: types, with: (found: List<Ty>, field: CtorField) => list.prepend(item: teToTy(te: field.ty), onto: found)),
+  })
+}
+
+/// The first of `names` that `types` mention at any depth.
+function firstTypeNamed(types: List<Ty>, names: List<String>): Option<String> {
+  return match types {
+    [] => None,
+    [ty, ...rest] => match typeNamedIn(ty: ty, names: names) {
+      Some(name) => Some(name),
+      None => firstTypeNamed(types: rest, names: names),
+    },
+  }
+}
+
+function typeNamedIn(ty: Ty, names: List<String>): Option<String> {
+  return match ty {
+    TNamed(name) => nameInList(names: names, name: name) == Yes ? Some(name) : None,
+    TApplied(name: name, args: args) => nameInList(names: names, name: name) == Yes ? Some(name) : firstTypeNamed(types: args, names: names),
+    TOption(item: item) | TList(item: item) => typeNamedIn(ty: item, names: names),
+    TResult(ok: ok, err: err) | TAsyncResult(ok: ok, err: err) => firstTypeNamed(types: [ok, err], names: names),
+    TRecord(fields: fields) => firstTypeNamed(types: list.map(over: fields, transform: (field: NamedValue<Ty>) => field.value), names: names),
+    TFun(params: params, ret: ret) => firstTypeNamed(types: list.prepend(item: ret, onto: parameterTypes(params: params)), names: names),
+    TBool | TInt | TStr | TFloat | TUnit | THole | TNever | TModule(path: _) | TVar(_) => None,
+  }
 }
 
 /// The language's own `Bool` protocol, and the two callbacks that carry a JSON
@@ -12226,10 +12341,10 @@ function genericParamIsKeyed(name: String, tenv: TypeEnv): Pred {
   }
 }
 
-/// Their `==` on a key parameter is checked at each use site instead.
+/// Their `==` on a type parameter is checked at each use site instead.
 function genericEqualityExempt(functionName: String, tenv: TypeEnv): Pred {
   let identity = moduleIdentityOf(tenv: tenv)
-  return if (identity == "uno:dict" || identity == "uno:set" || (identity == "uno:list" && functionName == "find")) { produce Yes } else { produce No }
+  return if (identity == "uno:dict" || identity == "uno:set" || (identity == "uno:list" && functionName == "find") || (identity == "uno:schema" && functionName == "flag")) { produce Yes } else { produce No }
 }
 
 function bindSignatureKeyContext(functionName: String, signature: List<Ty>, tenv: TypeEnv): TypeEnv {
@@ -16755,7 +16870,7 @@ function checkExprStruct(
         diags: diags,
       ),
     ),
-    ERecord(fields: vals, span: span) => checkCollectionValues(items: recordValues(fields: vals), env: env, tenv: tenv, expected: THole, diags: checkDupRecordFields(fields: vals, seen: [], span: span, diags: diags)),
+    ERecord(fields: vals, span: span) => checkCollectionValues(items: recordValues(fields: vals), env: env, tenv: tenv, expected: THole, diags: checkBoolRecordFields(fields: vals, tenv: tenv, diags: checkDupRecordFields(fields: vals, seen: [], span: span, diags: diags))),
     EDict(entries: entries, span: span) => {
       let keys = dictionaryKeys(entries: entries)
       let values = dictionaryValues(entries: entries)

@@ -635,6 +635,8 @@ export function posixPrograms(uno: String): Int {
   let withClockDirect = nativeCases(uno: uno, cases: [
     NativeCase(name: "list_sort_stable", source: "tests/build_programs/list_sort_stable.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "schema_shape_pipe", source: "tests/build_programs/schema_shape_pipe.uno", check: NativeZero(profile: FastNative)),
+    NativeCase(name: "schema_flag_equality", source: "tests/build_programs/schema_flag_equality.uno", check: NativeZero(profile: FastNative)),
+    NativeCase(name: "float_equality", source: "tests/build_programs/float_equality.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "list_rest_wildcards", source: "tests/build_programs/list_rest_wildcards.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "url_demo", source: "tests/build_programs/url_demo.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "urlpattern_demo", source: "tests/build_programs/urlpattern_demo.uno", check: NativeZero(profile: FastNative)),
@@ -1518,7 +1520,7 @@ export function webPrograms(uno: String): Int {
       "string_contains_native",
       "extern_web_override",
       "identity_web",
-      "list_rest_wildcards", "schema_shape_web", "schema_shape_pipe", "list_sort_stable",
+      "list_rest_wildcards", "schema_shape_web", "schema_shape_pipe", "schema_flag_equality", "float_equality", "list_sort_stable",
     ],
     fail: 0,
   )

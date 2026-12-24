@@ -38,8 +38,8 @@ Domain nullary ADTs (`Written`, `ReactorClosed`, `Handled`, module-local tokens)
 where a named proof of progress is needed. **A value `if` requires `else`.**
 Language carriers add **`UInt`** and **`Bytes`**; fixed widths live in
 `std/u8`…`std/i32`. **R-NO-PROP:** functions
-must not return pure `Bool`, and no parameter, lambda parameter or stored field
-may have a type containing `Bool` — E0410. Domain ADTs including two-nullary
+must not return pure `Bool`, and no parameter, lambda parameter, stored field,
+record-literal field or exported value may have a type containing `Bool` — E0410. Domain ADTs including two-nullary
 sums are allowed in every position. Normative companion:
 `docs/type-system.md`.*
 
@@ -1371,7 +1371,8 @@ function readUser(
 `Schema<T>` is a bidirectional, composable description of valid structural
 data. Its primitive schemas are `schema.int`, `float`, `string`, and `bool`;
 `schema.flag(whenTrue: Verified, whenFalse: Unverified)` maps JSON `true` and
-`false` to two domain values, since a field cannot store a `Bool` (R-NO-PROP);
+`false` to two domain values, since a field cannot store a `Bool` (R-NO-PROP).
+It compares with `==`, and returns an error if the two values are equal;
 `schema.list`, `dict`, `shape`, `nullable`, and `transform` compose them.
 `schema.transform` is the door into an invariant-preserving abstract or domain
 type: decoding may return `DecodeError`, while encoding back to the structural

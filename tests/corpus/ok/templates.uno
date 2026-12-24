@@ -2,5 +2,5 @@
 // and a nested template inside a hole.
 let plain = `no holes here`
 let hello = `hello ${name}`
-let record = `user: ${User(name: "ada", tags: { admin: true })}`
+let record = `user: ${User(name: "ada", tags: { admin: 1 })}`
 let nested = `outer ${`inner ${x}`} done`

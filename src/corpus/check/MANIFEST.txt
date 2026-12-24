@@ -461,4 +461,11 @@ fail/bool_list_field.uno E0410
 fail/bool_user_json_variant.uno E0410
 fail/bool_user_protocol_param.uno E0410
 fail/bool_exported_pod_output.uno E0410
+fail/bool_record_literal.uno E0410
+fail/bool_nested_record_literal.uno E0410
+fail/bool_pod_shape_returned.uno E0410
+fail/bool_pod_shape_in_exported_type.uno E0410
+fail/bool_pod_shape_in_private_holder.uno E0410
+fail/bool_exported_callable_value.uno E0410
+fail/bool_exported_generic_value.uno E0410
 fail/schema_flag_function_value.uno E0810

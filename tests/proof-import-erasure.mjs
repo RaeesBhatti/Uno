@@ -70,5 +70,5 @@ assert.equal(appModule.main(), 0);
 assert.equal(appModule.initial(), runtimeModule.On);
 assert.equal(appModule.runtimeToggle(runtimeModule.On), runtimeModule.Off);
 assert.equal(appModule.runtimeToggle(runtimeModule.Off), runtimeModule.On);
-assert.equal(effectModule.initialized, true);
+assert.equal(effectModule.initialized, 1);
 process.stdout.write("web proof-only import bindings erased; canonical module edges initialized: ok\n");
