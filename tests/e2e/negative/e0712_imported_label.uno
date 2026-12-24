@@ -1,6 +1,5 @@
 import "file:../../build_programs/helper.uno"
 
 export function main(): Int {
-  helper.double(value: 21)
-  return 0
+  return match helper.double(value: 21) | Ok(value) => value | Err(_) => 0
 }

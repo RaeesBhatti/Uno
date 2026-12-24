@@ -6,8 +6,7 @@ export function main(): Int {
   let =start = boundedText.create(maxBytes: 1)
   return match boundedText.appendByte(builder: start, byte: 255) {
     Ok(=builder) => {
-      let _ = boundedText.finish(builder: builder)
-      produce 1
+      produce boundedText.finish(builder: builder) == "" ? 1 : 2
     },
     Err(_) => 1,
   }

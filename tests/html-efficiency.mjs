@@ -86,8 +86,8 @@ export function main(): Int {
   } else if (kind == "invalid-split") {
     produce fixture.invalidSplitRaw()
   } else if (kind == "invalid-children") {
-    let _ = fixture.invalidChildren(tag: required(name: "UNO_HTML_TAG"), kind: required(name: "UNO_HTML_CHILD"))
-    produce panic("invalid HTML children unexpectedly constructed")
+    let built = fixture.invalidChildren(tag: required(name: "UNO_HTML_TAG"), kind: required(name: "UNO_HTML_CHILD"))
+    produce panic("invalid HTML children unexpectedly constructed: " + inspect(built))
   } else {
     produce fixture.renderTree(of: fixture.tree(kind: kind, count: count))
   }

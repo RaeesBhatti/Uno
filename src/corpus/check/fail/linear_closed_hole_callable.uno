@@ -11,8 +11,7 @@ function close(handle: =Handle): Int {
 }
 
 function discard<T>(value: T): Int {
-  value
-  return 0
+  return inspect(value) == "" ? 1 : 0
 }
 
 function identity<T>(value: T): T {

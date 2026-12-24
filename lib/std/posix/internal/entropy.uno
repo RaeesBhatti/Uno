@@ -32,12 +32,11 @@ extern "<stdlib.h>" for posix {
 
 extern "<string.h>" for posix {
   type "int" as FillByte(value: Int)
-  type "void *" as StorageObservation
   function "memset" as hostFill(
     destination: *Storage,
     value: FillByte,
     count: HostSize,
-  ): StorageObservation
+  ): void
 }
 
 extern "<fcntl.h>" for posix {

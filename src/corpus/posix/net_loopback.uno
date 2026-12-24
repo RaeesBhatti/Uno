@@ -22,6 +22,13 @@ type =ReadProbe =
   | ProbeRead(reactor: =Reactor, bytes: Bytes)
   | ProbeReadFailed(reactor: =Reactor)
 
+function closeReactor(reactor: =Reactor): void {
+  return match net.close(reactor: reactor) {
+    Ok(_) => void,
+    Err(error) => panic("reactor close failed: " + error.message),
+  }
+}
+
 function previous(value: Int): Int {
   return match value - 1 {
     Ok(next) => next,
@@ -188,7 +195,7 @@ function closeAfterClient(
     RegistrationClosed(=next) => next,
     RegistrationCloseFailed(=next, _) => next,
   }
-  let _ = net.close(reactor: afterListener)
+  closeReactor(reactor: afterListener)
   return result
 }
 
@@ -200,12 +207,12 @@ function runProbe(
 ): Int {
   return match net.remoteAddress(host: "127.0.0.1", port: port) {
     Err(_) => {
-      let _ = net.close(reactor: reactor)
+      closeReactor(reactor: reactor)
       produce 11
     },
     Ok(remote) => match net.connect(reactor: reactor, address: remote) {
       ConnectFailed(=next, _) => {
-        let _ = net.close(reactor: next)
+        closeReactor(reactor: next)
         produce 12
       },
       ConnectedImmediately(=next, client) => continueProbe(
@@ -221,7 +228,7 @@ function runProbe(
         remaining: 20,
       ) {
         ClientFailed(=afterClient) => {
-          let _ = net.close(reactor: afterClient)
+          closeReactor(reactor: afterClient)
           produce 13
         },
         ClientReady(=afterClient, client) => continueProbe(
@@ -248,7 +255,7 @@ function continueProbe(
     remaining: 20,
   ) {
     ServerFailed(=next) => {
-      let _ = net.close(reactor: next)
+      closeReactor(reactor: next)
       produce 14
     },
     ServerReady(=next, server) => match writeAll(
@@ -310,7 +317,7 @@ export function main(): Int {
               backlog: backlog,
             ) {
               ListenFailed(=next, _) => {
-                let _ = net.close(reactor: next)
+                closeReactor(reactor: next)
                 produce 6
               },
               Listening(=next, listener) => match net.localPort(
@@ -318,7 +325,7 @@ export function main(): Int {
                 listener: listener,
               ) {
                 LocalPortFailed(=afterPort, _) => {
-                  let _ = net.close(reactor: afterPort)
+                  closeReactor(reactor: afterPort)
                   produce 7
                 },
                 LocalPort(=afterPort, port) => runProbe(

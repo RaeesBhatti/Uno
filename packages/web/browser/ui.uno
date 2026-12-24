@@ -113,12 +113,12 @@ extern "./reactive_ui_shim.mjs" {
 export function el(tag: String, props: List<Prop>, children: List<VNode>): VNode {
   // Child grammar needs text capability and cardinality, not recursive
   // rendering of every subtree. Derive that projection from VNode variants
-  // and let the portable element constructor remain the grammar authority.
-  // `let _ =` evaluates the validation for its panic-on-invalid effect; the
-  // projection is written inline because `let _` does not count as a use.
-  let _ = snapshotElement(
-    name: tag,
-    props: props,
+  // and let the portable element validation remain the grammar authority.
+  html.validateElement(
+    tag: tag,
+    attributes: list.map(over: props, transform: (prop: Prop) => match prop {
+      Prop(name, value: _) | BoundAttr(name, current: _, binding: _) | BoundBoolProperty(name, current: _, binding: _) => name,
+    }),
     children: list.map(over: children, transform: (child: VNode) => match child {
       Text(value) => html.text(of: value),
       BoundText(current, binding: _) => html.text(of: current),
@@ -147,14 +147,14 @@ export function signalNode<T>(of: Signal<T>, render: (value: T) => VNode): VNode
 
 /// Bind one string-valued DOM attribute/property.
 export function signalAttr<T>(name: String, of: Signal<T>, render: (value: T) => String): Prop {
-  let _ = html.prop(name: name, value: "")
-  return rawSignalAttr(name, of, render)
+  let validated = html.prop(name: name, value: "")
+  return rawSignalAttr(name: validated.name, of, render)
 }
 
 /// Bind one boolean DOM property (and its reflected attribute).
 export function signalBoolProperty(name: String, of: Signal<Bool>): Prop {
-  let _ = html.prop(name: name, value: "")
-  return rawSignalBoolProperty(name, of)
+  let validated = html.prop(name: name, value: "")
+  return rawSignalBoolProperty(name: validated.name, of)
 }
 
 /// Render a Signal<Dict> as a key-preserving repeated region. The callback is

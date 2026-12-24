@@ -28,7 +28,28 @@ import {
   RegistrationCloseFailed,
 } from "posix:net"
 import "posix:io/fd" as stream
-import { type =Pipe, Pipe } from "posix:io/fd"
+import { type =Pipe, Pipe, type =ReadStream, type =WriteStream, StreamClosed, StreamCloseFailed } from "posix:io/fd"
+
+function closeReadEnd(end: =ReadStream): void {
+  return match stream.close(stream: end) {
+    StreamClosed => void,
+    StreamCloseFailed(error) => panic("pipe close failed: " + error.message),
+  }
+}
+
+function closeWriteEnd(end: =WriteStream): void {
+  return match stream.close(stream: end) {
+    StreamClosed => void,
+    StreamCloseFailed(error) => panic("pipe close failed: " + error.message),
+  }
+}
+
+function closeReactor(reactor: =Reactor): void {
+  return match net.close(reactor: reactor) {
+    Ok(_) => void,
+    Err(error) => panic("reactor close failed: " + error.message),
+  }
+}
 
 function closeRead(
   reactor: =Reactor,
@@ -245,9 +266,9 @@ function adoptPipe(
   let Pipe(read: =reader, write: =writer) = pipe
   return match net.adoptRead(reactor: reactor, stream: reader) {
     ReadChannelAdoptFailed(=next, =remaining, _) => {
-      let _ = stream.close(stream: remaining)
-      let _ = stream.close(stream: writer)
-      let _ = net.close(reactor: next)
+      closeReadEnd(end: remaining)
+      closeWriteEnd(end: writer)
+      closeReactor(reactor: next)
       produce 6
     },
     ReadChannelAdopted(=next, readChannel) => match net.adoptWrite(
@@ -255,9 +276,9 @@ function adoptPipe(
       stream: writer,
     ) {
       WriteChannelAdoptFailed(=afterWrite, =remaining, _) => {
-        let _ = stream.close(stream: remaining)
+        closeWriteEnd(end: remaining)
         let =afterRead = closeRead(reactor: afterWrite, channel: readChannel)
-        let _ = net.close(reactor: afterRead)
+        closeReactor(reactor: afterRead)
         produce 7
       },
       WriteChannelAdopted(=afterWrite, writeChannel) => runChannels(
@@ -279,7 +300,7 @@ export function main(): Int {
         Err(_) => 3,
         Ok(=reactor) => match stream.pipe(unused: 0) {
           Err(_) => {
-            let _ = net.close(reactor: reactor)
+            closeReactor(reactor: reactor)
             produce 4
           },
           Ok(=pipe) => adoptPipe(reactor: reactor, pipe: pipe, timeout: timeout),

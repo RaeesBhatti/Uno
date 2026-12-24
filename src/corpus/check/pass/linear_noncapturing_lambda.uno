@@ -14,6 +14,6 @@ function main(): Int {
   let =file = open(seed: 1)
   let identity = (value: Int) => value
   let answer = identity(value: 42)
-  close(file: file)
-  return answer
+  let descriptor = close(file: file)
+  return descriptor == 1 ? answer : 0
 }

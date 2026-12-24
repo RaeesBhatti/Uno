@@ -8,7 +8,7 @@ extern "<errno.h>" for posix {
 
 export function main(): Int {
   match io.readStdin(maximumBytes: 1) {
-    Ok(gate) => if (gate == "x") { produce 0 } else { produce panic("invalid stdio gate") },
+    Ok(gate) => if (gate == "x") { produce void } else { produce panic("invalid stdio gate") },
     Err(error) => panic("stdio gate failed: " + error.message),
   }
   return match io.write(message: "x") {

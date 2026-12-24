@@ -52,18 +52,17 @@ extern "<errno.h>" for posix {
 
 extern "<string.h>" for posix {
   type "int" as FillByte(value: Int)
-  type "void *" as StorageObservation
   function "strlen" as hostLength(storage: *CStringStorage): HostSize
   function "memcpy" as copyHostStorage(
     destination: *Storage,
     source: *CStringStorage,
     length: HostSize,
-  ): StorageObservation
+  ): void
   function "memset" as fillUnoStorage(
     destination: *Storage,
     value: FillByte,
     length: HostSize,
-  ): StorageObservation
+  ): void
 }
 
 // `CStringStorage` is an ordinary imported pointer so it can represent `NULL`.

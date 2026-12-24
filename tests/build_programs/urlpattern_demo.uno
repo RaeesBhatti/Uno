@@ -27,24 +27,24 @@ export function main(): Int {
             Some(v) => if (!(v == "products")) {
               produce panic("assertion failed")
             } else {
-              produce true
+              produce void
             },
           }
-          produce 0
+          produce void
         },
       }
 
       match pattern.exec(pattern: pat, input: "https://example.com/", baseURL: None) {
-        None => true,
+        None => void,
         Some(v) => panic("bare / must not match :category/*: " + inspect(v)),
       }
 
       match pattern.exec(pattern: pat, input: "http://example.com/products/x", baseURL: None) {
-        None => true,
+        None => void,
         Some(v) => panic("http must not match https pattern: " + inspect(v)),
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -73,7 +73,7 @@ export function main(): Int {
             panic("assertion failed")
           }
 
-          produce 0
+          produce void
         },
       },
     },
@@ -86,9 +86,8 @@ export function main(): Int {
       match pattern.matchUrlString(pattern: pat, input: "https://example.com/about", baseURL: None) {
         NoMatch => panic("about should match"),
         MatchFailed(c) => panic("about match failed: " + inspect(c)),
-        Matched(v) => {
-          v
-          produce true
+        Matched(_) => {
+          produce void
         },
       }
       match pattern.matchUrlString(
@@ -96,12 +95,12 @@ export function main(): Int {
         input: "https://example.com/about/extra",
         baseURL: None,
       ) {
-        NoMatch => true,
+        NoMatch => void,
         MatchFailed(c) => panic("extra match failed: " + inspect(c)),
         Matched(v) => panic("extra path must not match fixed about: " + inspect(v)),
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -125,7 +124,7 @@ export function main(): Int {
             panic("assertion failed")
           }
 
-          produce 0
+          produce void
         },
       },
     },

@@ -6,8 +6,7 @@ export function hidden(value: Int): Hidden { return Hidden(value: value) }
 export function main(): Int {
   let inside = Internal(value: 42)
   let outside = hidden(value: inside.value)
-  outside
-  return 0
+  return outside.value == 42 ? 0 : 1
 }
 
 test "erased declaration" {

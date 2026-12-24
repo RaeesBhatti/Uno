@@ -1,8 +1,7 @@
 import { type Context, Context } from "file:./imported_generic_shape_model.uno"
 
 function read(input: Context<Int>): Int {
-  input.marker
-  return match input.state + 1 { Ok(value) => value, Err(_) => 0 }
+  return match input.state + 1 { Ok(value) => value, Err(_) => input.marker }
 }
 
 export function main(): Int {

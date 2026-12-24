@@ -453,7 +453,10 @@ The direct C ABI currently accepts:
 - Uno `Int` ↔ exact C `int64_t`
 - Uno `Bool` ↔ exact C `bool`
 - Uno `Float` ↔ exact C `double`
-- Uno `void` ↔ C `void`
+- Uno `void` ↔ C `void`. A C function that returns a value must declare its type,
+  so that callers handle it (E0423); declaring it `void` fails the native build.
+  `memcpy`, `memmove` and `memset` may be declared `void`, because their result
+  is their first argument
 - Imported opaque integer, enum, or pointer-sized typedefs
 - Transparent one-word integral host scalars with explicit `Int` construction
   and observation

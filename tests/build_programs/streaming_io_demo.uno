@@ -108,7 +108,9 @@ function withScratch(label: String, scenario: (root: String) => Outcome): Outcom
     return Fail(message: "cannot create scratch directory " + root)
   }
   let outcome = scenario(root: root)
-  let _ = runHelper(program: "rm", arguments: ["-rf", root])
+  if (runHelper(program: "rm", arguments: ["-rf", root]) != 0) {
+    return Fail(message: "cannot remove scratch directory " + root)
+  }
   return outcome
 }
 
@@ -214,31 +216,54 @@ function verdict(failures: List<String>, summary: String): Outcome {
   }
 }
 
-function closeRead(file: =ReadFile): Int {
+function closeRead(file: =ReadFile): void {
   return match fs.close(file: file) {
-    Ok(_) => 0,
-    Err(_) => 1,
+    Ok(_) => void,
+    Err(error) => panic("closeRead: " + error.message),
   }
 }
 
-function closeWrite(file: =WriteFile): Int {
+function closeWrite(file: =WriteFile): void {
   return match fs.close(file: file) {
-    Ok(_) => 0,
-    Err(_) => 1,
+    Ok(_) => void,
+    Err(error) => panic("closeWrite: " + error.message),
   }
 }
 
-function closeReadStream(stream: =ReadStream): Int {
+function closeReadStream(stream: =ReadStream): void {
   return match streams.close(stream: stream) {
-    StreamClosed => 0,
-    StreamCloseFailed(_) => 1,
+    StreamClosed => void,
+    StreamCloseFailed(error) => panic("closeReadStream: " + error.message),
   }
 }
 
-function closeWriteStream(stream: =WriteStream): Int {
+function closeWriteStream(stream: =WriteStream): void {
   return match streams.close(stream: stream) {
-    StreamClosed => 0,
-    StreamCloseFailed(_) => 1,
+    StreamClosed => void,
+    StreamCloseFailed(error) => panic("closeWriteStream: " + error.message),
+  }
+}
+
+// The scenario already failed when it abandons a pipeline end; its own message
+// is the result.
+function abandonSource(source: =ByteSource): void {
+  return match ioStream.closeSource(source: source) {
+    Ok(_) => void,
+    Err(_) => void,
+  }
+}
+
+function abandonSink(sink: =ByteSink): void {
+  return match ioStream.closeSink(sink: sink) {
+    Ok(_) => void,
+    Err(_) => void,
+  }
+}
+
+function abandonReactor(reactor: =Reactor): void {
+  return match net.close(reactor: reactor) {
+    Ok(_) => void,
+    Err(_) => void,
   }
 }
 
@@ -379,7 +404,7 @@ function fileBufferReuse(root: String): Outcome {
         Ok(=input) => match fs.createWrite(path: pathOf(value: target)) {
           Err(error) => {
             ioBuffer.release(buffer: buffer)
-            let _ = closeRead(file: input)
+            closeRead(file: input)
             produce Fail(message: "createWrite: " + error.message)
           },
           Ok(=output) => finishFileRelay(
@@ -403,13 +428,13 @@ function finishFileRelay(relay: =FileRelay, target: String, data: Bytes): Outcom
   return match relay {
     FileRelayFailed(=input, =output, =buffer, message) => {
       ioBuffer.release(buffer: buffer)
-      let _ = closeRead(file: input)
-      let _ = closeWrite(file: output)
+      closeRead(file: input)
+      closeWrite(file: output)
       produce Fail(message: message)
     },
     FileRelayed(=input, =output, =buffer, reads) => {
       ioBuffer.release(buffer: buffer)
-      let _ = closeRead(file: input)
+      closeRead(file: input)
       produce match fs.close(file: output) {
         Err(error) => Fail(message: "close output: " + error.message),
         Ok(_) => all(outcomes: [
@@ -577,7 +602,7 @@ function fileBufferProbes(observed: =BufferCapacity, source: String, empty: Stri
             let =oversized = probeCopyRejected(probe: negative, length: 65537)
             let =emptyCopy = probeCopy(probe: oversized, length: 0)
             let FileProbe(=file, =finalBuffer, failures, copies) = emptyCopy
-            let _ = closeRead(file: file)
+            closeRead(file: file)
             produce match fs.openRead(path: pathOf(value: empty)) {
               Err(error) => {
                 ioBuffer.release(buffer: finalBuffer)
@@ -590,7 +615,7 @@ function fileBufferProbes(observed: =BufferCapacity, source: String, empty: Stri
                   expected: ExpectEnd,
                 )
                 ioBuffer.release(buffer: lastBuffer)
-                let _ = closeRead(file: emptyFile)
+                closeRead(file: emptyFile)
                 produce match verdict(failures: allFailures, summary: "") {
                   Fail(message) => Fail(message: message),
                   Pass(_) => match copies {
@@ -823,8 +848,8 @@ function pipeWritevReadInto(): Outcome {
     Err(error) => Fail(message: "pipe: " + error.message),
     Ok(Pipe(read: =read, write: =write)) => match ioBuffer.create(capacity: 2048) {
       Err(error) => {
-        let _ = closeReadStream(stream: read)
-        let _ = closeWriteStream(stream: write)
+        closeReadStream(stream: read)
+        closeWriteStream(stream: write)
         produce Fail(message: "create: " + error.message)
       },
       Ok(=buffer) => {
@@ -845,16 +870,16 @@ function pipeWritevReadInto(): Outcome {
             },
           ),
         )
-        let _ = closeWriteStream(stream: afterWrite)
+        closeWriteStream(stream: afterWrite)
         produce match drainToEnd(read: afterRead, buffer: afterBuffer, received: received, reads: reads, capacity: 2048) {
           DrainFailed(=finalRead, =finalBuffer, _, _, message) => {
             ioBuffer.release(buffer: finalBuffer)
-            let _ = closeReadStream(stream: finalRead)
+            closeReadStream(stream: finalRead)
             produce Fail(message: message)
           },
           Drained(=finalRead, =finalBuffer, allReceived, allReads, _) => {
             ioBuffer.release(buffer: finalBuffer)
-            let _ = closeReadStream(stream: finalRead)
+            closeReadStream(stream: finalRead)
             produce match verdict(failures: failures, summary: "") {
               Fail(message) => Fail(message: message),
               Pass(_) => all(outcomes: [
@@ -942,8 +967,8 @@ function pipeWriteBuffer(): Outcome {
     Err(error) => Fail(message: "pipe: " + error.message),
     Ok(Pipe(read: =read, write: =write)) => match ioBuffer.create(capacity: 64) {
       Err(error) => {
-        let _ = closeReadStream(stream: read)
-        let _ = closeWriteStream(stream: write)
+        closeReadStream(stream: read)
+        closeWriteStream(stream: write)
         produce Fail(message: "create: " + error.message)
       },
       Ok(=buffer) => {
@@ -952,7 +977,7 @@ function pipeWriteBuffer(): Outcome {
         let =emptyRange = rejectRange(echo: negative, from: 4, to: 4)
         let Echo(=finalRead, =finalWrite, =finalBuffer, failures) = rejectRange(echo: emptyRange, from: 0, to: 65)
         ioBuffer.release(buffer: finalBuffer)
-        let _ = closeWriteStream(stream: finalWrite)
+        closeWriteStream(stream: finalWrite)
         produce match ioStream.collect(from: streamSource(stream: finalRead, milliseconds: 1000), chunkSize: 64, maximumBytes: 64) {
           Err(error) => Fail(message: "collect: " + describe(error: error)),
           Ok(echoedBytes) => match verdict(failures: failures, summary: "") {
@@ -979,12 +1004,12 @@ function fileWriteChunks(root: String): Outcome {
     Err(error) => Fail(message: "createWrite: " + error.message),
     Ok(=file) => match fs.writeChunks(file: file, chunks: []) {
       WriteFailed(=afterEmpty, _, error) => {
-        let _ = closeWrite(file: afterEmpty)
+        closeWrite(file: afterEmpty)
         produce Fail(message: "empty writeChunks: " + error.message)
       },
       WriteComplete(=afterEmpty, emptyCount) => match fs.writeChunks(file: afterEmpty, chunks: chunks) {
         WriteFailed(=afterChunks, written, error) => {
-          let _ = closeWrite(file: afterChunks)
+          closeWrite(file: afterChunks)
           produce Fail(message: "writeChunks after " + inspect(written) + ": " + error.message)
         },
         WriteComplete(=afterChunks, written) => match fs.close(file: afterChunks) {
@@ -1247,14 +1272,14 @@ function closeRegistration(reactor: =Reactor, connection: Connection): =Reactor 
   }
 }
 
-function closeListenerAndReactor(reactor: =Reactor, listener: Listener): Int {
+function closeListenerAndReactor(reactor: =Reactor, listener: Listener): void {
   let =afterListener = match net.closeListener(reactor: reactor, listener: listener) {
     RegistrationClosed(=next) => next,
     RegistrationCloseFailed(=next, _) => next,
   }
   return match net.close(reactor: afterListener) {
-    Ok(_) => 0,
-    Err(_) => 1,
+    Ok(_) => void,
+    Err(error) => panic("closeListenerAndReactor: " + error.message),
   }
 }
 
@@ -1348,7 +1373,7 @@ function acceptLoopback(reactor: =Reactor, listener: Listener, client: Connectio
       )
       let =afterClient = closeRegistration(reactor: afterPump, connection: client)
       let =afterServer = closeRegistration(reactor: afterClient, connection: server)
-      let _ = closeListenerAndReactor(reactor: afterServer, listener: listener)
+      closeListenerAndReactor(reactor: afterServer, listener: listener)
       produce match verdict(failures: failures, summary: "") {
         Fail(message) => Fail(message: message),
         Pass(_) => all(outcomes: [
@@ -1468,14 +1493,14 @@ function sendFileToPipe(root: String): Outcome {
       Err(error) => Fail(message: "openRead: " + error.message),
       Ok(=input) => match streams.pipe(unused: 0) {
         Err(error) => {
-          let _ = closeRead(file: input)
+          closeRead(file: input)
           produce Fail(message: "pipe: " + error.message)
         },
         Ok(Pipe(read: =read, write: =write)) => match ioBuffer.create(capacity: 65536) {
           Err(error) => {
-            let _ = closeRead(file: input)
-            let _ = closeReadStream(stream: read)
-            let _ = closeWriteStream(stream: write)
+            closeRead(file: input)
+            closeReadStream(stream: read)
+            closeWriteStream(stream: write)
             produce Fail(message: "create: " + error.message)
           },
           Ok(=buffer) => {
@@ -1506,17 +1531,17 @@ function sendFileToPipe(root: String): Outcome {
               SendFileWouldBlock(=from, =to) => SendRound(from: from, to: to, moved: 0, failure: Some("EOF reported as WouldBlock")),
               SendFileFailed(=from, =to, error) => SendRound(from: from, to: to, moved: 0, failure: Some("EOF sendFile: " + error.message)),
             }
-            let _ = closeRead(file: endInput)
-            let _ = closeWriteStream(stream: endWrite)
+            closeRead(file: endInput)
+            closeWriteStream(stream: endWrite)
             produce match drainToEnd(read: afterRead, buffer: afterBuffer, received: received, reads: reads, capacity: 65536) {
               DrainFailed(=finalRead, =finalBuffer, _, _, message) => {
                 ioBuffer.release(buffer: finalBuffer)
-                let _ = closeReadStream(stream: finalRead)
+                closeReadStream(stream: finalRead)
                 produce Fail(message: message)
               },
               Drained(=finalRead, =finalBuffer, allReceived, _, _) => {
                 ioBuffer.release(buffer: finalBuffer)
-                let _ = closeReadStream(stream: finalRead)
+                closeReadStream(stream: finalRead)
                 produce match verdict(
                   failures: match endFailure {
                     None => failures,
@@ -1618,7 +1643,7 @@ function sendFileBounds(root: String): Outcome {
       Err(error) => Fail(message: "openRead: " + error.message),
       Ok(=input) => match fs.createWrite(path: pathOf(value: target)) {
         Err(error) => {
-          let _ = closeRead(file: input)
+          closeRead(file: input)
           produce Fail(message: "createWrite: " + error.message)
         },
         Ok(=output) => {
@@ -1637,8 +1662,8 @@ function sendFileBounds(root: String): Outcome {
           let =huge = probeSend(probe: negative, offset: None, count: 2147479553, expected: ExpectSendInvalid)
           let =positioned = probeSend(probe: huge, offset: None, count: 20, expected: ExpectSent(count: 20))
           let SendProbe(=finalInput, =finalOutput, failures) = positioned
-          let _ = closeRead(file: finalInput)
-          let _ = closeWriteStream(stream: finalOutput)
+          closeRead(file: finalInput)
+          closeWriteStream(stream: finalOutput)
           produce match verdict(failures: failures, summary: "") {
             Fail(message) => Fail(message: message),
             Pass(_) => sameFile(
@@ -1670,7 +1695,7 @@ function rewrap(released: =ReleasedSource, milliseconds: Int): =ByteSource {
     ReleasedStream(=stream) => streamSource(stream: stream, milliseconds: milliseconds),
     ReleasedTls(=session) => ioStream.sourceFromTls(session: session, timeoutMilliseconds: 1000),
     ReleasedTlsReactor(=reactor) => {
-      let _ = net.close(reactor: reactor)
+      abandonReactor(reactor: reactor)
       produce ioStream.sourceFromBytes(contents: bytes.empty)
     },
     ReleasedBytes(rest) => ioStream.sourceFromBytes(contents: rest),
@@ -1771,13 +1796,13 @@ function copyFilePipeFile(root: String): Outcome {
       Err(error) => Fail(message: "openRead: " + error.message),
       Ok(=input) => match fs.createWrite(path: pathOf(value: target)) {
         Err(error) => {
-          let _ = closeRead(file: input)
+          closeRead(file: input)
           produce Fail(message: "createWrite: " + error.message)
         },
         Ok(=output) => match streams.pipe(unused: 0) {
           Err(error) => {
-            let _ = closeRead(file: input)
-            let _ = closeWrite(file: output)
+            closeRead(file: input)
+            closeWrite(file: output)
             produce Fail(message: "pipe: " + error.message)
           },
           Ok(Pipe(read: =read, write: =write)) => {
@@ -1830,8 +1855,8 @@ function copyBytesToFile(root: String): Outcome {
       maximumBytes: 2097152,
     ) {
       CopyFailed(=from, =to, _, error) => {
-        let _ = ioStream.closeSource(source: from)
-        let _ = ioStream.closeSink(sink: to)
+        abandonSource(source: from)
+        abandonSink(sink: to)
         produce Fail(message: "copy: " + describe(error: error))
       },
       Copied(=from, =to, count) => all(outcomes: [
@@ -1874,7 +1899,7 @@ function foldOutcome(step: =FoldStep<Adler>, expected: Adler, label: String): Ou
       expect(holds: state == expected, label: label + " Adler-32 over " + inspect(count) + " bytes"),
     ]),
     FoldFailed(=from, _, error) => {
-      let _ = ioStream.closeSource(source: from)
+      abandonSource(source: from)
       produce Fail(message: label + ": " + describe(error: error))
     },
   }
@@ -1920,9 +1945,9 @@ function foldSources(root: String): Outcome {
             chunks: cutChunks(data: small, sizes: chunkSizes),
           ) {
             StreamWriteProgress(=afterWrite, count) => {
-              let _ = closeWriteStream(stream: afterWrite)
+              closeWriteStream(stream: afterWrite)
               produce if (count != 50000) {
-                let _ = closeReadStream(stream: read)
+                closeReadStream(stream: read)
                 produce Fail(message: "pipe accepted " + inspect(count) + " of 50000")
               } else {
                 produce foldOutcome(
@@ -1939,13 +1964,13 @@ function foldSources(root: String): Outcome {
               }
             },
             StreamWriteWouldBlock(=afterWrite) => {
-              let _ = closeWriteStream(stream: afterWrite)
-              let _ = closeReadStream(stream: read)
+              closeWriteStream(stream: afterWrite)
+              closeReadStream(stream: read)
               produce Fail(message: "pipe write blocked")
             },
             StreamWriteFailed(=afterWrite, error) => {
-              let _ = closeWriteStream(stream: afterWrite)
-              let _ = closeReadStream(stream: read)
+              closeWriteStream(stream: afterWrite)
+              closeReadStream(stream: read)
               produce Fail(message: "pipe write: " + error.message)
             },
           },
@@ -1967,11 +1992,11 @@ function foldSources(root: String): Outcome {
             expect(holds: consumed == 12288, label: "step error after " + inspect(consumed) + " bytes"),
           ]),
           FoldFailed(=from, _, error) => {
-            let _ = ioStream.closeSource(source: from)
+            abandonSource(source: from)
             produce Fail(message: "unexpected fold error " + describe(error: error))
           },
           Folded(=from, _, _) => {
-            let _ = ioStream.closeSource(source: from)
+            abandonSource(source: from)
             produce Fail(message: "step error did not stop the fold")
           },
         }
@@ -2061,13 +2086,13 @@ function limitsAndErrors(root: String): Outcome {
         }
       },
       CopyFailed(=from, =to, _, error) => {
-        let _ = ioStream.closeSource(source: from)
-        let _ = ioStream.closeSink(sink: to)
+        abandonSource(source: from)
+        abandonSink(sink: to)
         produce Fail(message: "copy limit: " + describe(error: error))
       },
       Copied(=from, =to, _) => {
-        let _ = ioStream.closeSource(source: from)
-        let _ = ioStream.closeSink(sink: to)
+        abandonSource(source: from)
+        abandonSink(sink: to)
         produce Fail(message: "copy ignored maximumBytes")
       },
     },
@@ -2080,18 +2105,18 @@ function limitsAndErrors(root: String): Outcome {
         label: "sinkToBytes rejects overflow",
       ),
       SinkFailed(=after, _, error) => {
-        let _ = ioStream.closeSink(sink: after)
+        abandonSink(sink: after)
         produce Fail(message: "sink overflow: " + describe(error: error))
       },
       SinkWritten(=after) => {
-        let _ = ioStream.closeSink(sink: after)
+        abandonSink(sink: after)
         produce Fail(message: "sinkToBytes accepted overflow")
       },
     },
   }
   let invalidSink = match ioStream.sinkToBytes(maximumBytes: -1) {
     Ok(=sink) => {
-      let _ = ioStream.closeSink(sink: sink)
+      abandonSink(sink: sink)
       produce Fail(message: "sinkToBytes(-1) accepted")
     },
     Err(_) => Pass(summary: "sinkToBytes(-1) rejected"),
@@ -2102,15 +2127,15 @@ function limitsAndErrors(root: String): Outcome {
       label: "readChunk(0) rejected",
     ),
     SourceFailed(=after, _) => {
-      let _ = ioStream.closeSource(source: after)
+      abandonSource(source: after)
       produce Fail(message: "readChunk(0) wrong error")
     },
     SourceChunk(=after, _) => {
-      let _ = ioStream.closeSource(source: after)
+      abandonSource(source: after)
       produce Fail(message: "readChunk(0) accepted")
     },
     SourceEnd(=after) => {
-      let _ = ioStream.closeSource(source: after)
+      abandonSource(source: after)
       produce Fail(message: "readChunk(0) ended")
     },
   }
@@ -2125,19 +2150,19 @@ function limitsAndErrors(root: String): Outcome {
           label: "idle pipe source times out",
         ),
         SourceFailed(=after, error) => {
-          let _ = ioStream.closeSource(source: after)
+          abandonSource(source: after)
           produce Fail(message: "idle pipe: " + describe(error: error))
         },
         SourceChunk(=after, _) => {
-          let _ = ioStream.closeSource(source: after)
+          abandonSource(source: after)
           produce Fail(message: "idle pipe produced data")
         },
         SourceEnd(=after) => {
-          let _ = ioStream.closeSource(source: after)
+          abandonSource(source: after)
           produce Fail(message: "idle pipe ended")
         },
       }
-      let _ = closeWriteStream(stream: write)
+      closeWriteStream(stream: write)
       produce outcome
     },
   }
@@ -2159,7 +2184,9 @@ function zeroed(length: Int): Bytes {
 
 function freshBufferIsZeroed(): Outcome {
   // Dirty the heap first so a non-zeroing allocator would likely reuse it.
-  let _ = patterned(length: 65536)
+  if (patterned(length: 65536) == bytes.empty) {
+    return Fail(message: "no dirty bytes")
+  }
   return match ioBuffer.create(capacity: 4096) {
     Err(error) => Fail(message: "create: " + error.message),
     Ok(=buffer) => match ioBuffer.copyOut(buffer: buffer, length: 4096) {
@@ -2266,13 +2293,13 @@ function losslessCopy(
         }
       },
       CopyFailed(=from, =to, _, error) => {
-        let _ = ioStream.closeSource(source: from)
-        let _ = ioStream.closeSink(sink: to)
+        abandonSource(source: from)
+        abandonSink(sink: to)
         produce Fail(message: label + ": " + describe(error: error))
       },
       Copied(=from, =to, _) => {
-        let _ = ioStream.closeSource(source: from)
-        let _ = ioStream.closeSink(sink: to)
+        abandonSource(source: from)
+        abandonSink(sink: to)
         produce Fail(message: label + ": copy unexpectedly succeeded")
       },
     },
@@ -2293,11 +2320,11 @@ function unreadAndRelease(): Outcome {
       =other => all(outcomes: [rewrapClose(released: other), Fail(message: "unexpected released shape")]),
     },
     SourceEnd(=next) => {
-      let _ = ioStream.closeSource(source: next)
+      abandonSource(source: next)
       produce Fail(message: "unread source ended")
     },
     SourceFailed(=next, error) => {
-      let _ = ioStream.closeSource(source: next)
+      abandonSource(source: next)
       produce Fail(message: describe(error: error))
     },
   }
@@ -2332,15 +2359,15 @@ export function sendOverTls(session: =TlsStream, body: Bytes): Result<Int, Strea
     maximumBytes: 67108864,
   ) {
     Copied(=from, =to, count) => {
-      let _ = ioStream.closeSource(source: from)
+      abandonSource(source: from)
       produce match ioStream.closeSink(sink: to) {
         Ok(_) => Ok(count),
         Err(error) => Err(error),
       }
     },
     CopyFailed(=from, =to, _, error) => {
-      let _ = ioStream.closeSource(source: from)
-      let _ = ioStream.closeSink(sink: to)
+      abandonSource(source: from)
+      abandonSink(sink: to)
       produce Err(error)
     },
   }
@@ -2363,7 +2390,7 @@ export function checksumFromTls(session: =TlsStream): Result<Int, StreamIoError>
       Err(error) => Err(error),
     },
     FoldFailed(=from, _, error) => {
-      let _ = ioStream.closeSource(source: from)
+      abandonSource(source: from)
       produce Err(error)
     },
   }

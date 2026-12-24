@@ -337,15 +337,13 @@ test "unicode normalization" {
   requireAll(checks: normalizationChecks(asciiCopies: 100))
 }
 
-function requireAll(checks: List<Check>): Int {
+function requireAll(checks: List<Check>): void {
   return list.fold(
     over: checks,
-    from: 0,
-    with: (count: Int, check: Check) => if (check.actual == check.expected) {
-      produce increment(of: count)
-    } else {
-      produce panic(check.name + ": " + check.actual + " (expected " + check.expected + ")")
-    },
+    from: void,
+    with: (done: void, check: Check) => check.actual == check.expected
+      ? done
+      : panic(check.name + ": " + check.actual + " (expected " + check.expected + ")"),
   )
 }
 

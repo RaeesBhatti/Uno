@@ -42,7 +42,6 @@ export type =Measured = Measured(builder: =Builder, length: Int)
 
 extern "<stdlib.h>" for posix {
   type "size_t" as AllocationSize(value: Int)
-  type "void *" as StorageResult
   function "malloc" as hostAllocate(capacity: AllocationSize): =Storage
   function "free" as hostRelease(storage: =Storage): void
 }
@@ -54,17 +53,17 @@ extern "<string.h>" for posix {
     destination: *Storage,
     source: *String,
     count: CopySize,
-  ): StorageResult
+  ): void
   function "memmove" as hostMove(
     destination: *Storage,
     source: *Storage,
     count: CopySize,
-  ): StorageResult
+  ): void
   function "memset" as hostFill(
     destination: *Storage,
     value: CInt,
     count: CopySize,
-  ): StorageResult
+  ): void
 }
 
 let largestLength: Int = 9007199254740990
@@ -95,7 +94,7 @@ export function appendByte(
   byte: Int,
 ): =AppendResult {
   if (byte < 0 || byte > 255) {
-    let _ = discard(builder: builder)
+    discard(builder: builder)
     return panic("bounded text byte must be between 0 and 255")
   }
   return match builder {
@@ -200,7 +199,7 @@ export function appendSlice(
 ): =AppendResult {
   let sourceLength = string.utf8ByteLength(of: source)
   if (from < 0 || to < from || to > sourceLength) {
-    let _ = discard(builder: builder)
+    discard(builder: builder)
     return panic("bounded text slice is outside the source string")
   }
   let extra = exactSubtract(

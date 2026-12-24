@@ -14,8 +14,7 @@ export function main(): Int {
   // Int + yields Result (R-ARITH-RESULT)
   if (!match 1 + 2 {
     Ok(n) => n == 3,
-    Err(e) => {
-      e
+    Err(_) => {
       produce false
     },
   }) {

@@ -6,7 +6,6 @@ export function main(): Int {
   let first = dict.insert(dict: {}, key: "same", value: 1)
   let duplicateEntries = list.append(item: Entry(key: "same", value: 2), onto: dict.toList(dict: first))
   let values = dict.from(entries: duplicateEntries)
-  inspect(values)
 
-  return 0
+  return inspect(values) == "" ? 1 : 0
 }

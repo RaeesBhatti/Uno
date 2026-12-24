@@ -61,10 +61,16 @@ function text(stem: String, n: Int): String {
   return stem + "-" + inspect(n)
 }
 
-function expect(name: String, actual: String, wanted: String): Int {
+function check(name: String, actual: String, wanted: String): void {
   if (actual != wanted) {
     panic(name + ": expected " + wanted + ", found " + actual)
   }
+  return void
+}
+
+/// `check` as one counted assertion.
+function expect(name: String, actual: String, wanted: String): Int {
+  check(name: name, actual: actual, wanted: wanted)
   return 1
 }
 
@@ -93,7 +99,7 @@ function nestedFields(): Int {
   let shared = drawing(n: 1)
   let first = describe(of: shared)
   let again = describe(of: shared)
-  expect(name: "nested fields", actual: first, wanted: "p-1p-11s-1c-1[1, 1, 2, 11, 12]")
+  check(name: "nested fields", actual: first, wanted: "p-1p-11s-1c-1[1, 1, 2, 11, 12]")
   return expect(name: "nested fields again", actual: again + shared.caption, wanted: first + "c-1")
 }
 
@@ -114,7 +120,7 @@ function joined(flag: Bool): String {
 function foreignLayouts(): Int {
   let local = Pair(first: text(stem: "a", n: 1), second: text(stem: "b", n: 2))
   let foreign = shapes.pair(first: 9)
-  expect(name: "same type name", actual: local.first + local.second + inspect(foreign.first) + foreign.second, wanted: "a-1b-29s9")
+  check(name: "same type name", actual: local.first + local.second + inspect(foreign.first) + foreign.second, wanted: "a-1b-29s9")
   let panel = shapes.panel(title: "t", width: 5)
   let size: Size = panel.size
   let resized = Size(width: size.height, height: size.width)
@@ -158,7 +164,7 @@ function crateCount<T>(of: Crate<T>): Int {
 function genericFields(): Int {
   let words = Crate(content: text(stem: "w", n: 1), count: 2)
   let numbers: Crate<Int> = Crate(content: 40, count: 3)
-  expect(name: "generic fields", actual: words.content + inspect([numbers.content, crateCount(of: words), crateCount(of: numbers)]), wanted: "w-1[40, 2, 3]")
+  check(name: "generic fields", actual: words.content + inspect([numbers.content, crateCount(of: words), crateCount(of: numbers)]), wanted: "w-1[40, 2, 3]")
   return expect(name: "type variable", actual: hidden(value: text(stem: "h", n: 1), rest: []) + inspect(hidden(value: 4, rest: [5])), wanted: "h-15")
 }
 
@@ -169,8 +175,8 @@ function otherLayouts(): Int {
   let entries: List<Entry<String, String>> = dict.toList(dict: {"k": text(stem: "e", n: 1)})
   let status = match inspectFile(descriptor: 40) { Ok(found) => found, Err(_) => panic("host status failed") }
   let viewed: FileStatus = status
-  expect(name: "value field", actual: holder.value + inspect([holder.count, length.value]), wanted: "v-1[6, 6]")
-  expect(name: "host record", actual: inspect(viewed.regular) + inspect(viewed.size), wanted: "true42")
+  check(name: "value field", actual: holder.value + inspect([holder.count, length.value]), wanted: "v-1[6, 6]")
+  check(name: "host record", actual: inspect(viewed.regular) + inspect(viewed.size), wanted: "true42")
   return expect(name: "literal entry", actual: list.fold(over: entries, from: "", with: (accumulated: String, item: Entry<String, String>) => accumulated + item.key + item.value), wanted: "ke-1")
 }
 
@@ -267,9 +273,9 @@ function chained(n: Int): Result<Int, Bad> {
 }
 
 function deepCalls(): Int {
-  expect(name: "self tail call", actual: inspect(countDown(n: 3000000, total: 0)), wanted: "4500001500000")
-  expect(name: "mutual tail call", actual: inspect(has(even: 3000001)), wanted: "false")
-  expect(name: "closure tail call", actual: inspect(relay(n: 3000000)), wanted: "8")
+  check(name: "self tail call", actual: inspect(countDown(n: 3000000, total: 0)), wanted: "4500001500000")
+  check(name: "mutual tail call", actual: inspect(has(even: 3000001)), wanted: "false")
+  check(name: "closure tail call", actual: inspect(relay(n: 3000000)), wanted: "8")
   return expect(name: "variable tail call", actual: inspect(viaVariable(n: 3000000)), wanted: "9")
 }
 
@@ -277,15 +283,15 @@ function words(): Int {
   let one = plus(left: 0, right: 1)
   let label = text(stem: "l", n: one)
   let mixed = shapes.mixed(a: one, label: label, b: one == 1, c: half(of: 3.0), d: 2, e: 3, f: 4, g: 5, h: -6, tail: label, i: false, j: 1e-3)
-  expect(name: "mixed operands", actual: mixed, wanted: "[1, 2, 3, 4, 5, -6]l-1[true, false][1.5, 0.001]l-1")
-  expect(
+  check(name: "mixed operands", actual: mixed, wanted: "[1, 2, 3, 4, 5, -6]l-1[true, false][1.5, 0.001]l-1")
+  check(
     name: "imported words",
     actual: inspect([shapes.clamp(value: 9, low: 0, high: 5), shapes.clamp(value: -9, low: -4, high: 5)]) + inspect(shapes.has(text: label, atLeast: 4))
       + inspect(shapes.pick(flag: one == 2, left: 1.0, right: 2.25)),
     wanted: "[5, -4]false2.25",
   )
-  expect(name: "region tail", actual: inspect(regionTail(n: 0, limit: 100)), wanted: "30")
-  expect(name: "float loop", actual: inspect(shrink(of: 1024.0, times: 12)), wanted: "0.25")
+  check(name: "region tail", actual: inspect(regionTail(n: 0, limit: 100)), wanted: "30")
+  check(name: "float loop", actual: inspect(shrink(of: 1024.0, times: 12)), wanted: "0.25")
   return expect(name: "extreme", actual: inspect(shapes.clamp(value: -9007199254740991, low: -9007199254740991, high: 0)), wanted: "-9007199254740991")
 }
 
@@ -337,8 +343,8 @@ function cells(): Int {
   let traversed = list.fold(over: grown, from: 0, with: (accumulated: Int, item: String) => plus(left: accumulated, right: string.length(of: item)))
   let extended = list.prepend(item: shared, onto: grown)
   let both = [Some(shared), Some(shared), None]
-  expect(name: "wrapper churn", actual: inspect(churn(n: 1000, seen: [])), wanted: "[\"ok:i-1i-1\", \"err:i-2i-2\", \"nonei-3\"]")
-  expect(name: "lists", actual: inspect(extended) + inspect(traversed) + inspect(list.length(of: listed) == Ok(3)), wanted: "[\"c-1\", \"c-0\", \"c-1\", \"c-2\", \"c-1\", \"c-1\"]15true")
+  check(name: "wrapper churn", actual: inspect(churn(n: 1000, seen: [])), wanted: "[\"ok:i-1i-1\", \"err:i-2i-2\", \"nonei-3\"]")
+  check(name: "lists", actual: inspect(extended) + inspect(traversed) + inspect(list.length(of: listed) == Ok(3)), wanted: "[\"c-1\", \"c-0\", \"c-1\", \"c-2\", \"c-1\", \"c-1\"]15true")
   return expect(name: "shared wrappers", actual: inspect(both) + inspect(grown) + shared, wanted: "[Some(\"c-1\"), Some(\"c-1\"), None][\"c-0\", \"c-1\", \"c-2\", \"c-1\", \"c-1\"]c-1")
 }
 

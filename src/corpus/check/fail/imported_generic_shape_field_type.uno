@@ -1,7 +1,7 @@
 import { type Context, Context } from "file:../pass/imported_generic_shape_model.uno"
 
 function read(input: Context<String>): Int {
-  input.marker
+  if (input.marker != 0) { return input.marker }
   return input.state
 }
 

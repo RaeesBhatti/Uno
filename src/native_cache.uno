@@ -60,8 +60,8 @@ export function open(root: String): Result<RunCache, CacheError> {
     Hasher(program: "/bin/sha256sum", prefix: ["-b"]),
     Hasher(program: "/usr/bin/shasum", prefix: ["-a", "256", "-b"]),
   ])
-  try runTool(program: "mkdir", arguments: ["-p", "--", root + "/entries", root + "/work"], input: RunClosedInput, operation: "create run cache " + root)
-  try runTool(program: "find", arguments: [
+  try runEffect(program: "mkdir", arguments: ["-p", "--", root + "/entries", root + "/work"], input: RunClosedInput, operation: "create run cache " + root)
+  try runEffect(program: "find", arguments: [
     root + "/work", "-mindepth", "1", "-maxdepth", "1", "-name", "run.*",
     "-mmin", staleWorkMinutes, "-exec", "rm", "-rf", "--", "{}", "+",
   ], input: RunClosedInput, operation: "remove stale run directories in " + root + "/work")
@@ -94,7 +94,7 @@ export function removeWorkDirectory(cache: RunCache, directory: String): Result<
   if (util.startsWith(s: directory, prefix: cache.root + "/work/run.") == No) {
     return Err(CacheError(message: "refusing to remove a directory outside the run cache: " + directory))
   }
-  try runTool(program: "rm", arguments: ["-rf", "--", directory], input: RunClosedInput, operation: "remove run directory " + directory)
+  try runEffect(program: "rm", arguments: ["-rf", "--", directory], input: RunClosedInput, operation: "remove run directory " + directory)
   return Ok(void)
 }
 
@@ -137,19 +137,19 @@ export function lookup(cache: RunCache, key: CacheKey): Result<Option<String>, C
   let actual = try hexDigest(line: try runTool(program: cache.hasher.program, arguments: appendAll(values: cache.hasher.prefix, onto: ["--", binary]), input: RunClosedInput, operation: "hash cached binary"))
   if (recorded != actual) {
     io.eprint(message: "warning: run cache entry " + binary + " does not match its recorded SHA-256; removing it and rebuilding")
-    try runTool(program: "rm", arguments: ["-f", "--", binary, digestFile], input: RunClosedInput, operation: "remove corrupt run cache entry")
+    try runEffect(program: "rm", arguments: ["-f", "--", binary, digestFile], input: RunClosedInput, operation: "remove corrupt run cache entry")
     return Ok(None)
   }
   // Refresh the entry's use time for least-recently-used eviction.
-  try runTool(program: "touch", arguments: ["--", binary], input: RunClosedInput, operation: "mark run cache entry used")
+  try runEffect(program: "touch", arguments: ["--", binary], input: RunClosedInput, operation: "mark run cache entry used")
   return Ok(Some(binary))
 }
 
 /// Publish a freshly linked binary under `key` and return its cached path.
 export function store(cache: RunCache, key: CacheKey, binary: String): Result<String, CacheError> {
   let staged = firstLine(text: try runTool(program: "mktemp", arguments: [cache.root + "/entries/staging.XXXXXX"], input: RunClosedInput, operation: "stage run cache entry"))
-  try runTool(program: "cp", arguments: ["--", binary, staged], input: RunClosedInput, operation: "stage run cache binary")
-  try runTool(program: "chmod", arguments: ["755", "--", staged], input: RunClosedInput, operation: "mark run cache binary executable")
+  try runEffect(program: "cp", arguments: ["--", binary, staged], input: RunClosedInput, operation: "stage run cache binary")
+  try runEffect(program: "chmod", arguments: ["755", "--", staged], input: RunClosedInput, operation: "mark run cache binary executable")
   let digest = try hexDigest(line: try runTool(program: cache.hasher.program, arguments: appendAll(values: cache.hasher.prefix, onto: ["--", staged]), input: RunClosedInput, operation: "hash staged binary"))
   let stagedDigest = staged + ".sha256"
   try match hostFs.writeText(file: stagedDigest, contents: digest + "\n") {
@@ -158,8 +158,8 @@ export function store(cache: RunCache, key: CacheKey, binary: String): Result<St
   }
   let target = entryBinary(cache: cache, key: key)
   // Rename is atomic; the digest is checked against the binary on every use.
-  try runTool(program: "mv", arguments: ["-f", "--", stagedDigest, entryDigest(cache: cache, key: key)], input: RunClosedInput, operation: "publish run cache digest")
-  try runTool(program: "mv", arguments: ["-f", "--", staged, target], input: RunClosedInput, operation: "publish run cache binary")
+  try runEffect(program: "mv", arguments: ["-f", "--", stagedDigest, entryDigest(cache: cache, key: key)], input: RunClosedInput, operation: "publish run cache digest")
+  try runEffect(program: "mv", arguments: ["-f", "--", staged, target], input: RunClosedInput, operation: "publish run cache binary")
   try evict(cache: cache)
   return Ok(target)
 }
@@ -192,14 +192,14 @@ function evictBeyond(cache: RunCache, names: List<String>, kept: Int): Result<vo
         let index = cache.root + "/entries/" + context + ".manifest"
         match hostFs.readText(file: index, maximumBytes: 16777216) {
           Ok(text) => if (util.contains(s: text, needle: "\n" + cache.root + "/entries/" + name + "\n") == Yes) {
-            try runTool(program: "rm", arguments: ["-f", "--", index], input: RunClosedInput, operation: "evict source cache manifest")
+            try runEffect(program: "rm", arguments: ["-f", "--", index], input: RunClosedInput, operation: "evict source cache manifest")
           },
           Err(error) => io.eprint(message: "warning: source cache eviction: " + error.message),
         }
-        try runTool(program: "rm", arguments: ["-rf", "--", cache.root + "/entries/" + name], input: RunClosedInput, operation: "evict source cache generation " + name)
+        try runEffect(program: "rm", arguments: ["-rf", "--", cache.root + "/entries/" + name], input: RunClosedInput, operation: "evict source cache generation " + name)
       } else {
         let stem = string.slice(of: name, from: 0, to: match string.length(of: name) - 4 { Ok(value) => value, Err(_) => panic("run cache entry name underflow") })
-        try runTool(program: "rm", arguments: ["-f", "--", cache.root + "/entries/" + name, cache.root + "/entries/" + stem + ".sha256"], input: RunClosedInput, operation: "evict run cache entry " + name)
+        try runEffect(program: "rm", arguments: ["-f", "--", cache.root + "/entries/" + name, cache.root + "/entries/" + stem + ".sha256"], input: RunClosedInput, operation: "evict run cache entry " + name)
       }
       produce evictBeyond(cache: cache, names: rest, kept: kept)
     },
@@ -254,14 +254,16 @@ function normalizeDirectory(text: String, directory: String): String {
 
 function hexDigest(line: String): Result<String, CacheError> {
   let first = firstLine(text: line)
-  if (string.length(of: first) < 64) {
+  try requireHexDigest(line: first)
+  return Ok(string.slice(of: first, from: 0, to: 64))
+}
+
+/// Require `line` to start with 64 hexadecimal digits.
+function requireHexDigest(line: String): Result<void, CacheError> {
+  if (string.length(of: line) < 64 || isHex(text: string.slice(of: line, from: 0, to: 64), at: 0) == No) {
     return Err(CacheError(message: "unexpected SHA-256 tool output: " + inspect(line)))
   }
-  let digest = string.slice(of: first, from: 0, to: 64)
-  if (isHex(text: digest, at: 0) == No) {
-    return Err(CacheError(message: "unexpected SHA-256 tool output: " + inspect(line)))
-  }
-  return Ok(digest)
+  return Ok(void)
 }
 
 function isHex(text: String, at: Int): Pred {
@@ -375,6 +377,15 @@ function appendAll(values: List<String>, onto: List<String>): List<String> {
   }
 }
 
+/// Run one bounded host tool for its effect; what it prints on success is only
+/// progress text.
+function runEffect(program: String, arguments: List<String>, input: RunInput, operation: String): Result<void, CacheError> {
+  return match runTool(program: program, arguments: arguments, input: input, operation: operation) {
+    Err(error) => Err(error),
+    Ok(_) => Ok(void),
+  }
+}
+
 /// Run one bounded host tool and require exit status 0; return its stdout.
 function runTool(program: String, arguments: List<String>, input: RunInput, operation: String): Result<String, CacheError> {
   let command = try match process.command(program: program, arguments: arguments) {
@@ -466,7 +477,7 @@ export function sourceLookup(cache: RunCache, key: SourceKey, directory: String,
       Err(error) => {
         io.eprint(message: "warning: source cache: " + error.message + "; rebuilding")
         try removeWorkDirectory(cache: cache, directory: directory)
-        try runTool(program: "mkdir", arguments: ["-p", "--", directory], input: RunClosedInput, operation: "recreate native work directory after cache miss")
+        try runEffect(program: "mkdir", arguments: ["-p", "--", directory], input: RunClosedInput, operation: "recreate native work directory after cache miss")
         produce Ok(None)
       },
       Ok(value) => Ok(value),
@@ -516,7 +527,7 @@ function readSourceEntry(cache: RunCache, key: SourceKey, index: String, directo
   let headers = try sourceHeaders(tools: key.tools, adapter: bundle + "/" + stem + ".extern.c")
   let headerDigests = try hashFiles(cache: cache, files: headers)
   if (util.endsWith(s: records.inputs, suffix: headerDigests) == No) { return Ok(None) }
-  try runTool(program: "cp", arguments: ["-R", "--", bundle + "/.", directory], input: RunClosedInput, operation: "restore source cache artifacts")
+  try runEffect(program: "cp", arguments: ["-R", "--", bundle + "/.", directory], input: RunClosedInput, operation: "restore source cache artifacts")
   // Validate the copy too: eviction cannot turn a partial copy into a hit.
   let copiedRecords = replaceAll(text: records.artifacts, find: bundle + "/", with: directory + "/")
   let copied = try hashFiles(cache: cache, files: try digestPaths(records: copiedRecords))
@@ -524,7 +535,7 @@ function readSourceEntry(cache: RunCache, key: SourceKey, index: String, directo
   if (!(try presence(file: directory + "/" + stem)) || !(try presence(file: directory + "/uno-native.json"))) {
     return Err(CacheError(message: "source cache binary or native manifest is missing"))
   }
-  try runTool(program: "touch", arguments: ["--", bundle], input: RunClosedInput, operation: "mark source cache entry used")
+  try runEffect(program: "touch", arguments: ["--", bundle], input: RunClosedInput, operation: "mark source cache entry used")
   return Ok(Some(binary))
 }
 
@@ -555,9 +566,9 @@ export function sourceStore(cache: RunCache, key: SourceKey, prepared: PreparedN
   // to the artifact section, whose directory survives this invocation.
   let staging = firstLine(text: try runTool(program: "mktemp", arguments: ["-d", cache.root + "/work/run.XXXXXX"], input: RunClosedInput, operation: "stage source cache artifacts"))
   let bundle = cache.root + "/entries/" + key.digest + ".graph." + string.slice(of: staging, from: match string.length(of: staging) - 6 { Ok(value) => value, Err(_) => panic("short staging name") }, to: string.length(of: staging))
-  try runTool(program: "cp", arguments: ["-Rl", "--", directory + "/.", staging], input: RunClosedInput, operation: "copy source cache artifacts")
+  try runEffect(program: "cp", arguments: ["-Rl", "--", directory + "/.", staging], input: RunClosedInput, operation: "copy source cache artifacts")
   let artifactRecords = replaceAll(text: try hashFiles(cache: cache, files: try treeFiles(directory: staging)), find: staging + "/", with: bundle + "/")
-  try runTool(program: "mv", arguments: ["--", staging, bundle], input: RunClosedInput, operation: "publish source cache artifacts")
+  try runEffect(program: "mv", arguments: ["--", staging, bundle], input: RunClosedInput, operation: "publish source cache artifacts")
   let body = bundle + "\n" + binary + "\n" + sourceRecords + binaryRecords + headerRecords + "--artifacts--\n" + artifactRecords
   let contents = "uno-source-cache-v1 " + (try hashText(cache: cache, contents: body)) + "\n" + body
   let staged = firstLine(text: try runTool(program: "mktemp", arguments: [cache.root + "/work/run.XXXXXX"], input: RunClosedInput, operation: "stage source cache manifest"))
@@ -565,7 +576,7 @@ export function sourceStore(cache: RunCache, key: SourceKey, prepared: PreparedN
     Err(error) => Err(CacheError(message: "write source cache manifest: " + error.message)),
     Ok(_) => Ok(void),
   }
-  try runTool(program: "mv", arguments: ["-f", "--", staged, cache.root + "/entries/" + key.digest + ".manifest"], input: RunClosedInput, operation: "publish source cache manifest")
+  try runEffect(program: "mv", arguments: ["-f", "--", staged, cache.root + "/entries/" + key.digest + ".manifest"], input: RunClosedInput, operation: "publish source cache manifest")
   return evict(cache: cache)
 }
 
@@ -626,7 +637,7 @@ function digestLines(lines: List<String>): Result<List<String>, CacheError> {
       if (string.length(of: line) < 67 || string.slice(of: line, from: 64, to: 66) != " *") {
         produce Err(CacheError(message: "invalid source cache digest record"))
       } else {
-        try hexDigest(line: line)
+        try requireHexDigest(line: line)
         let file = string.slice(of: line, from: 66, to: string.length(of: line))
         try requireDigestPath(file: file)
         produce Ok(list.prepend(item: file, onto: try digestLines(lines: rest)))
@@ -647,12 +658,12 @@ function requireArtifactPaths(files: List<String>, bundle: String): Result<void,
 
 /// Copy verified native artifacts to the explicitly requested output directory.
 export function copyArtifacts(directory: String, outDir: String): Result<void, CacheError> {
-  try runTool(program: "mkdir", arguments: ["-p", "--", outDir], input: RunClosedInput, operation: "create native output directory")
-  try runTool(program: "cp", arguments: ["-R", "--", directory + "/.", outDir], input: RunClosedInput, operation: "copy native output artifacts")
+  try runEffect(program: "mkdir", arguments: ["-p", "--", outDir], input: RunClosedInput, operation: "create native output directory")
+  try runEffect(program: "cp", arguments: ["-R", "--", directory + "/.", outDir], input: RunClosedInput, operation: "copy native output artifacts")
   return Ok(void)
 }
 
 export function copyBinary(binary: String, destination: String): Result<void, CacheError> {
-  try runTool(program: "cp", arguments: ["--", binary, destination], input: RunClosedInput, operation: "restore linked binary")
+  try runEffect(program: "cp", arguments: ["--", binary, destination], input: RunClosedInput, operation: "restore linked binary")
   return Ok(void)
 }

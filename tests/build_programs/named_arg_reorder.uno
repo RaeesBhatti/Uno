@@ -3,8 +3,7 @@ import "uno:list"
 type ReservedField = ReservedField(arguments: Int)
 
 function select(first: Int, second: Int): Int {
-  second
-  return first
+  return second == 0 ? first : second
 }
 
 export function main(): Int {

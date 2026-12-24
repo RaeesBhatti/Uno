@@ -6,6 +6,5 @@ export function main(): Int {
     props: [Prop(name: "x=\"\" onclick", value: "alert(1)")],
     children: [],
   )
-  forged
-  return 0
+  return inspect(forged) == "" ? 1 : 0
 }

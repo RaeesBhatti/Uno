@@ -1,4 +1,5 @@
 // Pipeline / try illustration (no host fs — pure Result chain).
+import { type DecodeError } from "uno:core"
 import "uno:json"
 import "uno:codec"
 import "uno:schema"
@@ -7,7 +8,7 @@ import "uno:result"
 
 type Config = Config(port: Int)
 type ConfigError =
-  | ParseError
+  | ParseError(error: DecodeError)
   | BadShape
 
 let config: Schema<Config> = schema.shape({
@@ -21,8 +22,7 @@ function loadConfig(raw: String): Result<Config, ConfigError> {
       to: (
         e,
       ) => {
-        e
-        produce ParseError
+        produce ParseError(error: e)
       },
     )
   return Ok(configValue)

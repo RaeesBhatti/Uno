@@ -50,6 +50,9 @@ function failure<T>(operation: String, message: String): Result<T, Error> {
 function fromDb<T>(result: Result<T, DatabaseError>): Result<T, Error> {
   return match result | Ok(value) => Ok(value) | Err(error) => failure(operation: error.operation,message: error.message)
 }
+function requireDb<T>(result: Result<T, DatabaseError>): Result<void, Error> {
+  return match fromDb(result: result) | Ok(_) => Ok(void) | Err(error) => Err(error)
+}
 function required(name: String): Result<String, Error> {
   return match env.get(name: name) {
     None => failure(operation: "configuration",message: "required environment variable " + name + " is absent"),
@@ -299,8 +302,8 @@ export async function main(): AsyncResult<Int, Error> {
   }
   let settings = Settings(database: configuration,origin: origin,assetRoot: assetRoot,email: try required(name: "DASHBOARD_ADMIN_EMAIL"),salt: salt,passwordHash: passwordHash,iterations: iterations,sessionSeconds: sessionSeconds)
   // Fail startup on unavailable/mismatched schema, never expose fake dashboard data.
-  let _ = try fromDb(result: await db.overview(configuration: configuration))
-  let _ = try fromDb(result: await db.query(configuration: configuration,operation: "sessions.schema",sql: "SELECT json_build_object('count',COUNT(*)) FROM sessions",parameters: []))
+  try requireDb(result: await db.overview(configuration: configuration))
+  try requireDb(result: await db.query(configuration: configuration,operation: "sessions.schema",sql: "SELECT json_build_object('count',COUNT(*)) FROM sessions",parameters: []))
   let address = try match net.bindAddress(host: "127.0.0.1",port: port) | Err(error) => failure(operation: "configuration",message: inspect(error)) | Ok(value) => Ok(value)
   let capacity = try match net.capacity(maximumRegistrations: try integer(name: "DASHBOARD_CONNECTION_CAPACITY")) | Err(error) => failure(operation: "configuration",message: inspect(error)) | Ok(value) => Ok(value)
   let backlog = try match net.backlog(maximumPending: try integer(name: "DASHBOARD_BACKLOG")) | Err(error) => failure(operation: "configuration",message: inspect(error)) | Ok(value) => Ok(value)

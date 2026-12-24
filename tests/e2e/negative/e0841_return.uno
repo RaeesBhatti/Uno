@@ -1,4 +1,3 @@
-function f(unused: Int): Int {
-  unused
+function f(): Int {
   return "no"
 }

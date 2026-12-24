@@ -9,8 +9,7 @@ async function work(of: Int): AsyncResult<Int, Fail> {
   if (of > 0) {
     return match of * 2 {
       Ok(n) => Ok(n),
-      Err(e) => {
-        e
+      Err(_) => {
         produce Err(ArithFail)
       },
     }

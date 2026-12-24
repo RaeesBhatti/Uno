@@ -22,6 +22,7 @@ import {
   StreamCloseFailed,
   DuplicatedChildWrite,
   DuplicateChildWriteFailed,
+  type CloseStep,
 } from "posix:io/fd"
 import "posix:process"
 import {
@@ -64,6 +65,13 @@ import {
 } from "posix:process"
 
 type ProbeError = | ProbeError
+
+function requireClosed(step: CloseStep): void {
+  return match step {
+    StreamClosed => void,
+    StreamCloseFailed(error) => panic("stream close failed: " + error.message),
+  }
+}
 
 function invalidInputResult<T>(
   result: Result<T, SystemError>,
@@ -218,6 +226,14 @@ function terminateAndReap(processValue: =Process): ExitStatus {
   }
 }
 
+/// Stop a child whose probe already failed; its exit status is not the result.
+function abandon(child: =Process): void {
+  return match terminateAndReap(processValue: child) {
+    Exited(_) => void,
+    Signaled(_) => void,
+  }
+}
+
 function closeInteractiveStreams(
   stdin: =WriteStream,
   stdout: =ReadStream,
@@ -280,12 +296,14 @@ function interactiveProbe(unused: Int): Int {
           stdout: =stdout,
           stderr: =stderr,
         ) = interactive
-        let _ = closeInteractiveStreams(
+        if (closeInteractiveStreams(
           stdin: stdin,
           stdout: stdout,
           stderr: stderr,
-        )
-        let _ = terminateAndReap(processValue: child)
+        ) != 0) {
+          panic("interactive stream close failed")
+        }
+        abandon(child: child)
         produce 11
       },
       InteractiveSpawned(=interactive) => {
@@ -302,21 +320,23 @@ function interactiveProbe(unused: Int): Int {
         )
         produce match written {
           StreamWriteProgress(=nextStdin, count) => if (count != 5) {
-            let _ = closeInteractiveStreams(
+            if (closeInteractiveStreams(
               stdin: nextStdin,
               stdout: stdout,
               stderr: stderr,
-            )
-            let _ = terminateAndReap(processValue: child)
+            ) != 0) {
+              panic("interactive stream close failed")
+            }
+            abandon(child: child)
             produce 12
           } else {
-            let _ = stream.close(stream: nextStdin)
+            requireClosed(step: stream.close(stream: nextStdin))
             let status = reap(processValue: child)
             let =read = stream.read(stream: stdout, maximumBytes: 64)
             produce match read {
               StreamData(=nextStdout, output) => {
-                let _ = stream.close(stream: nextStdout)
-                let _ = stream.close(stream: stderr)
+                requireClosed(step: stream.close(stream: nextStdout))
+                requireClosed(step: stream.close(stream: stderr))
                 produce match status {
                   Exited(0) => if (bytes.toIntList(of: output) == [104, 101, 108, 108, 111]) {
                     produce 0
@@ -327,38 +347,42 @@ function interactiveProbe(unused: Int): Int {
                 }
               },
               StreamEnd(=nextStdout) => {
-                let _ = stream.close(stream: nextStdout)
-                let _ = stream.close(stream: stderr)
+                requireClosed(step: stream.close(stream: nextStdout))
+                requireClosed(step: stream.close(stream: stderr))
                 produce 15
               },
               StreamReadWouldBlock(=nextStdout) => {
-                let _ = stream.close(stream: nextStdout)
-                let _ = stream.close(stream: stderr)
+                requireClosed(step: stream.close(stream: nextStdout))
+                requireClosed(step: stream.close(stream: stderr))
                 produce 16
               },
               StreamReadFailed(=nextStdout, _) => {
-                let _ = stream.close(stream: nextStdout)
-                let _ = stream.close(stream: stderr)
+                requireClosed(step: stream.close(stream: nextStdout))
+                requireClosed(step: stream.close(stream: stderr))
                 produce 17
               },
             }
           },
           StreamWriteWouldBlock(=nextStdin) => {
-            let _ = closeInteractiveStreams(
+            if (closeInteractiveStreams(
               stdin: nextStdin,
               stdout: stdout,
               stderr: stderr,
-            )
-            let _ = terminateAndReap(processValue: child)
+            ) != 0) {
+              panic("interactive stream close failed")
+            }
+            abandon(child: child)
             produce 18
           },
           StreamWriteFailed(=nextStdin, _) => {
-            let _ = closeInteractiveStreams(
+            if (closeInteractiveStreams(
               stdin: nextStdin,
               stdout: stdout,
               stderr: stderr,
-            )
-            let _ = terminateAndReap(processValue: child)
+            ) != 0) {
+              panic("interactive stream close failed")
+            }
+            abandon(child: child)
             produce 19
           },
         }
@@ -389,8 +413,8 @@ function directProbe(unused: Int): Int {
                 let =duplicated = stream.duplicateChildWrite(stream: outputWriter)
                 produce match duplicated {
                   DuplicateChildWriteFailed(=original, _) => {
-                    let _ = stream.closeChildWrite(stream: original)
-                    let _ = stream.close(stream: output)
+                    requireClosed(step: stream.closeChildWrite(stream: original))
+                    requireClosed(step: stream.close(stream: output))
                     produce 36
                   },
                   DuplicatedChildWrite(
@@ -413,13 +437,13 @@ function directProbe(unused: Int): Int {
                     )
                     produce match process.spawn(request: request) {
                       SpawnRejected(_) => {
-                        let _ = stream.close(stream: output)
+                        requireClosed(step: stream.close(stream: output))
                         produce 37
                       },
                       SpawnSucceededWithCleanupErrors(=spawned, _) => {
                         let Spawned(process: =child, id: _) = spawned
-                        let _ = terminateAndReap(processValue: child)
-                        let _ = stream.close(stream: output)
+                        abandon(child: child)
+                        requireClosed(step: stream.close(stream: output))
                         produce 37
                       },
                       SpawnSucceeded(=spawned) => {
@@ -428,7 +452,7 @@ function directProbe(unused: Int): Int {
                         let =read = stream.read(stream: output, maximumBytes: 64)
                         produce match read {
                           StreamData(=next, bytesRead) => {
-                            let _ = stream.close(stream: next)
+                            requireClosed(step: stream.close(stream: next))
                             produce match status {
                               Exited(0) => if (
                                 bytes.toIntList(of: bytesRead)
@@ -444,15 +468,15 @@ function directProbe(unused: Int): Int {
                             }
                           },
                           StreamEnd(=next) => {
-                            let _ = stream.close(stream: next)
+                            requireClosed(step: stream.close(stream: next))
                             produce 40
                           },
                           StreamReadWouldBlock(=next) => {
-                            let _ = stream.close(stream: next)
+                            requireClosed(step: stream.close(stream: next))
                             produce 41
                           },
                           StreamReadFailed(=next, _) => {
-                            let _ = stream.close(stream: next)
+                            requireClosed(step: stream.close(stream: next))
                             produce 42
                           },
                         }
@@ -494,7 +518,7 @@ function controlProbe(unused: Int): Int {
           SpawnRejected(_) => 52,
           SpawnSucceededWithCleanupErrors(=spawned, _) => {
             let Spawned(process: =child, id: _) = spawned
-            let _ = terminateAndReap(processValue: child)
+            abandon(child: child)
             produce 52
           },
           SpawnSucceeded(=spawned) => {
@@ -506,7 +530,7 @@ function controlProbe(unused: Int): Int {
             produce match checked {
               Finished(_) => 53,
               WaitFailed(=next, _) => {
-                let _ = terminateAndReap(processValue: next)
+                abandon(child: next)
                 produce 54
               },
               StillRunning(=next) => match process.signal(
@@ -514,7 +538,7 @@ function controlProbe(unused: Int): Int {
                 signal: ForceTermination,
               ) {
                 ControlFailed(=remaining, _) => {
-                  let _ = reap(processValue: remaining)
+                  abandon(child: remaining)
                   produce 55
                 },
                 ControlAccepted(=terminating) => match reap(processValue: terminating) {
@@ -541,32 +565,32 @@ function streamProbe(unused: Int): Int {
         let =written = stream.write(stream: write, contents: bytes.fromUtf8(of: "x"))
         produce match written {
           StreamWriteWouldBlock(=nextWrite) => {
-            let _ = stream.close(stream: nextWrite)
-            let _ = stream.close(stream: read)
+            requireClosed(step: stream.close(stream: nextWrite))
+            requireClosed(step: stream.close(stream: read))
             produce 62
           },
           StreamWriteFailed(=nextWrite, _) => {
-            let _ = stream.close(stream: nextWrite)
-            let _ = stream.close(stream: read)
+            requireClosed(step: stream.close(stream: nextWrite))
+            requireClosed(step: stream.close(stream: read))
             produce 63
           },
           StreamWriteProgress(=nextWrite, count) => {
-            let _ = stream.close(stream: nextWrite)
+            requireClosed(step: stream.close(stream: nextWrite))
             let =ready = stream.waitReadable(stream: read, timeout: timeout)
             produce match ready {
               ReadStreamWaitTimedOut(=nextRead) => {
-                let _ = stream.close(stream: nextRead)
+                requireClosed(step: stream.close(stream: nextRead))
                 produce 64
               },
               ReadStreamWaitFailed(=nextRead, _) => {
-                let _ = stream.close(stream: nextRead)
+                requireClosed(step: stream.close(stream: nextRead))
                 produce 65
               },
               ReadStreamReady(=nextRead) => {
                 let =step = stream.read(stream: nextRead, maximumBytes: 1)
                 produce match step {
                   StreamData(=finalRead, output) => {
-                    let _ = stream.close(stream: finalRead)
+                    requireClosed(step: stream.close(stream: finalRead))
                     if (count == 1 && bytes.toIntList(of: output) == [120]) {
                       produce 0
                     } else {
@@ -574,15 +598,15 @@ function streamProbe(unused: Int): Int {
                     }
                   },
                   StreamEnd(=finalRead) => {
-                    let _ = stream.close(stream: finalRead)
+                    requireClosed(step: stream.close(stream: finalRead))
                     produce 67
                   },
                   StreamReadWouldBlock(=finalRead) => {
-                    let _ = stream.close(stream: finalRead)
+                    requireClosed(step: stream.close(stream: finalRead))
                     produce 68
                   },
                   StreamReadFailed(=finalRead, _) => {
-                    let _ = stream.close(stream: finalRead)
+                    requireClosed(step: stream.close(stream: finalRead))
                     produce 69
                   },
                 }
@@ -627,44 +651,44 @@ function spawnFailureProbeWithTimeout(timeout: WaitTimeout): Int {
         produce match process.spawn(request: request) {
           SpawnSucceeded(=unexpected) => {
             let Spawned(process: =child, id: _) = unexpected
-            let _ = terminateAndReap(processValue: child)
-            let _ = stream.close(stream: parentRead)
+            abandon(child: child)
+            requireClosed(step: stream.close(stream: parentRead))
             produce 83
           },
           SpawnSucceededWithCleanupErrors(=unexpected, _) => {
             let Spawned(process: =child, id: _) = unexpected
-            let _ = terminateAndReap(processValue: child)
-            let _ = stream.close(stream: parentRead)
+            abandon(child: child)
+            requireClosed(step: stream.close(stream: parentRead))
             produce 83
           },
           SpawnRejected(_) => {
             let =ready = stream.waitReadable(stream: parentRead, timeout: timeout)
             produce match ready {
               ReadStreamWaitTimedOut(=next) => {
-                let _ = stream.close(stream: next)
+                requireClosed(step: stream.close(stream: next))
                 produce 84
               },
               ReadStreamWaitFailed(=next, _) => {
-                let _ = stream.close(stream: next)
+                requireClosed(step: stream.close(stream: next))
                 produce 85
               },
               ReadStreamReady(=next) => {
                 let =step = stream.read(stream: next, maximumBytes: 1)
                 produce match step {
                   StreamEnd(=finalRead) => {
-                    let _ = stream.close(stream: finalRead)
+                    requireClosed(step: stream.close(stream: finalRead))
                     produce 0
                   },
                   StreamData(=finalRead, _) => {
-                    let _ = stream.close(stream: finalRead)
+                    requireClosed(step: stream.close(stream: finalRead))
                     produce 86
                   },
                   StreamReadWouldBlock(=finalRead) => {
-                    let _ = stream.close(stream: finalRead)
+                    requireClosed(step: stream.close(stream: finalRead))
                     produce 87
                   },
                   StreamReadFailed(=finalRead, _) => {
-                    let _ = stream.close(stream: finalRead)
+                    requireClosed(step: stream.close(stream: finalRead))
                     produce 88
                   },
                 }
@@ -965,7 +989,7 @@ function inheritedProbe(unused: Int): Int {
         RunStatusFinished(Exited(0)) => 0,
         RunStatusFinished(_) => 112,
         RunStatusWaitFailed(=remaining, _) => {
-          let _ = reap(processValue: remaining)
+          abandon(child: remaining)
           produce 113
         },
         RunStatusFinishedWithCleanupErrors(_, _) => 194,
@@ -1091,8 +1115,7 @@ function pipelineProbe(unused: Int): Int {
               Err(_) => 125,
               Ok(=between) => match stream.childOutputPipe(unused: 0) {
                 Err(_) => {
-                  let _ = closeChildPipeline(pair: between)
-                  produce 126
+                  produce closeChildPipeline(pair: between) == 0 ? 126 : 127
                 },
                 Ok(=outputPair) => {
                   let ChildPipeline(read: =secondInput, write: =firstOutput) = between
@@ -1116,17 +1139,17 @@ function pipelineProbe(unused: Int): Int {
                   )
                   produce match process.spawn(request: firstRequest) {
                     SpawnRejected(_) => {
-                      let _ = stream.closeChildRead(stream: secondInput)
-                      let _ = stream.close(stream: parentOutput)
-                      let _ = stream.closeChildWrite(stream: secondOutput)
+                      requireClosed(step: stream.closeChildRead(stream: secondInput))
+                      requireClosed(step: stream.close(stream: parentOutput))
+                      requireClosed(step: stream.closeChildWrite(stream: secondOutput))
                       produce 127
                     },
                     SpawnSucceededWithCleanupErrors(=firstSpawned, _) => {
                       let Spawned(process: =first, id: _) = firstSpawned
-                      let _ = terminateAndReap(processValue: first)
-                      let _ = stream.closeChildRead(stream: secondInput)
-                      let _ = stream.close(stream: parentOutput)
-                      let _ = stream.closeChildWrite(stream: secondOutput)
+                      abandon(child: first)
+                      requireClosed(step: stream.closeChildRead(stream: secondInput))
+                      requireClosed(step: stream.close(stream: parentOutput))
+                      requireClosed(step: stream.closeChildWrite(stream: secondOutput))
                       produce 127
                     },
                     SpawnSucceeded(=firstSpawned) => {
@@ -1147,15 +1170,15 @@ function pipelineProbe(unused: Int): Int {
                       )
                       produce match process.spawn(request: secondRequest) {
                         SpawnRejected(_) => {
-                          let _ = terminateAndReap(processValue: first)
-                          let _ = stream.close(stream: parentOutput)
+                          abandon(child: first)
+                          requireClosed(step: stream.close(stream: parentOutput))
                           produce 128
                         },
                         SpawnSucceededWithCleanupErrors(=secondSpawned, _) => {
                           let Spawned(process: =second, id: _) = secondSpawned
-                          let _ = terminateAndReap(processValue: first)
-                          let _ = terminateAndReap(processValue: second)
-                          let _ = stream.close(stream: parentOutput)
+                          abandon(child: first)
+                          abandon(child: second)
+                          requireClosed(step: stream.close(stream: parentOutput))
                           produce 128
                         },
                         SpawnSucceeded(=secondSpawned) => {
@@ -1165,7 +1188,7 @@ function pipelineProbe(unused: Int): Int {
                           let =read = stream.read(stream: parentOutput, maximumBytes: 16)
                           produce match read {
                             StreamData(=next, output) => {
-                              let _ = stream.close(stream: next)
+                              requireClosed(step: stream.close(stream: next))
                               if (
                                 firstStatus == Exited(code: 0)
                                 && secondStatus == Exited(code: 0)
@@ -1177,15 +1200,15 @@ function pipelineProbe(unused: Int): Int {
                               }
                             },
                             StreamEnd(=next) => {
-                              let _ = stream.close(stream: next)
+                              requireClosed(step: stream.close(stream: next))
                               produce 130
                             },
                             StreamReadWouldBlock(=next) => {
-                              let _ = stream.close(stream: next)
+                              requireClosed(step: stream.close(stream: next))
                               produce 131
                             },
                             StreamReadFailed(=next, _) => {
-                              let _ = stream.close(stream: next)
+                              requireClosed(step: stream.close(stream: next))
                               produce 132
                             },
                           }

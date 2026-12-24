@@ -68,12 +68,11 @@ extern "<stdio.h>" for posix {
 }
 
 extern "<string.h>" for posix {
-  type "void *" as HostObservation
   function "memcpy" as copyChars(
     destination: MutableChars,
     source: *String,
     count: HostSize,
-  ): HostObservation
+  ): void
 }
 
 // Declaration-only portability header: every selected operation below remains

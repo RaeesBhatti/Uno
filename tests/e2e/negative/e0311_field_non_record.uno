@@ -1,4 +1,3 @@
-function f(unused: Int): (Int) => Int {
-  unused
+function f(): (Int) => Int {
   return (u) => u.name
 }

@@ -12,7 +12,5 @@ export function main(): Int {
       produce panic("unexpected builder limit")
     },
   }
-  let _ = textBuilder.finish(builder)
-
-  return 1
+  return textBuilder.finish(builder) == "" ? 1 : 2
 }

@@ -9,7 +9,8 @@ import "uno:string" as string
 export function main(): Int {
   requireAscii()
   requireValid()
-  return requireInvalid()
+  requireInvalid()
+  return 0
 }
 
 test "toUtf8 accepts ASCII of every length around a word" {
@@ -24,20 +25,20 @@ test "toUtf8 rejects ill-formed sequences at every offset" {
   requireInvalid()
 }
 
-function requireAscii(): Int {
+function requireAscii(): void {
   return list.fold(
     over: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 63, 64, 65],
-    from: 0,
-    with: (count: Int, length: Int) => {
+    from: void,
+    with: (done: void, length: Int) => {
       let text = ascii(length: length)
       produce bytes.toUtf8(of: bytes.fromUtf8(of: text)) == Some(text)
-        ? count
+        ? done
         : panic("rejected ASCII of length " + inspect(length))
     },
   )
 }
 
-function requireValid(): Int {
+function requireValid(): void {
   // The first and last code point of each width, and those beside surrogates.
   return requireEach(sequences: [
     [0], [127],
@@ -48,7 +49,7 @@ function requireValid(): Int {
   ], valid: true)
 }
 
-function requireInvalid(): Int {
+function requireInvalid(): void {
   return requireEach(sequences: [
     // Stray continuations and bytes that begin no sequence.
     [128], [191], [195, 169, 128], [245, 128, 128, 128], [248, 136, 128, 128, 128], [254], [255],
@@ -65,17 +66,17 @@ function requireInvalid(): Int {
   ], valid: false)
 }
 
-function requireEach(sequences: List<List<Int>>, valid: Bool): Int {
+function requireEach(sequences: List<List<Int>>, valid: Bool): void {
   return list.fold(
     over: sequences,
-    from: 0,
-    with: (count: Int, sequence: List<Int>) => list.fold(
+    from: void,
+    with: (done: void, sequence: List<Int>) => list.fold(
       over: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-      from: count,
-      with: (count: Int, before: Int) => list.fold(
+      from: done,
+      with: (done: void, before: Int) => list.fold(
         over: [0, 1, 7, 8, 17],
-        from: count,
-        with: (count: Int, after: Int) => {
+        from: done,
+        with: (done: void, after: Int) => {
           let input = bytes.concatAll(chunks: [
             bytes.fromUtf8(of: ascii(length: before)),
             bytes.fromIntList(of: sequence),
@@ -86,7 +87,7 @@ function requireEach(sequences: List<List<Int>>, valid: Bool): Int {
             None => None,
           }
           produce output == (valid ? Some(bytes.toIntList(of: input)) : None)
-            ? count
+            ? done
             : panic("wrong answer for " + inspect(sequence) + " after " + inspect(before) + " and before " + inspect(after))
         },
       ),

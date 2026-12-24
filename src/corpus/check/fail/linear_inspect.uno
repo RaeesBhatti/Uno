@@ -7,6 +7,5 @@ function open(seed: Int): =File {
 
 function main(): Int {
   let =file = open(seed: 1)
-  inspect(file)
-  return 0
+  return inspect(file) == "" ? 1 : 0
 }

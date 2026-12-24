@@ -1,7 +1,6 @@
 type Entry = Entry(key: String, value: Int)
 function from(entries: List<Entry>): Int {
-  entries
-  return 0
+  return entries == [] ? 1 : 0
 }
 export function main(): Int {
   let dict = { from: from }

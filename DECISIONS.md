@@ -109,7 +109,8 @@ duplicating them (law 6).
   `file:`. `web:` is refused before emission. Scheme parsing accepts `posix:` for all commands
   so `check`/`lsp` can resolve `lib/std/posix/*.uno`.
 - **`posix:` surface (minimal host API):**
-  - `posix:io` — `print` / `eprint` / `write` / `ewrite` → `Printed` | `Written`
+  - `posix:io` — `print` / `eprint` → `void`; `write` / `ewrite` →
+    `Result<Written, IoError>`
   - `posix:fs` — `readText` / `writeText` / `readBytes` / `writeBytes` / `exists`
     → `Result<…, IoError>` or `Option<Written>`
   - `posix:env` — `args(unused: Int)` / `get(name: String)`
@@ -710,8 +711,8 @@ where noted); R-M2-21…32 arose during detailed planning.
 - **R-M2-45 (`_` is not a definition-site binder):** `(_) => 1`,
   `function f(_: Int)`, and `extern` parameter `_` are E0011 ("expected a
   lowercase name …") — definition sites require real lowercase names.
-  Pattern `_` / `let _ = e` remain the only ignore forms (use sites; see
-  R-RELEVANT).
+  Pattern `_` is the only ignore form (use sites; see R-RELEVANT and
+  R-NO-DISCARD).
 - **R-M2-46 (empty extern block accepted):** `extern "m" { }` parses with
   zero members (same class as R-M2-34's empty named-import list: nothing
   is erased; a later milestone can lint or reject without parser change).
@@ -2850,7 +2851,8 @@ real bugs (dropped errors, ignored match payloads, dead steps).
 - **`let _ = e`** evaluates `e` for side effects / nested structure, but
   **does not count free variables in `e` as Relevant uses**. So `let _ = a`
   does **not** satisfy R-RELEVANT for `a` (no ignore-via-assign workaround).
-  Multiple `let _ = …` in one scope are fine.
+  `e` must itself be discardable: R-NO-DISCARD (2026-12) rejects a value that
+  is neither `void` nor `Never`.
 - **Definition sites cannot use `_` as a binder.** Function parameters, lambda
   parameters, extern parameters, type-constructor fields, and module-level
   names require a real lowercase identifier (extends R-M2-45). `_` is only a
@@ -3624,3 +3626,36 @@ beside its module.
   `uno:internal/list_impl`, whose path `uno prove` trusts for List primitives.
 - **Tests of private modules** live in `internal/tests/` of the library, because
   no module outside it can import what they test.
+
+## R-NO-DISCARD — only `void` and `Never` may be dropped (recorded 2026-12)
+
+An expression evaluated only for its effects must have type `void` or `Never`.
+Dropping any other value is **E0423**: a `Result` nobody looks at is a silent
+failure, and any other ignored value is dead work or a missed outcome.
+
+- **Every place that drops a value is covered:** a block statement (and so each
+  statement of a statement-position `if`), an arm of a statement-position
+  `match` (its bare value and whatever it produces), and `let _ = e` in a block
+  or at module level. `let _` is not an
+  escape hatch, and neither is `let {} = e`, which binds nothing.
+- **Pattern wildcards stay legal.** `Some(_)`, `let Point(x, _) = p` and
+  `[_, ...rest]` ignore part of a value the program is handling.
+- **One diagnostic per mistake.** An unresolved type already has its own error, and
+  a dropped linear value is R-LINEAR's E0419, reported in the `match` arm that
+  drops it. `let _ = x` on an otherwise unused
+  `x` is two mistakes: E0414 and E0423.
+- **Handling an outcome that changes nothing** is written out:
+  `match e { Ok(_) => void, Err(_) => void }`. A one-constructor token is
+  matched by `let`: `let PoolClosed = client.closePool(pool)`.
+- **Fire-and-forget output returns `void`.** `uno:log` and `io.print` /
+  `io.eprint` had nullary tokens (`Logged`, `Printed`) that no caller used; both
+  types are gone. `io.write` / `io.ewrite` still return
+  `Result<Written, IoError>`.
+- **C results.** A POSIX `extern` that declares `void` for a C function which
+  returns a value fails the native build, and so does `Never`. Only `memcpy`, `memmove` and `memset`
+  may be declared `void` although they return a pointer: the C standard defines
+  it as their first argument. Every other result (`close`, `dlclose`,
+  `BIO_free`, …) is declared, so its caller has to handle it.
+- **Cleanup after a failure** keeps the first failure as the reported cause.
+  `SystemError` and the transfer errors append a failed cleanup to their message;
+  elsewhere an explicit `match` shows that the cleanup error is ignored.

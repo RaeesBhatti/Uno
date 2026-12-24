@@ -50,7 +50,10 @@ function replace(directory: String, name: String): Int {
     },
     Ok(loaded) => {
       io.print(message: "READY")
-      let _ = io.readStdin(maximumBytes: 1)
+      match io.readStdin(maximumBytes: 1) {
+        Ok(_) => void,
+        Err(error) => panic("stdin barrier: " + error.message),
+      }
       produce match fs.replaceBeneath(loaded: loaded, contents: bytes.fromUtf8(of: "NEW\\n")) {
         Err(error) => {
           io.eprint(message: "replace: " + error.message)

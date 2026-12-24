@@ -8,10 +8,8 @@ export function node(of: List<Int>): Int {
 }
 
 export function el(tag: String, props: List<String>, children: List<Int>): Int {
-  tag
-  props
   return match list.head(of: children) {
     Some(value) => value,
-    None => panic("utility element requires a child"),
+    None => panic("utility element " + tag + " " + inspect(props) + " requires a child"),
   }
 }

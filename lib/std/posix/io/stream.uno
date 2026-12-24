@@ -791,7 +791,11 @@ export function collect(
       Err(error) => Err(error),
     },
     FoldFailed(=source, _, error) => {
-      let _ = closeSource(source: source)
+      // The fold's own failure is the cause; it stays the reported error.
+      match closeSource(source: source) {
+        Ok(_) => void,
+        Err(_) => void,
+      }
       produce Err(error)
     },
   }
@@ -844,8 +848,11 @@ export function finishBytesSink(sink: =ByteSink): Result<Bytes, StreamIoError> {
   return match sink {
     BytesSink(reversed, _, _) => Ok(bytes.concatAll(chunks: list.reverse(of: reversed))),
     =other => {
-      let _ = closeSink(sink: other)
-      produce Err(IoInvalidArgument(message: "finishBytesSink requires a sink from sinkToBytes"))
+      let requirement = "finishBytesSink requires a sink from sinkToBytes"
+      produce match closeSink(sink: other) {
+        Ok(_) => Err(IoInvalidArgument(message: requirement)),
+        Err(error) => Err(IoInvalidArgument(message: requirement + "; closing the sink failed: " + inspect(error))),
+      }
     },
   }
 }

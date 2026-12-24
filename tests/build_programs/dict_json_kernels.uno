@@ -15,7 +15,8 @@ export function main(): Int {
   requireAll(checks: dictChecks())
   requireAll(checks: parseChecks())
   requireAll(checks: scanLimitChecks())
-  return requireAll(checks: writeChecks())
+  requireAll(checks: writeChecks())
+  return 0
 }
 
 test "dict updates preserve order in every list representation" {
@@ -34,14 +35,16 @@ test "json writing escapes, formats and limits" {
   requireAll(checks: writeChecks())
 }
 
-function requireAll(checks: List<Check>): Int {
-  return list.fold(
-    over: checks,
-    from: 0,
-    with: (count: Int, check: Check) => check.actual == check.expected
-      ? count
-      : panic("expected " + check.expected + ", found " + check.actual),
-  )
+function requireAll(checks: List<Check>): void {
+  return match checks {
+    [] => void,
+    [check, ...rest] => {
+      if (check.actual != check.expected) {
+        panic("expected " + check.expected + ", found " + check.actual)
+      }
+      produce requireAll(checks: rest)
+    },
+  }
 }
 
 function dictChecks(): List<Check> {

@@ -16,18 +16,19 @@ extern "rt:compiler/module_check" {
 type Token = Token(identity: Identity, text: String)
 
 function createToken(): Token {
-  tick(label: 40)
+  if (tick(label: 40) < 0) {
+    return panic("module initializer probe failed")
+  }
   return Token(identity: identity.fresh(), text: "shared process root")
 }
 
 let token = createToken()
 
 function read(job: Int): Int {
-  job
   let Token(first, text) = token
   let Token(second, sameText) = token
   return match identity.compare(left: first, right: second) {
-    SameIdentity => if (text == "shared process root" && sameText == text) { produce 1 } else { produce 0 },
+    SameIdentity => if (text == "shared process root" && sameText == text && job > 0) { produce 1 } else { produce 0 },
     DifferentIdentity => 0,
   }
 }

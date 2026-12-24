@@ -819,7 +819,7 @@ function pooledAnswersFrom(
 ): List<Answer> {
   return match requests {
     [] => {
-      let _ = client.closePool(pool: pool)
+      let PoolClosed = client.closePool(pool: pool)
       produce answers
     },
     [PoolRequest(method, body), ...rest] => {

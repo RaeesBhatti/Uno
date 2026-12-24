@@ -11,8 +11,7 @@ function close(handle: =Handle): Int {
 }
 
 function ignore<T>(make: (fd: Int) => T): Int {
-  make
-  return 0
+  return inspect(make) == "" ? 1 : 0
 }
 
 export function main(): Int {

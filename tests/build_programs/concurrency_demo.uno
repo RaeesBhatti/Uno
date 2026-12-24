@@ -3,6 +3,7 @@ import {
   type =ChannelPair, type =Receiver, type =ReceiveStep, type =Sender, type =SendStep, type ReceiveTicket, type SendTicket,
 } from "posix:channel"
 import "posix:clock" as clock
+import { Slept } from "posix:clock"
 import "posix:net/http" as httpServer
 import { type =Server, HttpRequest } from "posix:net/http"
 import "posix:io" as io
@@ -510,14 +511,17 @@ function droppedTicketsClose(): Check {
   return [afterSender, queued, afterReceiver, afterQueue] == ["closed", "sent", "closed", "closed"] ? Passed : Failed
 }
 
+/// A ticket nobody claims: only its rendering outlives it.
+function dropped(ticket: String): void {
+  return ticket == "" ? panic("ticket has no rendering") : void
+}
+
 function dropSender(sender: =Sender<String>): void {
-  channel.detachSender(sender: sender)
-  return void
+  return dropped(ticket: inspect(channel.detachSender(sender: sender)))
 }
 
 function dropReceiver(receiver: =Receiver<String>): void {
-  channel.detachReceiver(receiver: receiver)
-  return void
+  return dropped(ticket: inspect(channel.detachReceiver(receiver: receiver)))
 }
 
 function passTicket(sender: =Sender<SendTicket<String>>, ticketFor: =Sender<String>): void {
@@ -745,7 +749,7 @@ function waitFor(milliseconds: Int): WaitTimeout {
 }
 
 function pause(milliseconds: Int): void {
-  expect(result: clock.sleepMilliseconds(milliseconds: milliseconds))
+  let Slept = expect(result: clock.sleepMilliseconds(milliseconds: milliseconds))
   return void
 }
 

@@ -22,8 +22,7 @@ export function main(): Int {
 
       if (!match url.pathname(url: u) {
         Ok(s) => s == "/a/b",
-        Err(e) => {
-          e
+        Err(_) => {
           produce false
         },
       }) {
@@ -36,8 +35,7 @@ export function main(): Int {
 
       if (!match url.hostString(url: u) {
         Ok(s) => s == "example.com",
-        Err(e) => {
-          e
+        Err(_) => {
           produce false
         },
       }) {
@@ -45,7 +43,7 @@ export function main(): Int {
       }
 
       match u.port {
-        Some(8080) => true,
+        Some(8080) => void,
         _ => panic("expected port 8080"),
       }
       match url.serialize(url: u, fragment: IncludeFragment) {
@@ -53,7 +51,7 @@ export function main(): Int {
         Ok(s) => if (!(s == "https://example.com:8080/a/b?x=1#h")) {
           produce panic("assertion failed")
         } else {
-          produce true
+          produce void
         },
       }
       match url.serialize(url: u, fragment: ExcludeFragment) {
@@ -61,11 +59,11 @@ export function main(): Int {
         Ok(noFrag) => if (!(noFrag == "https://example.com:8080/a/b?x=1")) {
           produce panic("assertion failed")
         } else {
-          produce true
+          produce void
         },
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -74,7 +72,7 @@ export function main(): Int {
     Err(e) => panic("default port parse failed: " + inspect(e)),
     Ok(u) => {
       match u.port {
-        None => true,
+        None => void,
         Some(v) => panic("default https port must be omitted from record: " + inspect(v)),
       }
       match url.serialize(url: u, fragment: ExcludeFragment) {
@@ -82,11 +80,11 @@ export function main(): Int {
         Ok(s) => if (!(s == "https://example.com/x")) {
           produce panic("assertion failed")
         } else {
-          produce true
+          produce void
         },
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -95,7 +93,7 @@ export function main(): Int {
     Err(e) => panic("default http port parse failed: " + inspect(e)),
     Ok(u) => {
       match u.port {
-        None => true,
+        None => void,
         Some(v) => panic("default http port must be omitted from record: " + inspect(v)),
       }
       match url.serialize(url: u, fragment: ExcludeFragment) {
@@ -103,11 +101,11 @@ export function main(): Int {
         Ok(s) => if (!(s == "http://example.com/y")) {
           produce panic("assertion failed")
         } else {
-          produce true
+          produce void
         },
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -128,10 +126,10 @@ export function main(): Int {
         Ok(s) => if (!(s == "https://user:pass@example.com/secret")) {
           produce panic("assertion failed")
         } else {
-          produce true
+          produce void
         },
       }
-      produce 0
+      produce void
     },
   }
 
@@ -140,14 +138,13 @@ export function main(): Int {
     Err(e) => panic("path normalize parse failed: " + inspect(e)),
     Ok(u) => if (!match url.pathname(url: u) {
       Ok(s) => s == "/a/c/d",
-      Err(e) => {
-        e
+      Err(_) => {
         produce false
       },
     }) {
       produce panic("assertion failed")
     } else {
-      produce true
+      produce void
     },
   }
 
@@ -156,14 +153,13 @@ export function main(): Int {
     Err(e) => panic("%2e%2e path parse failed: " + inspect(e)),
     Ok(u) => if (!match url.pathname(url: u) {
       Ok(s) => s == "/a/c",
-      Err(e) => {
-        e
+      Err(_) => {
         produce false
       },
     }) {
       produce panic("assertion failed")
     } else {
-      produce true
+      produce void
     },
   }
 
@@ -175,8 +171,7 @@ export function main(): Int {
       Ok(u) => {
         if (!match url.pathname(url: u) {
           Ok(s) => s == "/other",
-          Err(e) => {
-            e
+          Err(_) => {
             produce false
           },
         }) {
@@ -189,15 +184,14 @@ export function main(): Int {
 
         if (!match url.hostString(url: u) {
           Ok(s) => s == "example.com",
-          Err(e) => {
-            e
+          Err(_) => {
             produce false
           },
         }) {
           panic("assertion failed")
         }
 
-        produce 0
+        produce void
       },
     },
   }
@@ -207,14 +201,13 @@ export function main(): Int {
     Err(e) => panic("ipv4 parse failed: " + inspect(e)),
     Ok(u) => if (!match url.hostString(url: u) {
       Ok(s) => s == "127.0.0.1",
-      Err(e) => {
-        e
+      Err(_) => {
         produce false
       },
     }) {
       produce panic("assertion failed")
     } else {
-      produce true
+      produce void
     },
   }
 
@@ -223,14 +216,13 @@ export function main(): Int {
     Err(e) => panic("ipv6 parse failed: " + inspect(e)),
     Ok(u) => if (!match url.hostString(url: u) {
       Ok(s) => s == "[::1]",
-      Err(e) => {
-        e
+      Err(_) => {
         produce false
       },
     }) {
       produce panic("assertion failed")
     } else {
-      produce true
+      produce void
     },
   }
 
@@ -239,32 +231,29 @@ export function main(): Int {
     Err(e) => panic("percent path parse failed: " + inspect(e)),
     Ok(u) => if (!match url.pathname(url: u) {
       Ok(s) => s == "/a%20b",
-      Err(e) => {
-        e
+      Err(_) => {
         produce false
       },
     }) {
       produce panic("assertion failed")
     } else {
-      produce true
+      produce void
     },
   }
 
   // Failure: empty host for https
   match url.parseAbsolute(input: "https://#frag") {
     Ok(v) => panic("expected host-missing failure: " + inspect(v)),
-    Err(e) => {
-      e
-      produce true
+    Err(_) => {
+      produce void
     },
   }
 
   // Failure: bad port
   match url.parseAbsolute(input: "http://ex.com:99999/") {
     Ok(v) => panic("expected port-out-of-range: " + inspect(v)),
-    Err(e) => {
-      e
-      produce true
+    Err(_) => {
+      produce void
     },
   }
 
@@ -280,7 +269,7 @@ export function main(): Int {
         panic("assertion failed")
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -296,7 +285,7 @@ export function main(): Int {
         panic("assertion failed")
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -304,7 +293,7 @@ export function main(): Int {
   match url.parseRequestTarget(target: "//evil.com/") {
     Ok(v) => panic("expected // origin-form rejection: " + inspect(v)),
     Err(e) => match e {
-      UrlInvalidRequestTarget => true,
+      UrlInvalidRequestTarget => void,
       _ => panic("expected UrlInvalidRequestTarget for //evil.com/"),
     },
   }
@@ -313,7 +302,7 @@ export function main(): Int {
   match url.parseRequestTarget(target: "/\\evil") {
     Ok(v) => panic("expected /\\ origin-form rejection: " + inspect(v)),
     Err(e) => match e {
-      UrlInvalidRequestTarget => true,
+      UrlInvalidRequestTarget => void,
       _ => panic("expected UrlInvalidRequestTarget for /\\evil"),
     },
   }
@@ -321,9 +310,8 @@ export function main(): Int {
   // Empty target is not origin-form (no leading /) and is not a valid absolute URL
   match url.parseRequestTarget(target: "") {
     Ok(v) => panic("expected empty request-target rejection: " + inspect(v)),
-    Err(e) => {
-      e
-      produce true
+    Err(_) => {
+      produce void
     },
   }
 
@@ -331,7 +319,7 @@ export function main(): Int {
   match url.parseRequestTarget(target: "//evil.com/?q=1") {
     Ok(v) => panic("expected //…?query origin-form rejection: " + inspect(v)),
     Err(e) => match e {
-      UrlInvalidRequestTarget => true,
+      UrlInvalidRequestTarget => void,
       _ => panic("expected UrlInvalidRequestTarget for //evil.com/?q=1"),
     },
   }
@@ -348,7 +336,7 @@ export function main(): Int {
         panic("assertion failed")
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -364,7 +352,7 @@ export function main(): Int {
         panic("assertion failed")
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -380,7 +368,7 @@ export function main(): Int {
         panic("assertion failed")
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -388,7 +376,7 @@ export function main(): Int {
   match url.parseAbsolute(input: "https://#frag") {
     Ok(v) => panic("expected host-missing failure (variant): " + inspect(v)),
     Err(e) => match e {
-      UrlHostMissing => true,
+      UrlHostMissing => void,
       _ => panic("expected UrlHostMissing"),
     },
   }
@@ -397,7 +385,7 @@ export function main(): Int {
   match url.parseAbsolute(input: "http://ex.com:99999/") {
     Ok(v) => panic("expected port-out-of-range (variant): " + inspect(v)),
     Err(e) => match e {
-      UrlPortOutOfRange => true,
+      UrlPortOutOfRange => void,
       _ => panic("expected UrlPortOutOfRange"),
     },
   }

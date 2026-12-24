@@ -12,8 +12,7 @@ export function main(): Int {
     Err(_) => 1,
     Ok(=full) => match boundedText.appendByte(builder: full, byte: 100) {
       Ok(=builder) => {
-        let _ = boundedText.finish(builder: builder)
-        produce 1
+        produce boundedText.finish(builder: builder) == "" ? 1 : 2
       },
       Err(_) => 42,
     },

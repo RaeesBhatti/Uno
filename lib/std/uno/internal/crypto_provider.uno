@@ -60,17 +60,16 @@ extern "<stdlib.h>" for posix {
 
 extern "<string.h>" for posix {
   type "int" as FillByte(value: Int)
-  type "void *" as StorageObservation
   function "memcpy" as copyBytes(
     destination: *Storage,
     source: *Bytes,
     count: HostSize,
-  ): StorageObservation
+  ): void
   function "memset" as fillBytes(
     destination: *Storage,
     value: FillByte,
     count: HostSize,
-  ): StorageObservation
+  ): void
 }
 
 // OpenSSL's public opaque tags are sufficient to state its exact pointer ABI;
@@ -452,12 +451,12 @@ extern "<string.h>" for posix {
     destination: *KeyBlock,
     source: *Bytes,
     count: HostSize,
-  ): StorageObservation
+  ): void
   function "memset" as fillKeyBlock(
     destination: *KeyBlock,
     value: FillByte,
     count: HostSize,
-  ): StorageObservation
+  ): void
 }
 
 type =OwnedBuffer = OwnedBuffer(

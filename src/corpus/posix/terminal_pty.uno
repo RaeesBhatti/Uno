@@ -37,6 +37,7 @@ import {
   ReadStreamWaitFailed,
   StreamClosed,
   StreamCloseFailed,
+  type CloseStep,
 } from "posix:io/fd"
 import "posix:terminal" as terminal
 import { type SystemError } from "posix:system"
@@ -52,6 +53,13 @@ import {
   TerminalSpawnRejected,
   TerminalSpawnCleanupFailed,
 } from "posix:terminal"
+
+function requireClosed(step: CloseStep): void {
+  return match step {
+    StreamClosed => void,
+    StreamCloseFailed(error) => panic("stream close failed: " + error.message),
+  }
+}
 
 export function main(): Int {
   let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => panic("fixture requires TMPDIR") }
@@ -136,7 +144,7 @@ function sendInput(
   let =step = stream.write(stream: input, contents: bytes.fromUtf8(of: "hello\n"))
   return match step {
     StreamWriteProgress(=nextInput, count) => if (count == 6) {
-      let _ = stream.close(stream: nextInput)
+      requireClosed(step: stream.close(stream: nextInput))
       produce collectOutput(
         child: child,
         output: output,

@@ -3,8 +3,7 @@ import { type Identity, SameIdentity, DifferentIdentity } from "uno:identity"
 
 function create(seed: Identity): (unused: Int) => Identity {
   return (unused: Int) => {
-    unused
-    produce seed
+    produce unused == 0 ? seed : identity.fresh()
   }
 }
 

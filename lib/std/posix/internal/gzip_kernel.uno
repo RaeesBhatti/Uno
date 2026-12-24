@@ -131,8 +131,9 @@ extern "<stdlib.h>" for posix {
 }
 extern "<string.h>" for posix {
   function "memcpy" as copy(destination: *Storage, source: *Bytes, count: HostSize): Pointer
-  function "memcpy" as copyStorage(destination: *Storage, source: *Storage, count: HostSize): Pointer
-  function "memset" as fill(destination: *Storage, value: CInt, count: HostSize): Pointer
+  function "memcpy" as copyStorage(destination: *Storage, source: *Storage, count: HostSize): void
+  function "memset" as fill(destination: *Storage, value: CInt, count: HostSize): void
+  function "memset" as filledPointer(destination: *Storage, value: CInt, count: HostSize): Pointer
 }
 
 type Symbols = Symbols(version: Symbol, init: Symbol, bound: Symbol, deflate: Symbol, end: Symbol)
@@ -202,11 +203,20 @@ function exactSub(left: Int, right: Int, message: String): Int {
   }
 }
 
+/// `dlerror` forgets the failure it reports, so one read leaves only the next
+/// loader call's own failure pending.
+function clearLoaderError(): void {
+  return match loaderError() == noLoaderError {
+    true => void,
+    false => void,
+  }
+}
+
 function openWithPrefix(candidates: List<String>, prefix: String): Result<Library, KernelError> {
   return match candidates {
     [] => Err(KernelError(message: prefix + ": system zlib is unavailable")),
     [candidate, ...rest] => {
-      loaderError()
+      clearLoaderError()
       let mode = match loadImmediately.value + keepLocal.value {
         Ok(value) => CInt(value: value),
         Err(_) => panic("gzip loader flags overflow"),
@@ -236,7 +246,7 @@ function open(candidates: List<String>): Result<Library, KernelError> {
 }
 
 function symbolWithPrefix(library: Library, name: String, prefix: String): Result<Symbol, KernelError> {
-  loaderError()
+  clearLoaderError()
   let found = findSymbol(library: library, name: *name)
   let error = loaderError()
   return if (found != noSymbol && error == noLoaderError) {
@@ -409,7 +419,8 @@ function failDecompressor(decompressor: =Decompressor, primary: KernelError): Ke
 /// Produce one complete gzip member. Reject input above 64 MiB before loading
 /// zlib or allocating host buffers. Output capacity is selected by deflateBound.
 export function compress(bytes: Bytes, level: Int): Result<Bytes, KernelError> {
-  let length = try inputLength(value: byteModule.length(of: bytes))
+  let length = byteModule.length(of: bytes)
+  try requireInputLength(value: length)
   let result = match open(candidates: libraryCandidates) {
     Err(error) => Err(error),
     Ok(library) => {
@@ -460,7 +471,7 @@ export function compress(bytes: Bytes, level: Int): Result<Bytes, KernelError> {
                     let Buffer(=inputStorage, =inputReservation, inputCapacity) = input
                     let Buffer(=outputStorage, =outputReservation, outputCapacity) = output
                     let inputPointer = copy(destination: *inputStorage, source: *bytes, count: HostSize(value: length))
-                    let outputPointer = fill(destination: *outputStorage, value: CInt(value: 0), count: HostSize(value: 1))
+                    let outputPointer = filledPointer(destination: *outputStorage, value: CInt(value: 0), count: HostSize(value: 1))
                     setInput(of: *stream, to: inputPointer)
                     setInputLength(of: *stream, to: CUInt(value: length))
                     setOutput(of: *stream, to: outputPointer)
@@ -607,7 +618,7 @@ function drainDeflatePush(
   let Compressor(library, =stream, =deflateFn, =endFn, =scratch) = compressor
   let Buffer(=scratchStorage, =scratchReservation, scratchCapacity) = scratch
   let availBefore = remainingInput(of: *stream).value
-  let outputPointer = fill(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
+  let outputPointer = filledPointer(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
   setOutput(of: *stream, to: outputPointer)
   setOutputLength(of: *stream, to: CUInt(value: scratchCapacity))
   let status = callDeflate(fn: *deflateFn, stream: *stream, flush: CInt(value: flush)).value
@@ -652,8 +663,8 @@ function drainDeflatePush(
       Err(error) => Err(error),
       Ok(=destination) => {
         let Buffer(=destStorage, =destReservation, _) = destination
-        let _ = copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
-        let _ = fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
+        copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
+        fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
         produce Ok(byteModule.adoptStorage(storage: destStorage, initializedBytes: produced, reservation: destReservation))
       },
     }
@@ -807,7 +818,7 @@ function drainDeflateFinish(
   let Buffer(=scratchStorage, =scratchReservation, scratchCapacity) = scratch
   setInput(of: *stream, to: noPointer)
   setInputLength(of: *stream, to: CUInt(value: 0))
-  let outputPointer = fill(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
+  let outputPointer = filledPointer(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
   setOutput(of: *stream, to: outputPointer)
   setOutputLength(of: *stream, to: CUInt(value: scratchCapacity))
   let status = callDeflate(fn: *deflateFn, stream: *stream, flush: CInt(value: zFinish)).value
@@ -833,8 +844,8 @@ function drainDeflateFinish(
       Err(error) => Err(error),
       Ok(=destination) => {
         let Buffer(=destStorage, =destReservation, _) = destination
-        let _ = copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
-        let _ = fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
+        copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
+        fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
         produce Ok(byteModule.adoptStorage(storage: destStorage, initializedBytes: produced, reservation: destReservation))
       },
     }
@@ -891,7 +902,7 @@ export function abortCompress(compressor: =Compressor): void {
 
 /// One-shot compression for any supported zlib windowBits format.
 export function compressWithFormat(bytes: Bytes, level: Int, windowBits: Int): Result<Bytes, KernelError> {
-  let _ = try inputLength(value: byteModule.length(of: bytes))
+  try requireInputLength(value: byteModule.length(of: bytes))
   return match startCompress(level: level, windowBits: windowBits) {
     Err(error) => Err(error),
     Ok(=compressor) => match pushCompress(compressor: compressor, chunk: bytes) {
@@ -1036,7 +1047,7 @@ function drainInflatePush(
   } else {
     produce exactAdd(left: remainingBudget, right: 1, message: "gzip decompress step capacity overflow")
   }
-  let outputPointer = fill(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
+  let outputPointer = filledPointer(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
   setOutput(of: *stream, to: outputPointer)
   setOutputLength(of: *stream, to: CUInt(value: stepCapacity))
   let status = callInflate(fn: *inflateFn, stream: *stream, flush: CInt(value: zNoFlush)).value
@@ -1117,8 +1128,8 @@ function drainInflatePush(
       Err(error) => Err(error),
       Ok(=destination) => {
         let Buffer(=destStorage, =destReservation, _) = destination
-        let _ = copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
-        let _ = fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
+        copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
+        fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
         produce Ok(byteModule.adoptStorage(storage: destStorage, initializedBytes: produced, reservation: destReservation))
       },
     }
@@ -1380,7 +1391,7 @@ function drainInflateFinish(
   }
   setInput(of: *stream, to: noPointer)
   setInputLength(of: *stream, to: CUInt(value: 0))
-  let outputPointer = fill(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
+  let outputPointer = filledPointer(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
   setOutput(of: *stream, to: outputPointer)
   setOutputLength(of: *stream, to: CUInt(value: stepCapacity))
   let status = callInflate(fn: *inflateFn, stream: *stream, flush: CInt(value: zFinish)).value
@@ -1430,8 +1441,8 @@ function drainInflateFinish(
       Err(error) => Err(error),
       Ok(=destination) => {
         let Buffer(=destStorage, =destReservation, _) = destination
-        let _ = copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
-        let _ = fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
+        copyStorage(destination: *destStorage, source: *scratchStorage, count: HostSize(value: produced))
+        fill(destination: *destStorage atBytes produced, value: CInt(value: 0), count: HostSize(value: 1))
         produce Ok(byteModule.adoptStorage(storage: destStorage, initializedBytes: produced, reservation: destReservation))
       },
     }
@@ -1525,9 +1536,9 @@ export function decompressWithFormat(
 
 // Shared by the production boundary and the native negative-space test, so
 // over-limit rejection can be exercised without materializing a huge input.
-export function inputLength(value: Int): Result<Int, KernelError> {
+function requireInputLength(value: Int): Result<void, KernelError> {
   if (value < 0 || value > maximumInputBytes) {
     return Err(KernelError(message: "gzip.compress: input must fit within 64 MiB"))
   }
-  return Ok(value)
+  return Ok(void)
 }

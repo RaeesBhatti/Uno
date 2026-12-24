@@ -7,7 +7,15 @@ import {
   RegistrationClosed,
   RegistrationCloseFailed,
   ReactorClosed,
+  type =Reactor,
 } from "posix:net"
+
+function closeReactor(reactor: =Reactor): void {
+  return match net.close(reactor: reactor) {
+    Ok(_) => void,
+    Err(error) => panic("reactor close failed: " + error.message),
+  }
+}
 
 function once(): Int {
   let capacity = match net.capacity(maximumRegistrations: 4) {
@@ -32,7 +40,7 @@ function once(): Int {
     backlog: backlog,
   ) {
     ListenFailed(=next, _) => {
-      let _ = net.close(reactor: next)
+      closeReactor(reactor: next)
       return 5
     },
     Listening(=next, listener) => match net.closeListener(
@@ -41,7 +49,7 @@ function once(): Int {
     ) {
       RegistrationClosed(=closed) => closed,
       RegistrationCloseFailed(=closed, _) => {
-        let _ = net.close(reactor: closed)
+        closeReactor(reactor: closed)
         return 6
       },
     },

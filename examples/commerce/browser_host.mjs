@@ -3,7 +3,7 @@
 // layout measurement and transitions. Every decision (what to render, which
 // URL to produce, how the cart changes) is made by `client.uno`; this file
 // only delivers events as strings and applies the requested effects.
-import { Some, None } from "#uno-runtime";
+import { Some, None, isErr } from "#uno-runtime";
 
 let model = null;
 let dispatch = null;
@@ -316,6 +316,15 @@ export function blurActive() {
 }
 
 /** Report a host-visible failure without throwing into Uno. */
+/** Let `task` finish on its own and hand an `Err` to `failed`. */
+export function background(task, failed) {
+  task.then((result) => {
+    if (isErr(result)) failed(result.value);
+  }).catch((error) => {
+    console.error("[commerce] background task rejected", error);
+  });
+}
+
 export function report(message) {
   console.error(message);
 }

@@ -29,12 +29,11 @@ extern "<stdlib.h>" for posix {
 extern "<string.h>" for posix {
   type "int" as CInt(value: Int)
   type "size_t" as FillSize(value: Int)
-  type "void *" as StorageObservation
   function "memset" as hostFill(
     destination: *Storage,
     value: CInt,
     count: FillSize,
-  ): StorageObservation
+  ): void
 }
 
 extern "rt:compiler/bytes" {

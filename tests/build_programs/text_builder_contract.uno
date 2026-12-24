@@ -39,7 +39,7 @@ export function main(): Int {
     to: 4,
   ) {
     Appended(=unexpected) => {
-      let _ = textBuilder.finish(builder: unexpected)
+      textBuilder.discard(builder: unexpected)
       produce false
     },
     LimitExceeded(=atLimit) => match textBuilder.appendSlice(

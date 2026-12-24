@@ -18,9 +18,6 @@ import {
   type HostSize,
 } from "posix:ffi/memory"
 
-/// Proof that a line was written to a stream.
-export type Printed = | Printed
-
 /// Proof that bytes were written (no trailing newline required).
 export type Written = | Written
 
@@ -46,12 +43,11 @@ extern "<stdlib.h>" for posix {
 
 extern "<string.h>" for posix {
   type "int" as FillByte(value: Int)
-  type "void *" as StorageObservation
   function "memset" as hostFill(
     destination: *Storage,
     value: FillByte,
     length: HostSize,
-  ): StorageObservation
+  ): void
 }
 
 extern "<stdio.h>" for posix {
@@ -88,23 +84,23 @@ extern "<errno.h>" for posix {
 }
 
 /// Write `message` plus a newline to stdout.
-export function print(message: String): Printed {
+export function print(message: String): void {
   return match writeAll(
     descriptor: stdoutDescriptor,
     contents: bytes.fromUtf8(of: message + "\n"),
   ) {
-    Ok(_) => Printed,
+    Ok(_) => void,
     Err(error) => panic("io.print: " + error.message),
   }
 }
 
 /// Write `message` plus a newline to stderr.
-export function eprint(message: String): Printed {
+export function eprint(message: String): void {
   return match writeAll(
     descriptor: stderrDescriptor,
     contents: bytes.fromUtf8(of: message + "\n"),
   ) {
-    Ok(_) => Printed,
+    Ok(_) => void,
     Err(error) => panic("io.eprint: " + error.message),
   }
 }

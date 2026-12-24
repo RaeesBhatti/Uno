@@ -51,6 +51,21 @@ extern "<errno.h>" for posix {
 type FlagState = | FlagSet | FlagUnset
 type DescriptorState = | DescriptorClosed | DescriptorOpen
 
+/// Best-effort release after a check failed; its exit code is the result.
+function releaseKernel(reactor: =Kernel): void {
+  return match kernel.close(reactor: reactor) {
+    Ok(_) => void,
+    Err(_) => void,
+  }
+}
+
+function releaseRaw(descriptor: RawDescriptor): void {
+  return match hostClose(descriptor: descriptor).value {
+    0 => void,
+    _ => void,
+  }
+}
+
 function flagState(value: Int, flag: Int): FlagState {
   if (flag <= 0) {
     return FlagUnset
@@ -93,8 +108,8 @@ function afterCreate(
     ),
     KernelReadAdoptFailed(=next, descriptor, _) => {
       let closeStatus = hostClose(descriptor: descriptor).value
-      let _ = hostClose(descriptor: writeRaw)
-      let _ = kernel.close(reactor: next)
+      releaseRaw(descriptor: writeRaw)
+      releaseKernel(reactor: next)
       produce if (closeStatus == 0) { produce 3 } else { produce 12 }
     },
   }
@@ -124,8 +139,8 @@ function afterReadAdopted(
   )
   if (match descriptorFlag { FlagSet => false, FlagUnset => true }
     || match statusFlag { FlagSet => false, FlagUnset => true }) {
-    let _ = hostClose(descriptor: writeRaw)
-    let _ = kernel.close(reactor: reactor)
+    releaseRaw(descriptor: writeRaw)
+    releaseKernel(reactor: reactor)
     return 4
   }
   return match kernel.adoptWrite(reactor: reactor, descriptor: writeRaw) {
@@ -138,7 +153,7 @@ function afterReadAdopted(
     ),
     KernelWriteAdoptFailed(=next, descriptor, _) => {
       let closeStatus = hostClose(descriptor: descriptor).value
-      let _ = kernel.close(reactor: next)
+      releaseKernel(reactor: next)
       produce if (closeStatus == 0) { produce 5 } else { produce 13 }
     },
   }
@@ -169,7 +184,7 @@ function afterWriteAdopted(
   )
   if (match descriptorFlag { FlagSet => false, FlagUnset => true }
     || match statusFlag { FlagSet => false, FlagUnset => true }) {
-    let _ = kernel.close(reactor: reactor)
+    releaseKernel(reactor: reactor)
     return 6
   }
   return match kernel.closeRead(reactor: reactor, channel: readChannel) {
@@ -180,7 +195,7 @@ function afterWriteAdopted(
       writeRaw: writeRaw,
     ),
     KernelRegistrationCloseFailed(=next, _) => {
-      let _ = kernel.close(reactor: next)
+      releaseKernel(reactor: next)
       produce 7
     },
   }
@@ -196,7 +211,7 @@ function afterReadClosed(
     DescriptorOpen => true,
     DescriptorClosed => false,
   }) {
-    let _ = kernel.close(reactor: reactor)
+    releaseKernel(reactor: reactor)
     return 8
   }
   return match kernel.closeWrite(reactor: reactor, channel: writeChannel) {
@@ -205,7 +220,7 @@ function afterReadClosed(
       writeRaw: writeRaw,
     ),
     KernelRegistrationCloseFailed(=next, _) => {
-      let _ = kernel.close(reactor: next)
+      releaseKernel(reactor: next)
       produce 9
     },
   }
@@ -216,7 +231,7 @@ function afterWriteClosed(reactor: =Kernel, writeRaw: RawDescriptor): Int {
     DescriptorOpen => true,
     DescriptorClosed => false,
   }) {
-    let _ = kernel.close(reactor: reactor)
+    releaseKernel(reactor: reactor)
     return 10
   }
   return match kernel.close(reactor: reactor) {
@@ -242,8 +257,8 @@ function main(): Int {
       writeRaw: writeRaw,
     ),
     Err(_) => {
-      let _ = hostClose(descriptor: readRaw)
-      let _ = hostClose(descriptor: writeRaw)
+      releaseRaw(descriptor: readRaw)
+      releaseRaw(descriptor: writeRaw)
       produce 2
     },
   }

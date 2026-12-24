@@ -2,7 +2,6 @@ function add(left: Int, right: Int): Int {
   return left + right
 }
 
-function f(unused: Int): Int {
-  unused
+function f(): Int {
   return add(left: 1)
 }

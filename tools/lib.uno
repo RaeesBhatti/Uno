@@ -360,6 +360,13 @@ export function rmrf(path: String): Int {
   return runExit(cmd: "rm", args: ["-rf", path])
 }
 
+function removeTemp(path: String): void {
+  if (runExit(cmd: "rm", args: ["-f", path]) != 0) {
+    io.eprint(message: "warning: could not remove temporary file " + path)
+  }
+  return void
+}
+
 export function cp(from: String, to: String): Int {
   // Never truncate a destination executable in place. Editors commonly keep
   // the installed Uno LSP mapped while build-all promotes a new compiler;
@@ -377,13 +384,13 @@ export function cp(from: String, to: String): Int {
   } else {
     let copied = runExit(cmd: "cp", args: ["-p", from, temp])
     if (copied != 0) {
-      let _ = runExit(cmd: "rm", args: ["-f", temp])
+      removeTemp(path: temp)
       io.eprint(message: "atomic copy failed: " + from + " → " + to)
       return copied
     } else {
       let moved = runExit(cmd: "mv", args: ["-f", temp, to])
       if (moved != 0) {
-        let _ = runExit(cmd: "rm", args: ["-f", temp])
+        removeTemp(path: temp)
         io.eprint(message: "atomic copy rename failed: " + temp + " → " + to)
         return moved
       } else {

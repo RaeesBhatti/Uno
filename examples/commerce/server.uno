@@ -34,7 +34,6 @@ import "posix:path" as path
 import { type Path } from "posix:path"
 import "posix:clock" as clock
 import "posix:io" as io
-import { type Printed, Printed } from "posix:io"
 import "posix:crypto/random" as random
 import { type SystemError, NotFound } from "posix:system"
 import "file:./catalog.uno" as catalog
@@ -521,10 +520,10 @@ function serveRoute(app: App, request: Request, segments: List<String>, params: 
 
 /// Upstream logs a cookie naming no cart of this process and treats the
 /// visitor as cartless; the browser then creates a new cart.
-function warnUnknownCart(cookie: Option<String>, found: Option<Uuid>): Printed {
+function warnUnknownCart(cookie: Option<String>, found: Option<Uuid>): void {
   return match cookie {
-    None => Printed,
-    Some(value) => found == None ? io.eprint(message: "[local-catalog] cartId cookie '" + value + "' names no cart in this process; treating the visitor as cartless") : Printed,
+    None => void,
+    Some(value) => found == None ? io.eprint(message: "[local-catalog] cartId cookie '" + value + "' names no cart in this process; treating the visitor as cartless") : void,
   }
 }
 
@@ -926,10 +925,10 @@ function actionResponse(app: App, request: Request, outcome: Outcome, operation:
   return Ok(Routed(response: try httpResult(value: http.response(status: 200, reason: "OK", headers: headers, body: bytes.fromUtf8(of: body)), context: request.path), carts: outcome.store))
 }
 
-function logOutcome(outcome: Outcome, operation: String, request: Request): Printed {
+function logOutcome(outcome: Outcome, operation: String, request: Request): void {
   return match outcome.message {
     Some(message) => io.eprint(message: "[local-catalog] " + operation + " failed: " + message + " (" + request.path + ")"),
-    None => Printed,
+    None => void,
   }
 }
 

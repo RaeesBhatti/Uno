@@ -13,6 +13,7 @@ import {
   Readable,
 } from "posix:net"
 import { type SystemError, SystemError, TimedOut } from "posix:system"
+import "posix:internal/cleanup" as failures
 
 export type =Socket = Socket(
   private reactor: =Reactor,
@@ -77,6 +78,14 @@ function timeoutError(operation: String): SystemError {
   )
 }
 
+/// Release the reactor of a failed operation, reporting a close failure too.
+function closeAfterFailure(reactor: =Reactor, error: SystemError): SystemError {
+  return match net.close(reactor: reactor) {
+    Ok(_) => error,
+    Err(closing) => failures.withCleanupFailure(error: error, cleanup: closing.message),
+  }
+}
+
 function awaitConnect(
   reactor: =Reactor,
   pending: PendingConnection,
@@ -93,24 +102,21 @@ function awaitConnect(
         reactor: next,
         connection: connection,
       ),
-      FinishConnectFailed(=next, error) => {
-        let _ = net.close(reactor: next)
-        produce AwaitConnectFailed(error: error)
-      },
+      FinishConnectFailed(=next, error) => AwaitConnectFailed(
+        error: closeAfterFailure(reactor: next, error: error),
+      ),
       ConnectStillPending(=next, waiting) => awaitConnect(
         reactor: next,
         pending: waiting,
         timeout: timeout,
       ),
     },
-    WaitTimedOut(=afterWait) => {
-      let _ = net.close(reactor: afterWait)
-      produce AwaitConnectFailed(error: timeoutError(operation: "socket.connect"))
-    },
-    ReactorWaitFailed(=afterWait, error) => {
-      let _ = net.close(reactor: afterWait)
-      produce AwaitConnectFailed(error: error)
-    },
+    WaitTimedOut(=afterWait) => AwaitConnectFailed(
+      error: closeAfterFailure(reactor: afterWait, error: timeoutError(operation: "socket.connect")),
+    ),
+    ReactorWaitFailed(=afterWait, error) => AwaitConnectFailed(
+      error: closeAfterFailure(reactor: afterWait, error: error),
+    ),
   }
 }
 
@@ -224,10 +230,7 @@ export function connect(
         Ok(timeout) => match net.create(capacity: capacity) {
           Err(error) => Err(error),
           Ok(=reactor) => match net.connect(reactor: reactor, address: address) {
-            ConnectFailed(=next, error) => {
-              let _ = net.close(reactor: next)
-              produce Err(error)
-            },
+            ConnectFailed(=next, error) => Err(closeAfterFailure(reactor: next, error: error)),
             ConnectedImmediately(=next, connection) => Ok(Socket(
               reactor: next,
               connection: connection,
@@ -282,10 +285,9 @@ function readFrom(
       connection: connection,
       timeout: timeout,
     )),
-    ReadFailed(=next, error) => {
-      let _ = net.close(reactor: next)
-      produce SocketReadFailed(error: error)
-    },
+    ReadFailed(=next, error) => SocketReadFailed(
+      error: closeAfterFailure(reactor: next, error: error),
+    ),
     ReadWouldBlock(=next) => match net.wait(reactor: next, timeout: timeout) {
       Ready(=afterWait, _) => readFrom(
         reactor: afterWait,
@@ -293,14 +295,12 @@ function readFrom(
         timeout: timeout,
         maximumBytes: maximumBytes,
       ),
-      WaitTimedOut(=afterWait) => {
-        let _ = net.close(reactor: afterWait)
-        produce SocketReadFailed(error: timeoutError(operation: "socket.read"))
-      },
-      ReactorWaitFailed(=afterWait, error) => {
-        let _ = net.close(reactor: afterWait)
-        produce SocketReadFailed(error: error)
-      },
+      WaitTimedOut(=afterWait) => SocketReadFailed(
+        error: closeAfterFailure(reactor: afterWait, error: timeoutError(operation: "socket.read")),
+      ),
+      ReactorWaitFailed(=afterWait, error) => SocketReadFailed(
+        error: closeAfterFailure(reactor: afterWait, error: error),
+      ),
     },
   }
 }
@@ -347,24 +347,21 @@ function writeFrom(
         contents: contents,
         offset: nextOffset,
       ),
-      Err(_) => {
-        let _ = net.close(reactor: next)
-        produce SocketWriteFailed(error: timeoutError(operation: "socket.write"))
-      },
+      Err(_) => SocketWriteFailed(
+        error: closeAfterFailure(reactor: next, error: timeoutError(operation: "socket.write")),
+      ),
     },
-    WriteFailed(=next, error) => {
-      let _ = net.close(reactor: next)
-      produce SocketWriteFailed(error: error)
-    },
+    WriteFailed(=next, error) => SocketWriteFailed(
+      error: closeAfterFailure(reactor: next, error: error),
+    ),
     WriteWouldBlock(=next) => match net.watch(
       reactor: next,
       connection: connection,
       interest: Writable,
     ) {
-      WatchFailed(=afterWatch, error) => {
-        let _ = net.close(reactor: afterWatch)
-        produce SocketWriteFailed(error: error)
-      },
+      WatchFailed(=afterWatch, error) => SocketWriteFailed(
+        error: closeAfterFailure(reactor: afterWatch, error: error),
+      ),
       Watching(=afterWatch) => match net.wait(
         reactor: afterWatch,
         timeout: timeout,
@@ -374,10 +371,9 @@ function writeFrom(
           connection: connection,
           interest: Readable,
         ) {
-          WatchFailed(=afterReset, error) => {
-            let _ = net.close(reactor: afterReset)
-            produce SocketWriteFailed(error: error)
-          },
+          WatchFailed(=afterReset, error) => SocketWriteFailed(
+            error: closeAfterFailure(reactor: afterReset, error: error),
+          ),
           Watching(=afterReset) => writeFrom(
             reactor: afterReset,
             connection: connection,
@@ -386,14 +382,12 @@ function writeFrom(
             offset: offset,
           ),
         },
-        WaitTimedOut(=afterWait) => {
-          let _ = net.close(reactor: afterWait)
-          produce SocketWriteFailed(error: timeoutError(operation: "socket.write"))
-        },
-        ReactorWaitFailed(=afterWait, error) => {
-          let _ = net.close(reactor: afterWait)
-          produce SocketWriteFailed(error: error)
-        },
+        WaitTimedOut(=afterWait) => SocketWriteFailed(
+          error: closeAfterFailure(reactor: afterWait, error: timeoutError(operation: "socket.write")),
+        ),
+        ReactorWaitFailed(=afterWait, error) => SocketWriteFailed(
+          error: closeAfterFailure(reactor: afterWait, error: error),
+        ),
       },
     },
   }

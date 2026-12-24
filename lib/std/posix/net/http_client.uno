@@ -153,6 +153,7 @@ import {
   ClientContextConnected,
   ClientContextConnectFailed,
   ClosedWithContext,
+  TlsClosed,
   TlsData,
   TlsEnd,
   TlsReadFailed,
@@ -1716,7 +1717,7 @@ export function closePool(pool: =ConnectionPool): PoolClosed {
 function closeIdle(context: =ClientContext, idle: =IdleConnections): PoolClosed {
   return match idle {
     NoIdle => {
-      tls.closeClientContext(context: context)
+      let TlsClosed = tls.closeClientContext(context: context)
       produce PoolClosed
     },
     IdleConnection(_, =transport, =older) => closeIdle(
@@ -2306,7 +2307,7 @@ function sendTransport(
     ),
     TlsTransport(=session) => match remainingMilliseconds(deadline: deadline) {
       Err(HttpClientError(message)) => {
-        let _ = tls.close(stream: session)
+        discardSession(session: session)
         produce TransportSendFailed(message: message)
       },
       Ok(timeout) => match tls.write(
@@ -2404,7 +2405,7 @@ function receiveTransport(transport: =Transport, deadline: Int): =ReceiveTranspo
     ),
     TlsTransport(=session) => match remainingMilliseconds(deadline: deadline) {
       Err(HttpClientError(message)) => {
-        let _ = tls.close(stream: session)
+        discardSession(session: session)
         produce TransportReceiveFailed(message: message)
       },
       Ok(timeout) => match tls.read(
@@ -2544,13 +2545,19 @@ function rejectResponse(transport: =Transport, message: String): =ExchangeStep {
   return ExchangeFailed(message: message, at: DuringResponse)
 }
 
+/// The exchange already failed, and peers commonly end TCP without a TLS
+/// close_notify, so a close error adds nothing to the reported failure.
+function discardSession(session: =TlsStream): void {
+  return match tls.close(stream: session) {
+    Ok(_) => void,
+    Err(_) => void,
+  }
+}
+
 function discardTransport(transport: =Transport): void {
   return match transport {
     PlainTransport(=reactor, _) => releaseReactor(reactor: reactor),
-    TlsTransport(=session) => {
-      let _ = tls.close(stream: session)
-      produce void
-    },
+    TlsTransport(=session) => discardSession(session: session),
   }
 }
 

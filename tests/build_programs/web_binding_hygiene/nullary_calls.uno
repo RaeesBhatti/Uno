@@ -5,6 +5,5 @@ export function main(): Int {
   let optional = None()
   let empty = Empty()
   let payload = Payload(value: 42)
-  payload
-  return if (optional == None && empty == Empty && zero() == 42) { produce 0 } else { produce 1 }
+  return if (payload == Payload(value: 42) && optional == None && empty == Empty && zero() == 42) { produce 0 } else { produce 1 }
 }

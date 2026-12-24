@@ -78,7 +78,7 @@ import {
 import "posix:net/http" as httpServer
 import { type =Server, type ServerError, ActionAccepted, ActionRejected } from "posix:net/http"
 import "posix:net" as net
-import { type Connection } from "posix:net"
+import { type =Reactor, type Connection } from "posix:net"
 import "posix:net/tcp" as tcp
 import {
   type =Socket,
@@ -1085,7 +1085,7 @@ function writeTransport(
         timeoutMilliseconds: timeoutMilliseconds,
       )),
       TlsWriteFailed(=reactor, error) => {
-        let _ = net.close(reactor: reactor)
+        releaseReactor(reactor: reactor)
         produce Err(TlsFailed(error: error))
       },
     },
@@ -1137,10 +1137,18 @@ function readTransport(transport: =Transport): =TransportRead {
         produce TransportReadFailed(error: ConnectionLost)
       },
       TlsReadFailed(=reactor, error) => {
-        let _ = net.close(reactor: reactor)
+        releaseReactor(reactor: reactor)
         produce TransportReadFailed(error: TlsFailed(error: error))
       },
     },
+  }
+}
+
+/// The TLS failure being reported is the cause; a close failure adds nothing.
+function releaseReactor(reactor: =Reactor): void {
+  return match net.close(reactor: reactor) {
+    Ok(_) => void,
+    Err(_) => void,
   }
 }
 
@@ -1149,13 +1157,13 @@ function readTransport(transport: =Transport): =TransportRead {
 /// information; every resource is released regardless.
 function closeTransport(transport: =Transport): void {
   match transport {
-    PlainTransport(=socket) => {
-      let _ = tcp.close(socket: socket)
-      produce void
+    PlainTransport(=socket) => match tcp.close(socket: socket) {
+      Ok(_) => void,
+      Err(_) => void,
     },
-    SecureTransport(=stream, _) => {
-      let _ = tls.close(stream: stream)
-      produce void
+    SecureTransport(=stream, _) => match tls.close(stream: stream) {
+      Ok(_) => void,
+      Err(_) => void,
     },
   }
   return void

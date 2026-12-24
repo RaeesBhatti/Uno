@@ -1,6 +1,7 @@
 import { type SystemError } from "posix:system"
 // Gate implementations for tools/*.uno shebang entrypoints.
 
+import { Keep, Drop } from "uno:core"
 import "uno:list"
 import "uno:string"
 import "posix:io"
@@ -410,7 +411,7 @@ function formatterGoldenGo(
   }
 }
 
-type CorpusExpectation = AcceptSource | RejectSource
+type CorpusExpectation = AcceptSource | RejectSource | RejectSourceWith(code: String)
 
 type CorpusCase = CorpusCase(relative: String, expectation: CorpusExpectation)
 
@@ -426,7 +427,11 @@ function corpusCases(rows: List<String>): List<CorpusCase> {
         let expectation = match lib.secondField(s: text) {
           "pass" => AcceptSource,
           "fail" => RejectSource,
-          value => panic("invalid corpus expectation in `" + text + "`: " + value),
+          value => if (lib.startsWith(s: value, prefix: "E0") == Yes) {
+            produce RejectSourceWith(code: value)
+          } else {
+            produce panic("invalid corpus expectation in `" + text + "`: " + value)
+          },
         }
         produce list.prepend(item: CorpusCase(relative: relative, expectation: expectation),
           onto: corpusCases(rows: rest))
@@ -443,6 +448,13 @@ function foldManifest(
     program: self, args: ["check", corpus + "/" + case.relative], seconds: 30, outputBytes: 4194304,
   ))
   return manifestCaptures(cases: cases, corpus: corpus, captures: gatePool(commands: commands), pass: pass, fail: fail)
+}
+
+/// Every reported error carries `code`, so the source fails for no other reason.
+function rejectsOnlyWith(stderr: String, code: String): Pred {
+  let others = list.filter(over: lib.lines(s: stderr), where: (line: String) =>
+    lib.contains(s: line, needle: "error[E") == Yes && lib.contains(s: line, needle: "error[" + code + "]") == No ? Keep : Drop)
+  return if (others == []) { produce lib.contains(s: stderr, needle: "error[" + code + "]") } else { produce No }
 }
 
 function manifestCaptures(
@@ -466,6 +478,7 @@ function manifestCaptures(
         let matched = match case.expectation {
           AcceptSource => code == 0,
           RejectSource => code == 1 && lib.contains(s: stderr, needle: "error[E") == Yes,
+          RejectSourceWith(expected) => code == 1 && rejectsOnlyWith(stderr: stderr, code: expected) == Yes,
         }
         if (matched) {
           io.print(message: "PASS " + case.relative + " (manifest, exit=" + lib.intStr(n: code) + ")")
@@ -980,23 +993,37 @@ export function posixPrograms(uno: String): Int {
     )
     produce increment(n: withBadPodLayout)
   }
-  let withOpaquePointerRejection = rejectOpaqueFailureAbi(
+  let withOpaquePointerRejection = rejectExternAbi(
     uno: uno,
     name: "extern_posix_opaque_failure_pointer",
     source: "tests/build_programs/extern_posix_opaque_failure_pointer.uno",
-    foreign: "uno_test_pointer_failure",
+    expected: "C return of `uno_test_pointer_failure` must be integral for its errno failure predicate",
     fail: withUnsignedPod,
   )
   let withCryptoProviderFailures = cryptoProviderFailures(
     uno: uno,
     fail: withOpaquePointerRejection,
   )
-  let total = rejectOpaqueFailureAbi(
+  let withFloatRejection = rejectExternAbi(
     uno: uno,
     name: "extern_posix_opaque_failure_float",
     source: "tests/build_programs/extern_posix_opaque_failure_float.uno",
-    foreign: "uno_test_float_failure",
+    expected: "C return of `uno_test_float_failure` must be integral for its errno failure predicate",
     fail: withCryptoProviderFailures,
+  )
+  let withVoidRejection = rejectExternAbi(
+    uno: uno,
+    name: "extern_posix_void_result",
+    source: "tests/build_programs/extern_posix_void_result.uno",
+    expected: "C function `dprintf` returns a value that Uno extern `show` does not declare",
+    fail: withFloatRejection,
+  )
+  let total = rejectExternAbi(
+    uno: uno,
+    name: "extern_posix_never_result",
+    source: "tests/build_programs/extern_posix_never_result.uno",
+    expected: "C function `memset` returns a value that Uno extern `fill` does not declare",
+    fail: withVoidRejection,
   )
   io.print(message: "==== posix_programs: fail=" + lib.intStr(n: total) + " ====")
   if (total == 0) { return 0 } else { return 1 }
@@ -1115,11 +1142,11 @@ function cryptoProviderFailures(uno: String, fail: Int): Int {
   }
 }
 
-function rejectOpaqueFailureAbi(
+function rejectExternAbi(
   uno: String,
   name: String,
   source: String,
-  foreign: String,
+  expected: String,
   fail: Int,
 ): Int {
   let out = lib.tmpDir(prefix: "uno-posix-" + name)
@@ -1142,16 +1169,14 @@ function rejectOpaqueFailureAbi(
         let exitCode = lib.exitCode(status: status)
         let stdout = lib.outputText(contents: outputBytes, operation: "process stdout")
         let stderr = lib.outputText(contents: errorBytes, operation: "process stderr")
-        let expected = "C return of `" + foreign
-        + "` must be integral for its errno failure predicate"
         let exact = lib.contains(s: stderr, needle: expected) == Yes
         || lib.contains(s: stdout, needle: expected) == Yes
         if (exitCode == 2 && exact) {
-          io.print(message: "PASS " + name + " rejected by integral ABI assertion")
+          io.print(message: "PASS " + name + " rejected by its C ABI assertion")
           produce fail
         } else {
           io.eprint(
-            message: "FAIL " + name + " expected integral ABI assertion, exit="
+            message: "FAIL " + name + " expected a C ABI assertion, exit="
             + lib.intStr(n: exitCode) + " stderr=" + stderr + " stdout=" + stdout,
           )
           produce increment(n: fail)

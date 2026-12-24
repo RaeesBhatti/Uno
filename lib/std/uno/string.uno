@@ -968,8 +968,7 @@ extern "<stdlib.h>" for posix {
 
 extern "<string.h>" for posix {
   type "int" as CaseByte(value: Int)
-  type "void *" as CaseWriteObservation
-  function "memset" as caseFill(destination: *Storage, value: CaseByte, count: CaseSize): CaseWriteObservation
+  function "memset" as caseFill(destination: *Storage, value: CaseByte, count: CaseSize): void
 }
 
 type CaseMapping = | Lower | Upper

@@ -3,6 +3,5 @@ type =File = File(fd: Int)
 type Consumer = Consumer(run: (file: =File) => Int)
 
 function main(consumer: Consumer): Int {
-  consumer
-  return 0
+  return consumer.run(file: File(fd: 0))
 }

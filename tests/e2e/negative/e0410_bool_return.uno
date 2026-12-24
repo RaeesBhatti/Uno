@@ -1,4 +1,3 @@
-function f(unused: Int): Bool {
-  unused
+function f(): Bool {
   return true
 }

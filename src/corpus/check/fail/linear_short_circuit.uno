@@ -9,6 +9,5 @@ function close(file: =File): Int {
 function main(enabled: Bool): Int {
   let =file = File(fd: 1)
   let consumed = enabled && close(file: file) > 0
-  consumed
-  return 0
+  return consumed ? 1 : 0
 }

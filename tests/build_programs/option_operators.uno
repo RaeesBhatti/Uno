@@ -14,8 +14,7 @@ function failString(unit: void): String {
 }
 
 function failInt(of: Int): Int {
-  of
-  return panic("optional pipeline stage was evaluated for None")
+  return panic("optional pipeline stage was evaluated for None: " + inspect(of))
 }
 
 function failOption(unit: void): Option<Int> {

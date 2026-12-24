@@ -3,6 +3,5 @@
 import { Variants } from "file:../../product.uno"
 
 export function main(): Int {
-  let _ = Variants(first: [], rest: [])
-  return 0
+  return inspect(Variants(first: [], rest: [])) == "" ? 1 : 0
 }

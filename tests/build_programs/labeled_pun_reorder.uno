@@ -1,6 +1,5 @@
 function chooseLeft(left: Int, right: Int): Int {
-  right
-  return left
+  return left > right ? left : right
 }
 
 export function main(): Int {

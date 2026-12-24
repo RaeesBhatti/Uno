@@ -21,12 +21,12 @@ function directory(): Path {
 
 export function main(): Int {
   match process.command(program: "", arguments: []) {
-    Err(SystemError(InvalidInput, "process.searchPath", _, _, _)) => {},
+    Err(SystemError(InvalidInput, "process.searchPath", _, _, _)) => void,
     Err(error) => panic("wrong command program error: " + inspect(error)),
     Ok(_) => panic("empty command program accepted"),
   }
   match process.command(program: "/bin/sh", arguments: [string.fromCodePoint(of: 0)]) {
-    Err(SystemError(InvalidInput, "process.argument", _, _, _)) => {},
+    Err(SystemError(InvalidInput, "process.argument", _, _, _)) => void,
     Err(error) => panic("wrong command argument error: " + inspect(error)),
     Ok(_) => panic("NUL command argument accepted"),
   }
@@ -57,7 +57,7 @@ export function main(): Int {
     environment: ExactEnvironment(variables: []), workingDirectory: AtDirectory(path: directory()),
     input: RunClosedInput, stdoutBytes: 0, stderrBytes: 0,
   ) {
-    Err(SystemError(InvalidInput, "process.runTimeout", _, _, _)) => {},
+    Err(SystemError(InvalidInput, "process.runTimeout", _, _, _)) => void,
     Err(error) => panic("wrong invalid timeout error: " + inspect(error)),
     Ok(_) => { panic("process capture contract assertion 3 failed") },
   }

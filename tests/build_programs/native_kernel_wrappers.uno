@@ -3,6 +3,14 @@ import "uno:time/date" as date
 import { Components } from "uno:time/date"
 import "posix:clock" as clock
 import "posix:io/fd" as stream
+import { type CloseStep, StreamClosed, StreamCloseFailed } from "posix:io/fd"
+
+function requireClosed(step: CloseStep): void {
+  return match step {
+    StreamClosed => void,
+    StreamCloseFailed(error) => panic("stream close failed: " + error.message),
+  }
+}
 
 function streamProbe(unused: Int): Int {
   if (unused != 0) {
@@ -19,18 +27,18 @@ function streamProbe(unused: Int): Int {
 
         produce match duplicated {
           DuplicateWriteFailed(=remaining, _) => {
-            let _ = stream.close(stream: remaining)
-            let _ = stream.close(stream: read)
+            requireClosed(step: stream.close(stream: remaining))
+            requireClosed(step: stream.close(stream: read))
 
             produce 4
           },
           DuplicatedWrite(=remaining, =copy) => {
-            let _ = stream.close(stream: copy)
+            requireClosed(step: stream.close(stream: copy))
             let =written = stream.write(stream: remaining, contents: bytes.fromUtf8(of: "x"))
 
             produce match written {
               StreamWriteProgress(=nextWrite, count) => {
-                let _ = stream.close(stream: nextWrite)
+                requireClosed(step: stream.close(stream: nextWrite))
                 let =waited = stream.waitReadable(stream: read, timeout)
 
                 produce match waited {
@@ -38,42 +46,42 @@ function streamProbe(unused: Int): Int {
                     let =step = stream.read(stream: nextRead, maximumBytes: 1)
                     produce match step {
                       StreamData(=finalRead, contents) => {
-                        let _ = stream.close(stream: finalRead)
+                        requireClosed(step: stream.close(stream: finalRead))
                         produce count == 1 && bytes.toIntList(of: contents) == [120] ? 0 : 5
                       },
                       StreamEnd(=finalRead) => {
-                        let _ = stream.close(stream: finalRead)
+                        requireClosed(step: stream.close(stream: finalRead))
                         produce 6
                       },
                       StreamReadWouldBlock(=finalRead) => {
-                        let _ = stream.close(stream: finalRead)
+                        requireClosed(step: stream.close(stream: finalRead))
                         produce 7
                       },
                       StreamReadFailed(=finalRead, _) => {
-                        let _ = stream.close(stream: finalRead)
+                        requireClosed(step: stream.close(stream: finalRead))
                         produce 8
                       },
                     }
                   },
                   ReadStreamWaitTimedOut(=nextRead) => {
-                    let _ = stream.close(stream: nextRead)
+                    requireClosed(step: stream.close(stream: nextRead))
                     produce 9
                   },
                   ReadStreamWaitFailed(=nextRead, _) => {
-                    let _ = stream.close(stream: nextRead)
+                    requireClosed(step: stream.close(stream: nextRead))
                     produce 10
                   },
                 }
               },
               StreamWriteWouldBlock(=nextWrite) => {
-                let _ = stream.close(stream: nextWrite)
-                let _ = stream.close(stream: read)
+                requireClosed(step: stream.close(stream: nextWrite))
+                requireClosed(step: stream.close(stream: read))
 
                 produce 11
               },
               StreamWriteFailed(=nextWrite, _) => {
-                let _ = stream.close(stream: nextWrite)
-                let _ = stream.close(stream: read)
+                requireClosed(step: stream.close(stream: nextWrite))
+                requireClosed(step: stream.close(stream: read))
 
                 produce 12
               },

@@ -689,9 +689,11 @@
     },
     {
       "file": "tests/corpus/ok/parse_empty_record_pattern.uno",
-      "kind": "check-accept",
-      "diagnostics": [],
-      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0423"
+      ],
+      "authority": "Parses with zero syntax diagnostics (tests/corpus.rs); uno-spec.md §3.2: `let {} = r` binds nothing and drops a non-`void` value, E0423."
     },
     {
       "file": "tests/corpus/ok/parse_extern.uno",
