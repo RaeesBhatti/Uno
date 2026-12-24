@@ -1011,12 +1011,19 @@ export function posixPrograms(uno: String): Int {
     expected: "C return of `uno_test_float_failure` must be integral for its errno failure predicate",
     fail: withCryptoProviderFailures,
   )
-  let total = rejectExternAbi(
+  let withVoidRejection = rejectExternAbi(
     uno: uno,
     name: "extern_posix_void_result",
     source: "tests/build_programs/extern_posix_void_result.uno",
-    expected: "C function `dprintf` returns a value that Uno extern `show` declares as void",
+    expected: "C function `dprintf` returns a value that Uno extern `show` does not declare",
     fail: withFloatRejection,
+  )
+  let total = rejectExternAbi(
+    uno: uno,
+    name: "extern_posix_never_result",
+    source: "tests/build_programs/extern_posix_never_result.uno",
+    expected: "C function `memset` returns a value that Uno extern `fill` does not declare",
+    fail: withVoidRejection,
   )
   io.print(message: "==== posix_programs: fail=" + lib.intStr(n: total) + " ====")
   if (total == 0) { return 0 } else { return 1 }

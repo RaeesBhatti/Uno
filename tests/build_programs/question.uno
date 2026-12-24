@@ -29,7 +29,7 @@ export function main(): Int {
         panic("assertion failed")
       }
 
-      produce 0
+      produce void
     },
     Err(e) => panic("expected Ok: " + inspect(e)),
   }
@@ -40,7 +40,7 @@ export function main(): Int {
         panic("assertion failed")
       }
 
-      produce 0
+      produce void
     },
   }
   log.info(message: "question ok")

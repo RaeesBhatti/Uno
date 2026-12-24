@@ -627,21 +627,28 @@ function checkout(model: Model): Model {
   renderCartPanel(model: next)
   background(
     task: submitCheckout(from: location()),
-    failed: (error: HttpClientError) => report(message: "checkout failed: " + error.message),
+    failed: (error: HttpClientError) => stopCheckout(message: "checkout failed: " + error.message),
   )
   return next
 }
 
+/// The visitor stays on this page: report why and make the button usable again.
+function stopCheckout(message: String): void {
+  report(message)
+  let model: Model = current()
+  let next = withShop(model: model, shop: shopWithCheckout(shop: model.shop, checkout: Idle))
+  commit(next: next)
+  return renderCartPanel(model: next)
+}
+
 async function submitCheckout(from: String): AsyncResult<void, HttpClientError> {
   let response = try await http.fetch(input: http.post(url: "/api/cart/checkout", headers: [], body: ""))
-  let model: Model = current()
-  let settled = withShop(model: model, shop: shopWithCheckout(shop: model.shop, checkout: Idle))
   if (http.status(response: response) != 200) {
-    report(message: "checkout from " + from + " failed with HTTP " + int.toString(of: http.status(response: response)))
-    commit(next: settled)
-    renderCartPanel(model: settled)
+    stopCheckout(message: "checkout from " + from + " failed with HTTP " + int.toString(of: http.status(response: response)))
     return Ok(void)
   }
+  let model: Model = current()
+  let settled = withShop(model: model, shop: shopWithCheckout(shop: model.shop, checkout: Idle))
   commit(next: navigate(model: closeCart(model: settled), url: "/checkout", entry: PushEntry))
   return Ok(void)
 }

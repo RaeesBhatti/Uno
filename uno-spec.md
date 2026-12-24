@@ -35,7 +35,7 @@ platform concern (e.g. `onDataUntil`), not app-side cells.*
 value. **R-NO-DONE:** no ambient empty-success type (`Done` / `done()` / `std/done`).
 `main` / `test` return any success payload `T` | `Result<T, E>` | `AsyncResult<T, E>`.
 Domain nullary ADTs (`Written`, `ReactorClosed`, `Handled`, module-local tokens) stay
-where a named proof of progress is needed. **`if` always requires `else`.**
+where a named proof of progress is needed. **A value `if` requires `else`.**
 Language carriers add **`UInt`** and **`Bytes`**; fixed widths live in
 `std/u8`…`std/i32`. **R-NO-PROP:** functions
 must not return pure `Bool` (or Bool-equation abstract types) — E0410. Domain
@@ -592,12 +592,13 @@ module `let` is inferred from its initializer and must infer completely:
 
 ### 4.2 Blocks and `if`
 
-A block used as a value yields it with `produce`. `if` is an expression;
-**`else` is always required** (both branches must unify to the same type):
+A block used as a value yields it with `produce`. An `if` used as a value
+**requires `else`**, and both branches must produce the same type. An `if` used as
+a statement runs its branches for their effects and may omit `else`:
 
 ```ts
-let label = if (n > 0) { "positive" } else { "non-positive" }
-if (verbose) { log.info(message: "starting") } else { log.warn(message: "quiet") }
+let label = if (n > 0) { produce "positive" } else { produce "non-positive" }
+if (verbose) { log.info(message: "starting") }
 ```
 
 **A dropped value is an error (R-NO-DISCARD).** An expression evaluated only for
@@ -605,7 +606,7 @@ its effects must have type `void` or `Never`. Dropping any other value is
 **E0423**, in every place that would drop one:
 
 - a statement in a block, including one inside a branch of a statement-position `if`;
-- an arm of a statement-position `match`;
+- an arm of a statement-position `match`, including whatever the arm produces;
 - `let _ = e`, in a block or at module level.
 
 ```ts
@@ -621,7 +622,8 @@ log.info(message: "saved")      // fine: returns `void`
 
 A `_` inside a pattern (`Some(_)`, `let Point(x, _) = p`, `[_, ...rest]`) ignores
 part of a value the program is handling and stays legal. A dropped linear value
-is **E0419**, not E0423.
+is **E0419**, not E0423. At module level, where no binding may be linear,
+`let _ = open()` with a linear result is **E0421**.
 
 Evaluation is strict, left-to-right, everywhere: function arguments (in their
 *written* order, even when labels are reordered — see §5.1), record fields, list

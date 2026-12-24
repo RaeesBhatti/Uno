@@ -27,10 +27,10 @@ export function main(): Int {
             Some(v) => if (!(v == "products")) {
               produce panic("assertion failed")
             } else {
-              produce true
+              produce void
             },
           }
-          produce 0
+          produce void
         },
       }
 
@@ -44,7 +44,7 @@ export function main(): Int {
         Some(v) => panic("http must not match https pattern: " + inspect(v)),
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -73,7 +73,7 @@ export function main(): Int {
             panic("assertion failed")
           }
 
-          produce 0
+          produce void
         },
       },
     },
@@ -87,7 +87,7 @@ export function main(): Int {
         NoMatch => panic("about should match"),
         MatchFailed(c) => panic("about match failed: " + inspect(c)),
         Matched(_) => {
-          produce true
+          produce void
         },
       }
       match pattern.matchUrlString(
@@ -100,7 +100,7 @@ export function main(): Int {
         Matched(v) => panic("extra path must not match fixed about: " + inspect(v)),
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -124,7 +124,7 @@ export function main(): Int {
             panic("assertion failed")
           }
 
-          produce 0
+          produce void
         },
       },
     },

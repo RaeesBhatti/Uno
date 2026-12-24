@@ -4850,8 +4850,7 @@ function textRegion(offset: Int, text: String): Int {
   return advance(offset: advance(offset: offset, size: string.utf8ByteLength(of: text)), size: 1)
 }
 
-/// Copies `text` plus its NUL terminator into the arena at `offset` and
-/// returns the following offset.
+/// Copies `text` plus its NUL terminator into the arena at `offset`.
 function placeText(base: CharView, offset: Int, limit: Int, text: String): void {
   let length = string.utf8ByteLength(of: text)
   if (offset < 0 || textRegion(offset: offset, text: text) > limit) {

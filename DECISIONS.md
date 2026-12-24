@@ -3635,12 +3635,14 @@ failure, and any other ignored value is dead work or a missed outcome.
 
 - **Every place that drops a value is covered:** a block statement (and so each
   statement of a statement-position `if`), an arm of a statement-position
-  `match`, and `let _ = e` in a block or at module level. `let _` is not an
+  `match` (its bare value and whatever it produces), and `let _ = e` in a block
+  or at module level. `let _` is not an
   escape hatch, and neither is `let {} = e`, which binds nothing.
 - **Pattern wildcards stay legal.** `Some(_)`, `let Point(x, _) = p` and
   `[_, ...rest]` ignore part of a value the program is handling.
 - **One diagnostic per mistake.** An unresolved type already has its own error, and
-  a dropped linear value is R-LINEAR's E0419. `let _ = x` on an otherwise unused
+  a dropped linear value is R-LINEAR's E0419, reported in the `match` arm that
+  drops it. `let _ = x` on an otherwise unused
   `x` is two mistakes: E0414 and E0423.
 - **Handling an outcome that changes nothing** is written out:
   `match e { Ok(_) => void, Err(_) => void }`. A one-constructor token is
@@ -3650,7 +3652,7 @@ failure, and any other ignored value is dead work or a missed outcome.
   types are gone. `io.write` / `io.ewrite` still return
   `Result<Written, IoError>`.
 - **C results.** A POSIX `extern` that declares `void` for a C function which
-  returns a value fails the native build. Only `memcpy`, `memmove` and `memset`
+  returns a value fails the native build, and so does `Never`. Only `memcpy`, `memmove` and `memset`
   may be declared `void` although they return a pointer: the C standard defines
   it as their first argument. Every other result (`close`, `dlclose`,
   `BIO_free`, …) is declared, so its caller has to handle it.

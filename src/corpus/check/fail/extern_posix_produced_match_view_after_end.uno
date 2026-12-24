@@ -13,14 +13,18 @@ extern "<stdint.h>" for posix {
 
 function pick(flag: Bool, fallback: I64View): Int {
   let =cell = makeI64()
-  let chosen = {
-    match Some(i64Address(of: *cell)) {
-      Some(found) => if (flag) { produce found },
-      None => void,
-    }
-    produce fallback
+  let chosen = match Some(i64Address(of: *cell)) {
+    Some(found) => {
+      if (flag) {
+        produce found
+      }
+
+      produce fallback
+    },
+    None => fallback,
   }
   endI64(of: cell)
+
   return readI64(of: chosen).value
 }
 

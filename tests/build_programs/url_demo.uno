@@ -51,7 +51,7 @@ export function main(): Int {
         Ok(s) => if (!(s == "https://example.com:8080/a/b?x=1#h")) {
           produce panic("assertion failed")
         } else {
-          produce true
+          produce void
         },
       }
       match url.serialize(url: u, fragment: ExcludeFragment) {
@@ -59,11 +59,11 @@ export function main(): Int {
         Ok(noFrag) => if (!(noFrag == "https://example.com:8080/a/b?x=1")) {
           produce panic("assertion failed")
         } else {
-          produce true
+          produce void
         },
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -80,11 +80,11 @@ export function main(): Int {
         Ok(s) => if (!(s == "https://example.com/x")) {
           produce panic("assertion failed")
         } else {
-          produce true
+          produce void
         },
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -101,11 +101,11 @@ export function main(): Int {
         Ok(s) => if (!(s == "http://example.com/y")) {
           produce panic("assertion failed")
         } else {
-          produce true
+          produce void
         },
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -126,10 +126,10 @@ export function main(): Int {
         Ok(s) => if (!(s == "https://user:pass@example.com/secret")) {
           produce panic("assertion failed")
         } else {
-          produce true
+          produce void
         },
       }
-      produce 0
+      produce void
     },
   }
 
@@ -144,7 +144,7 @@ export function main(): Int {
     }) {
       produce panic("assertion failed")
     } else {
-      produce true
+      produce void
     },
   }
 
@@ -159,7 +159,7 @@ export function main(): Int {
     }) {
       produce panic("assertion failed")
     } else {
-      produce true
+      produce void
     },
   }
 
@@ -191,7 +191,7 @@ export function main(): Int {
           panic("assertion failed")
         }
 
-        produce 0
+        produce void
       },
     },
   }
@@ -207,7 +207,7 @@ export function main(): Int {
     }) {
       produce panic("assertion failed")
     } else {
-      produce true
+      produce void
     },
   }
 
@@ -222,7 +222,7 @@ export function main(): Int {
     }) {
       produce panic("assertion failed")
     } else {
-      produce true
+      produce void
     },
   }
 
@@ -237,7 +237,7 @@ export function main(): Int {
     }) {
       produce panic("assertion failed")
     } else {
-      produce true
+      produce void
     },
   }
 
@@ -245,7 +245,7 @@ export function main(): Int {
   match url.parseAbsolute(input: "https://#frag") {
     Ok(v) => panic("expected host-missing failure: " + inspect(v)),
     Err(_) => {
-      produce true
+      produce void
     },
   }
 
@@ -253,7 +253,7 @@ export function main(): Int {
   match url.parseAbsolute(input: "http://ex.com:99999/") {
     Ok(v) => panic("expected port-out-of-range: " + inspect(v)),
     Err(_) => {
-      produce true
+      produce void
     },
   }
 
@@ -269,7 +269,7 @@ export function main(): Int {
         panic("assertion failed")
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -285,7 +285,7 @@ export function main(): Int {
         panic("assertion failed")
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -311,7 +311,7 @@ export function main(): Int {
   match url.parseRequestTarget(target: "") {
     Ok(v) => panic("expected empty request-target rejection: " + inspect(v)),
     Err(_) => {
-      produce true
+      produce void
     },
   }
 
@@ -336,7 +336,7 @@ export function main(): Int {
         panic("assertion failed")
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -352,7 +352,7 @@ export function main(): Int {
         panic("assertion failed")
       }
 
-      produce 0
+      produce void
     },
   }
 
@@ -368,7 +368,7 @@ export function main(): Int {
         panic("assertion failed")
       }
 
-      produce 0
+      produce void
     },
   }
 

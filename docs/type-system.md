@@ -22,7 +22,7 @@ JSON layering.*
 - **Only `void` and `Never` may be dropped** (R-NO-DISCARD, **E0423**). `let _ = e`
   is not an exception.
   `main` returns any `T` | `Result<T, E>` | `AsyncResult<T, E>`.
-- **`if` requires `else`.** There is no unit-typed one-armed `if`.
+- **A value `if` requires `else`.** Only an `if` used as a statement may omit it.
 - **Nominal walls are private-field shapes today.** `type Name = Carrier`
   equations are rejected with **E0633** (§9); write
   `type Port = Port(private value: Int)` instead.
