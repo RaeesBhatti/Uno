@@ -47,8 +47,12 @@ import {
   ScaleOutOfRange,
 } from "uno:decimal"
 
-function expect(condition: Bool, label: String): void {
-  if (!condition) {
+type Verdict =
+  | Holds
+  | Broken
+
+function expect(condition: Verdict, label: String): void {
+  if (condition == Broken) {
     return panic(`FAILED: ${label}`)
   }
   return void
@@ -112,46 +116,46 @@ function popN(vec: Vector<Int>, remaining: Int): Vector<Int> {
 
 function verifyVectorSuite(): void {
   let emptyVec: Vector<Int> = vector.empty()
-  expect(condition: vector.length(of: emptyVec) == 0, label: "vec empty len")
+  expect(condition: vector.length(of: emptyVec) == 0 ? Holds : Broken, label: "vec empty len")
   expect(
-    condition: match vector.isEmpty(of: emptyVec) { Empty => true, NonEmpty => false },
+    condition: match vector.isEmpty(of: emptyVec) { Empty => Holds, NonEmpty => Broken },
     label: "vec empty isEmpty",
   )
-  expect(condition: !vector.toBool(of: emptyVec), label: "vec empty toBool")
+  expect(condition: !vector.toBool(of: emptyVec) ? Holds : Broken, label: "vec empty toBool")
   expect(
-    condition: match vector.get(of: emptyVec, at: 0) { None => true, Some(_) => false },
+    condition: match vector.get(of: emptyVec, at: 0) { None => Holds, Some(_) => Broken },
     label: "vec empty get 0",
   )
   expect(
-    condition: match vector.pop(of: emptyVec) { None => true, Some(_) => false },
+    condition: match vector.pop(of: emptyVec) { None => Holds, Some(_) => Broken },
     label: "vec empty pop",
   )
   expect(
-    condition: match vector.set(in: emptyVec, at: 0, value: 9) { Err(_) => true, Ok(_) => false },
+    condition: match vector.set(in: emptyVec, at: 0, value: 9) { Err(_) => Holds, Ok(_) => Broken },
     label: "vec empty set err",
   )
 
   // Build 4100 elements crossing 16, 256, and 4096 radix-16 trie levels.
   let v4100 = pushRange(vec: emptyVec, current: 0, end: 4100)
-  expect(condition: vector.length(of: v4100) == 4100, label: "vec 4100 len")
+  expect(condition: vector.length(of: v4100) == 4100 ? Holds : Broken, label: "vec 4100 len")
   expect(
-    condition: match vector.isEmpty(of: v4100) { NonEmpty => true, Empty => false },
+    condition: match vector.isEmpty(of: v4100) { NonEmpty => Holds, Empty => Broken },
     label: "vec 4100 nonEmpty",
   )
-  expect(condition: vector.toBool(of: v4100), label: "vec 4100 toBool")
+  expect(condition: vector.toBool(of: v4100) ? Holds : Broken, label: "vec 4100 toBool")
 
   // Spot check all radix boundaries and out-of-bounds indices.
-  expect(condition: vector.get(of: v4100, at: 0) == Some(0), label: "vec get 0")
-  expect(condition: vector.get(of: v4100, at: 15) == Some(15), label: "vec get 15")
-  expect(condition: vector.get(of: v4100, at: 16) == Some(16), label: "vec get 16")
-  expect(condition: vector.get(of: v4100, at: 255) == Some(255), label: "vec get 255")
-  expect(condition: vector.get(of: v4100, at: 256) == Some(256), label: "vec get 256")
-  expect(condition: vector.get(of: v4100, at: 1024) == Some(1024), label: "vec get 1024")
-  expect(condition: vector.get(of: v4100, at: 4095) == Some(4095), label: "vec get 4095")
-  expect(condition: vector.get(of: v4100, at: 4096) == Some(4096), label: "vec get 4096")
-  expect(condition: vector.get(of: v4100, at: 4099) == Some(4099), label: "vec get 4099")
-  expect(condition: vector.get(of: v4100, at: -1) == None, label: "vec get -1")
-  expect(condition: vector.get(of: v4100, at: 4100) == None, label: "vec get 4100")
+  expect(condition: vector.get(of: v4100, at: 0) == Some(0) ? Holds : Broken, label: "vec get 0")
+  expect(condition: vector.get(of: v4100, at: 15) == Some(15) ? Holds : Broken, label: "vec get 15")
+  expect(condition: vector.get(of: v4100, at: 16) == Some(16) ? Holds : Broken, label: "vec get 16")
+  expect(condition: vector.get(of: v4100, at: 255) == Some(255) ? Holds : Broken, label: "vec get 255")
+  expect(condition: vector.get(of: v4100, at: 256) == Some(256) ? Holds : Broken, label: "vec get 256")
+  expect(condition: vector.get(of: v4100, at: 1024) == Some(1024) ? Holds : Broken, label: "vec get 1024")
+  expect(condition: vector.get(of: v4100, at: 4095) == Some(4095) ? Holds : Broken, label: "vec get 4095")
+  expect(condition: vector.get(of: v4100, at: 4096) == Some(4096) ? Holds : Broken, label: "vec get 4096")
+  expect(condition: vector.get(of: v4100, at: 4099) == Some(4099) ? Holds : Broken, label: "vec get 4099")
+  expect(condition: vector.get(of: v4100, at: -1) == None ? Holds : Broken, label: "vec get -1")
+  expect(condition: vector.get(of: v4100, at: 4100) == None ? Holds : Broken, label: "vec get 4100")
 
   // Verify sum via fold: 0 + 1 + ... + 4099 = 4099 * 4100 / 2 = 8402950.
   let sum4100 = vector.fold(
@@ -159,80 +163,80 @@ function verifyVectorSuite(): void {
     from: 0,
     with: (acc, item) => exactAdd(a: acc, b: item),
   )
-  expect(condition: sum4100 == 8402950, label: "vec fold sum 4100")
+  expect(condition: sum4100 == 8402950 ? Holds : Broken, label: "vec fold sum 4100")
 
   // Structural sharing & immutability on set.
   let vUpdated = match vector.set(in: v4100, at: 4097, value: 99999) {
     Ok(updated) => updated,
     Err(_) => panic("vec set 4097 failed"),
   }
-  expect(condition: vector.get(of: v4100, at: 4097) == Some(4097), label: "vec original unchanged")
-  expect(condition: vector.get(of: vUpdated, at: 4097) == Some(99999), label: "vec updated changed")
-  expect(condition: vector.get(of: vUpdated, at: 4096) == Some(4096), label: "vec neighbor intact")
+  expect(condition: vector.get(of: v4100, at: 4097) == Some(4097) ? Holds : Broken, label: "vec original unchanged")
+  expect(condition: vector.get(of: vUpdated, at: 4097) == Some(99999) ? Holds : Broken, label: "vec updated changed")
+  expect(condition: vector.get(of: vUpdated, at: 4096) == Some(4096) ? Holds : Broken, label: "vec neighbor intact")
   expect(
-    condition: match vector.set(in: v4100, at: -5, value: 1) { Err(_) => true, Ok(_) => false },
+    condition: match vector.set(in: v4100, at: -5, value: 1) { Err(_) => Holds, Ok(_) => Broken },
     label: "vec set negative err",
   )
   expect(
-    condition: match vector.set(in: v4100, at: 4100, value: 1) { Err(_) => true, Ok(_) => false },
+    condition: match vector.set(in: v4100, at: 4100, value: 1) { Err(_) => Holds, Ok(_) => Broken },
     label: "vec set oob err",
   )
 
   // Pop across radix boundaries (4100 -> 4096 -> 256 -> 16 -> 15 -> 0) and canonical equality.
   let poppedTo20 = popN(vec: v4100, remaining: 4080)
   let fresh20 = vector.fromList(items: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
-  expect(condition: vector.length(of: poppedTo20) == 20, label: "vec pop len 20")
-  expect(condition: poppedTo20 == fresh20, label: "vec canonical shape after pop 20")
+  expect(condition: vector.length(of: poppedTo20) == 20 ? Holds : Broken, label: "vec pop len 20")
+  expect(condition: poppedTo20 == fresh20 ? Holds : Broken, label: "vec canonical shape after pop 20")
   let poppedTo15 = popN(vec: poppedTo20, remaining: 5)
   let fresh15 = pushRange(vec: emptyVec, current: 0, end: 15)
-  expect(condition: poppedTo15 == fresh15, label: "vec canonical shape after pop 15")
+  expect(condition: poppedTo15 == fresh15 ? Holds : Broken, label: "vec canonical shape after pop 15")
   let poppedTo0 = popN(vec: poppedTo15, remaining: 15)
-  expect(condition: poppedTo0 == emptyVec, label: "vec pop all to empty")
+  expect(condition: poppedTo0 == emptyVec ? Holds : Broken, label: "vec pop all to empty")
 
   // Slice crossing multiple subtrees, concat, toList/fromList roundtrip.
   let sliced = vector.slice(of: v4100, from: 4088, to: 4100)
-  expect(condition: vector.length(of: sliced) == 12, label: "vec slice len")
+  expect(condition: vector.length(of: sliced) == 12 ? Holds : Broken, label: "vec slice len")
   expect(
-    condition: vector.toList(of: sliced) == [4088, 4089, 4090, 4091, 4092, 4093, 4094, 4095, 4096, 4097, 4098, 4099],
+    condition: vector.toList(of: sliced) == [4088, 4089, 4090, 4091, 4092, 4093, 4094, 4095, 4096, 4097, 4098, 4099] ? Holds : Broken,
     label: "vec slice exact order across 4096 boundary",
   )
   expect(
-    condition: vector.length(of: vector.slice(of: v4100, from: 500, to: 400)) == 0,
+    condition: vector.length(of: vector.slice(of: v4100, from: 500, to: 400)) == 0 ? Holds : Broken,
     label: "vec empty inverted slice",
   )
   let clamped = vector.slice(of: fresh15, from: -10, to: 100)
-  expect(condition: clamped == fresh15, label: "vec clamped full slice")
+  expect(condition: clamped == fresh15 ? Holds : Broken, label: "vec clamped full slice")
 
   let joined = vector.concat(
     left: vector.fromList(items: [1, 2, 3]),
     right: vector.fromList(items: [4, 5, 6, 7]),
   )
   expect(
-    condition: vector.toList(of: joined) == [1, 2, 3, 4, 5, 6, 7],
+    condition: vector.toList(of: joined) == [1, 2, 3, 4, 5, 6, 7] ? Holds : Broken,
     label: "vec concat",
   )
 
   // map, filter (Keep/Drop), findIndex.
   let doubled = vector.map(over: joined, transform: (x) => exactMul(a: x, b: 2))
   expect(
-    condition: vector.toList(of: doubled) == [2, 4, 6, 8, 10, 12, 14],
+    condition: vector.toList(of: doubled) == [2, 4, 6, 8, 10, 12, 14] ? Holds : Broken,
     label: "vec map",
   )
   let evens = vector.filter(
     over: joined,
     where: (x) => exactRem(a: x, b: 2) == 0 ? Keep : Drop,
   )
-  expect(condition: vector.toList(of: evens) == [2, 4, 6], label: "vec filter")
+  expect(condition: vector.toList(of: evens) == [2, 4, 6] ? Holds : Broken, label: "vec filter")
   let foundIdx = vector.findIndex(
     in: v4100,
     where: (x) => x == 4097 ? Keep : Drop,
   )
-  expect(condition: foundIdx == Some(4097), label: "vec findIndex found")
+  expect(condition: foundIdx == Some(4097) ? Holds : Broken, label: "vec findIndex found")
   let missingIdx = vector.findIndex(
     in: v4100,
     where: (x) => x == 9999 ? Keep : Drop,
   )
-  expect(condition: missingIdx == None, label: "vec findIndex missing")
+  expect(condition: missingIdx == None ? Holds : Broken, label: "vec findIndex missing")
 
   log.info(message: `vector: ok len=${vector.length(of: v4100)} sum=${sum4100}`)
   return void
@@ -267,23 +271,23 @@ function verifyByteBuilderSuite(): void {
   // Invalid capacity rejections.
   expect(
     condition: match byteBuilder.create(maximumBytes: -1) {
-      Err(InvalidCapacity) => true,
+      Err(InvalidCapacity) => Holds,
       Ok(=b) => {
         byteBuilder.discard(builder: b)
-        produce false
+        produce Broken
       },
-      Err(_) => false,
+      Err(_) => Broken,
     },
     label: "bb negative cap",
   )
   expect(
     condition: match byteBuilder.create(maximumBytes: 67108865) {
-      Err(InvalidCapacity) => true,
+      Err(InvalidCapacity) => Holds,
       Ok(=b) => {
         byteBuilder.discard(builder: b)
-        produce false
+        produce Broken
       },
-      Err(_) => false,
+      Err(_) => Broken,
     },
     label: "bb over 64MiB cap",
   )
@@ -316,7 +320,7 @@ function verifyByteBuilderSuite(): void {
   let =b12 = unwrapStep(step: byteBuilder.appendUtf8(builder: b11, text: "uno!"), label: "utf8")
   let MeasuredByteBuilder(=b13, measuredLen) = byteBuilder.measure(builder: b12)
   // Expected: 1 + 2 + 2 + 4 + 4 + 4 + 4 + 8 + 8 + 8 + 8 + 4 = 57 bytes.
-  expect(condition: measuredLen == 57, label: "bb measure 57")
+  expect(condition: measuredLen == 57 ? Holds : Broken, label: "bb measure 57")
 
   // Out-of-range scalar rejected without losing builder state.
   let =b14 = match byteBuilder.appendU8(builder: b13, value: 256) {
@@ -331,21 +335,21 @@ function verifyByteBuilderSuite(): void {
     },
   }
   let out = byteBuilder.finish(builder: b14)
-  expect(condition: bytes.length(of: out) == 57, label: "bb finish len 57")
-  expect(condition: bytes.readU8(of: out, at: 0) == Ok(171), label: "bb byte 0")
-  expect(condition: bytes.readI32Be(of: out, at: 13) == Ok(-1), label: "bb i32be -1")
+  expect(condition: bytes.length(of: out) == 57 ? Holds : Broken, label: "bb finish len 57")
+  expect(condition: bytes.readU8(of: out, at: 0) == Ok(171) ? Holds : Broken, label: "bb byte 0")
+  expect(condition: bytes.readI32Be(of: out, at: 13) == Ok(-1) ? Holds : Broken, label: "bb i32be -1")
 
   // Round-trip U64 BE/LE and I64 BE/LE from assembled buffer!
   let rtU64Be = u64.fromBytesBe(of: bytes.slice(of: out, from: 21, to: 29))
   let rtU64Le = u64.fromBytesLe(of: bytes.slice(of: out, from: 29, to: 37))
   let rtI64Be = i64.fromBytesBe(of: bytes.slice(of: out, from: 37, to: 45))
   let rtI64Le = i64.fromBytesLe(of: bytes.slice(of: out, from: 45, to: 53))
-  expect(condition: rtU64Be == Ok(u64Val), label: "bb roundtrip u64Be")
-  expect(condition: rtU64Le == Ok(u64Val), label: "bb roundtrip u64Le")
-  expect(condition: rtI64Be == Ok(i64Val), label: "bb roundtrip i64Be")
-  expect(condition: rtI64Le == Ok(i64Val), label: "bb roundtrip i64Le")
+  expect(condition: rtU64Be == Ok(u64Val) ? Holds : Broken, label: "bb roundtrip u64Be")
+  expect(condition: rtU64Le == Ok(u64Val) ? Holds : Broken, label: "bb roundtrip u64Le")
+  expect(condition: rtI64Be == Ok(i64Val) ? Holds : Broken, label: "bb roundtrip i64Be")
+  expect(condition: rtI64Le == Ok(i64Val) ? Holds : Broken, label: "bb roundtrip i64Le")
   expect(
-    condition: bytes.toUtf8(of: bytes.slice(of: out, from: 53, to: 57)) == Some("uno!"),
+    condition: bytes.toUtf8(of: bytes.slice(of: out, from: 53, to: 57)) == Some("uno!") ? Holds : Broken,
     label: "bb roundtrip utf8",
   )
 
@@ -367,7 +371,7 @@ function verifyByteBuilderSuite(): void {
     },
   }
   let limOut = byteBuilder.finish(builder: lim2)
-  expect(condition: bytes.toUtf8(of: limOut) == Some("abc"), label: "bb state intact after LimitExceeded")
+  expect(condition: bytes.toUtf8(of: limOut) == Some("abc") ? Holds : Broken, label: "bb state intact after LimitExceeded")
 
   // Flush threshold stress: 600 single-byte appends (crosses 256-byte pending flush twice).
   let =big0 = match byteBuilder.create(maximumBytes: 1000) {
@@ -376,10 +380,10 @@ function verifyByteBuilderSuite(): void {
   }
   let =big1 = appendRepeatedU8(builder: big0, current: 0, end: 600)
   let bigOut = byteBuilder.finish(builder: big1)
-  expect(condition: bytes.length(of: bigOut) == 600, label: "bb 600 bytes len")
-  expect(condition: bytes.readU8(of: bigOut, at: 0) == Ok(0), label: "bb 600 byte 0")
-  expect(condition: bytes.readU8(of: bigOut, at: 255) == Ok(255), label: "bb 600 byte 255")
-  expect(condition: bytes.readU8(of: bigOut, at: 599) == Ok(87), label: "bb 600 byte 599")
+  expect(condition: bytes.length(of: bigOut) == 600 ? Holds : Broken, label: "bb 600 bytes len")
+  expect(condition: bytes.readU8(of: bigOut, at: 0) == Ok(0) ? Holds : Broken, label: "bb 600 byte 0")
+  expect(condition: bytes.readU8(of: bigOut, at: 255) == Ok(255) ? Holds : Broken, label: "bb 600 byte 255")
+  expect(condition: bytes.readU8(of: bigOut, at: 599) == Ok(87) ? Holds : Broken, label: "bb 600 byte 599")
 
   // Explicit discard path.
   let =disc0 = match byteBuilder.create(maximumBytes: 16) {
@@ -409,26 +413,26 @@ function mustI64(text: String): I64 {
 
 function verifyU64I64Suite(): void {
   // Boundary strings and exact roundtrips.
-  expect(condition: u64.toString(of: u64.zero) == "0", label: "u64 0")
-  expect(condition: u64.toString(of: u64.one) == "1", label: "u64 1")
+  expect(condition: u64.toString(of: u64.zero) == "0" ? Holds : Broken, label: "u64 0")
+  expect(condition: u64.toString(of: u64.one) == "1" ? Holds : Broken, label: "u64 1")
   expect(
-    condition: u64.toString(of: u64.maxValue) == "18446744073709551615",
+    condition: u64.toString(of: u64.maxValue) == "18446744073709551615" ? Holds : Broken,
     label: "u64 max dec",
   )
   expect(
-    condition: u64.toHex(of: u64.maxValue) == "ffffffffffffffff",
+    condition: u64.toHex(of: u64.maxValue) == "ffffffffffffffff" ? Holds : Broken,
     label: "u64 max hex",
   )
   expect(
-    condition: u64.fromString(of: "18446744073709551615") == Ok(u64.maxValue),
+    condition: u64.fromString(of: "18446744073709551615") == Ok(u64.maxValue) ? Holds : Broken,
     label: "u64 parse max",
   )
   expect(
-    condition: match u64.fromString(of: "18446744073709551616") { Err(_) => true, Ok(_) => false },
+    condition: match u64.fromString(of: "18446744073709551616") { Err(_) => Holds, Ok(_) => Broken },
     label: "u64 parse max+1 err",
   )
   expect(
-    condition: u64.fromHex(of: "0xdeadbeefcafebabe") == u64.fromHex(of: "DEADBEEFCAFEBABE"),
+    condition: u64.fromHex(of: "0xdeadbeefcafebabe") == u64.fromHex(of: "DEADBEEFCAFEBABE") ? Holds : Broken,
     label: "u64 hex prefix case",
   )
 
@@ -437,36 +441,36 @@ function verifyU64I64Suite(): void {
   let two32 = mustU64(text: "4294967296")
   let maxSafe = mustU64(text: "9007199254740991")
   let overSafe = mustU64(text: "9007199254740992")
-  expect(condition: u64.add(left: two32m1, right: u64.one) == Ok(two32), label: "u64 2^32-1 + 1")
-  expect(condition: u64.toInt(of: maxSafe) == Ok(9007199254740991), label: "u64 maxSafe toInt")
+  expect(condition: u64.add(left: two32m1, right: u64.one) == Ok(two32) ? Holds : Broken, label: "u64 2^32-1 + 1")
+  expect(condition: u64.toInt(of: maxSafe) == Ok(9007199254740991) ? Holds : Broken, label: "u64 maxSafe toInt")
   expect(
-    condition: match u64.toInt(of: overSafe) { Err(_) => true, Ok(_) => false },
+    condition: match u64.toInt(of: overSafe) { Err(_) => Holds, Ok(_) => Broken },
     label: "u64 overSafe toInt err",
   )
   expect(
-    condition: match u64.fromInt(of: -1) { Err(_) => true, Ok(_) => false },
+    condition: match u64.fromInt(of: -1) { Err(_) => Holds, Ok(_) => Broken },
     label: "u64 fromInt -1 err",
   )
 
   // Wrapping & checked U64 arithmetic.
   expect(
-    condition: u64.wrappingAdd(left: u64.maxValue, right: u64.one) == u64.zero,
+    condition: u64.wrappingAdd(left: u64.maxValue, right: u64.one) == u64.zero ? Holds : Broken,
     label: "u64 wrap add",
   )
   expect(
-    condition: u64.wrappingSub(left: u64.zero, right: u64.one) == u64.maxValue,
+    condition: u64.wrappingSub(left: u64.zero, right: u64.one) == u64.maxValue ? Holds : Broken,
     label: "u64 wrap sub",
   )
   expect(
-    condition: match u64.add(left: u64.maxValue, right: u64.one) { Err(Overflow) => true, _ => false },
+    condition: match u64.add(left: u64.maxValue, right: u64.one) { Err(Overflow) => Holds, _ => Broken },
     label: "u64 checked add overflow",
   )
   expect(
-    condition: match u64.sub(left: u64.zero, right: u64.one) { Err(Overflow) => true, _ => false },
+    condition: match u64.sub(left: u64.zero, right: u64.one) { Err(Overflow) => Holds, _ => Broken },
     label: "u64 checked sub overflow",
   )
   expect(
-    condition: match u64.div(left: u64.one, right: u64.zero) { Err(DivisionByZero) => true, _ => false },
+    condition: match u64.div(left: u64.one, right: u64.zero) { Err(DivisionByZero) => Holds, _ => Broken },
     label: "u64 div zero",
   )
 
@@ -476,26 +480,26 @@ function verifyU64I64Suite(): void {
   let uDiv = match u64.div(left: uA, right: uB) { Ok(v) => v, Err(_) => panic("u64 div") }
   let uRem = match u64.rem(left: uA, right: uB) { Ok(v) => v, Err(_) => panic("u64 rem") }
   expect(
-    condition: u64.toString(of: uMulWrap) == "3629244635401947334",
+    condition: u64.toString(of: uMulWrap) == "3629244635401947334" ? Holds : Broken,
     label: "u64 wrap mul exact oracle",
   )
   expect(
-    condition: u64.toString(of: uDiv) == "1249999",
+    condition: u64.toString(of: uDiv) == "1249999" ? Holds : Broken,
     label: "u64 div exact oracle",
   )
   expect(
-    condition: u64.toString(of: uRem) == "9764044028877",
+    condition: u64.toString(of: uRem) == "9764044028877" ? Holds : Broken,
     label: "u64 rem exact oracle",
   )
   expect(
     condition: u64.add(
       left: match u64.mul(left: uDiv, right: uB) { Ok(v) => v, Err(_) => panic("u64 mul check") },
       right: uRem,
-    ) == Ok(uA),
+    ) == Ok(uA) ? Holds : Broken,
     label: "u64 div/rem identity",
   )
   expect(
-    condition: match u64.mul(left: uA, right: uB) { Err(Overflow) => true, _ => false },
+    condition: match u64.mul(left: uA, right: uB) { Err(Overflow) => Holds, _ => Broken },
     label: "u64 checked mul overflow",
   )
 
@@ -505,74 +509,74 @@ function verifyU64I64Suite(): void {
   let shr4 = match u64.logicalShiftRight(of: pat, by: 4) { Ok(v) => v, Err(_) => panic("shr4") }
   let rotl4 = match u64.rotateLeft(of: pat, by: 4) { Ok(v) => v, Err(_) => panic("rotl4") }
   let rotr4 = match u64.rotateRight(of: pat, by: 4) { Ok(v) => v, Err(_) => panic("rotr4") }
-  expect(condition: u64.toHex(of: shl4) == "f0", label: "u64 shl 4")
-  expect(condition: u64.toHex(of: shr4) == "f00000000000000", label: "u64 shr 4")
-  expect(condition: u64.toHex(of: rotl4) == "ff", label: "u64 rotl 4")
-  expect(condition: u64.toHex(of: rotr4) == "ff00000000000000", label: "u64 rotr 4")
-  expect(condition: u64.leadingZeros(of: u64.zero) == 64, label: "u64 clz 0")
-  expect(condition: u64.trailingZeros(of: u64.zero) == 64, label: "u64 ctz 0")
-  expect(condition: u64.leadingZeros(of: two32) == 31, label: "u64 clz 2^32")
-  expect(condition: u64.trailingZeros(of: two32) == 32, label: "u64 ctz 2^32")
-  expect(condition: u64.popCount(of: pat) == 8, label: "u64 popCount pat")
-  expect(condition: u64.popCount(of: u64.maxValue) == 64, label: "u64 popCount max")
+  expect(condition: u64.toHex(of: shl4) == "f0" ? Holds : Broken, label: "u64 shl 4")
+  expect(condition: u64.toHex(of: shr4) == "f00000000000000" ? Holds : Broken, label: "u64 shr 4")
+  expect(condition: u64.toHex(of: rotl4) == "ff" ? Holds : Broken, label: "u64 rotl 4")
+  expect(condition: u64.toHex(of: rotr4) == "ff00000000000000" ? Holds : Broken, label: "u64 rotr 4")
+  expect(condition: u64.leadingZeros(of: u64.zero) == 64 ? Holds : Broken, label: "u64 clz 0")
+  expect(condition: u64.trailingZeros(of: u64.zero) == 64 ? Holds : Broken, label: "u64 ctz 0")
+  expect(condition: u64.leadingZeros(of: two32) == 31 ? Holds : Broken, label: "u64 clz 2^32")
+  expect(condition: u64.trailingZeros(of: two32) == 32 ? Holds : Broken, label: "u64 ctz 2^32")
+  expect(condition: u64.popCount(of: pat) == 8 ? Holds : Broken, label: "u64 popCount pat")
+  expect(condition: u64.popCount(of: u64.maxValue) == 64 ? Holds : Broken, label: "u64 popCount max")
   expect(
-    condition: match u64.shiftLeft(of: u64.one, by: 64) { Err(_) => true, Ok(_) => false },
+    condition: match u64.shiftLeft(of: u64.one, by: 64) { Err(_) => Holds, Ok(_) => Broken },
     label: "u64 shl 64 err",
   )
   expect(
-    condition: match u64.shiftLeft(of: u64.one, by: -1) { Err(_) => true, Ok(_) => false },
+    condition: match u64.shiftLeft(of: u64.one, by: -1) { Err(_) => Holds, Ok(_) => Broken },
     label: "u64 shl -1 err",
   )
 
   // I64 boundaries & signed overflow traps (MIN / -1, MIN % -1, -MIN).
   expect(
-    condition: i64.toString(of: i64.minValue) == "-9223372036854775808",
+    condition: i64.toString(of: i64.minValue) == "-9223372036854775808" ? Holds : Broken,
     label: "i64 min str",
   )
   expect(
-    condition: i64.toString(of: i64.maxValue) == "9223372036854775807",
+    condition: i64.toString(of: i64.maxValue) == "9223372036854775807" ? Holds : Broken,
     label: "i64 max str",
   )
   expect(
-    condition: i64.fromString(of: "-9223372036854775808") == Ok(i64.minValue),
+    condition: i64.fromString(of: "-9223372036854775808") == Ok(i64.minValue) ? Holds : Broken,
     label: "i64 parse min",
   )
   expect(
-    condition: i64.fromString(of: "9223372036854775807") == Ok(i64.maxValue),
+    condition: i64.fromString(of: "9223372036854775807") == Ok(i64.maxValue) ? Holds : Broken,
     label: "i64 parse max",
   )
   expect(
-    condition: match i64.fromString(of: "9223372036854775808") { Err(_) => true, Ok(_) => false },
+    condition: match i64.fromString(of: "9223372036854775808") { Err(_) => Holds, Ok(_) => Broken },
     label: "i64 parse max+1 err",
   )
   expect(
-    condition: match i64.fromString(of: "-9223372036854775809") { Err(_) => true, Ok(_) => false },
+    condition: match i64.fromString(of: "-9223372036854775809") { Err(_) => Holds, Ok(_) => Broken },
     label: "i64 parse min-1 err",
   )
 
   let negOne = i64.fromInt(of: -1)
   expect(
-    condition: match i64.div(left: i64.minValue, right: negOne) { Err(Overflow) => true, _ => false },
+    condition: match i64.div(left: i64.minValue, right: negOne) { Err(Overflow) => Holds, _ => Broken },
     label: "i64 MIN / -1 overflow",
   )
   expect(
-    condition: match i64.rem(left: i64.minValue, right: negOne) { Err(Overflow) => true, _ => false },
+    condition: match i64.rem(left: i64.minValue, right: negOne) { Err(Overflow) => Holds, _ => Broken },
     label: "i64 MIN % -1 overflow",
   )
   expect(
-    condition: match i64.neg(of: i64.minValue) { Err(Overflow) => true, _ => false },
+    condition: match i64.neg(of: i64.minValue) { Err(Overflow) => Holds, _ => Broken },
     label: "i64 -MIN overflow",
   )
   expect(
-    condition: match i64.add(left: i64.maxValue, right: i64.one) { Err(Overflow) => true, _ => false },
+    condition: match i64.add(left: i64.maxValue, right: i64.one) { Err(Overflow) => Holds, _ => Broken },
     label: "i64 MAX + 1 overflow",
   )
   expect(
-    condition: match i64.sub(left: i64.minValue, right: i64.one) { Err(Overflow) => true, _ => false },
+    condition: match i64.sub(left: i64.minValue, right: i64.one) { Err(Overflow) => Holds, _ => Broken },
     label: "i64 MIN - 1 overflow",
   )
   expect(
-    condition: i64.lt(left: i64.minValue, right: i64.zero) && i64.gt(left: i64.maxValue, right: i64.zero),
+    condition: i64.lt(left: i64.minValue, right: i64.zero) && i64.gt(left: i64.maxValue, right: i64.zero) ? Holds : Broken,
     label: "i64 signed ordering",
   )
 
@@ -586,17 +590,17 @@ function verifyU64I64Suite(): void {
     Err(_) => panic("asr min 63"),
   }
   expect(
-    condition: i64.toString(of: asrMin1) == "-4611686018427387904",
+    condition: i64.toString(of: asrMin1) == "-4611686018427387904" ? Holds : Broken,
     label: "i64 asr MIN >> 1",
   )
-  expect(condition: i64.eq(left: asrMin63, right: negOne), label: "i64 asr MIN >> 63 == -1")
+  expect(condition: i64.eq(left: asrMin63, right: negOne) ? Holds : Broken, label: "i64 asr MIN >> 63 == -1")
 
   // Safe Int boundary for I64.
   let minSafeI64 = i64.fromInt(of: -9007199254740991)
   let belowSafeI64 = mustI64(text: "-9007199254740992")
-  expect(condition: i64.toInt(of: minSafeI64) == Ok(-9007199254740991), label: "i64 minSafe toInt")
+  expect(condition: i64.toInt(of: minSafeI64) == Ok(-9007199254740991) ? Holds : Broken, label: "i64 minSafe toInt")
   expect(
-    condition: match i64.toInt(of: belowSafeI64) { Err(_) => true, Ok(_) => false },
+    condition: match i64.toInt(of: belowSafeI64) { Err(_) => Holds, Ok(_) => Broken },
     label: "i64 belowSafe toInt err",
   )
 
@@ -609,8 +613,8 @@ function verifyU64I64Suite(): void {
     Ok(v) => v,
     Err(_) => panic("i64 rem"),
   }
-  expect(condition: i64.toString(of: iDiv) == "-810000591300", label: "i64 div exact oracle")
-  expect(condition: i64.toString(of: iRem) == "-532907", label: "i64 rem exact oracle")
+  expect(condition: i64.toString(of: iDiv) == "-810000591300" ? Holds : Broken, label: "i64 div exact oracle")
+  expect(condition: i64.toString(of: iRem) == "-532907" ? Holds : Broken, label: "i64 rem exact oracle")
 
   log.info(message: `u64_i64: ok`)
   return void
@@ -633,39 +637,39 @@ function mustBigHex(text: String): BigInt {
 function verifyBigIntSuite(): void {
   // Conversions and sign/zero/negative ADTs.
   expect(
-    condition: match bigint.isZero(of: bigint.zero) { ZeroValue => true, NonZeroValue => false },
+    condition: match bigint.isZero(of: bigint.zero) { ZeroValue => Holds, NonZeroValue => Broken },
     label: "big 0 isZero",
   )
   expect(
-    condition: match bigint.sign(of: bigint.zero) { Zero => true, _ => false },
+    condition: match bigint.sign(of: bigint.zero) { Zero => Holds, _ => Broken },
     label: "big 0 sign",
   )
   expect(
-    condition: match bigint.sign(of: bigint.fromInt(of: -5)) { Negative => true, _ => false },
+    condition: match bigint.sign(of: bigint.fromInt(of: -5)) { Negative => Holds, _ => Broken },
     label: "big -5 sign",
   )
   expect(
-    condition: match bigint.isNegative(of: bigint.fromInt(of: -5)) { NegativeValue => true, NonNegativeValue => false },
+    condition: match bigint.isNegative(of: bigint.fromInt(of: -5)) { NegativeValue => Holds, NonNegativeValue => Broken },
     label: "big -5 isNeg",
   )
   expect(
-    condition: match bigint.isNegative(of: bigint.zero) { NonNegativeValue => true, NegativeValue => false },
+    condition: match bigint.isNegative(of: bigint.zero) { NonNegativeValue => Holds, NegativeValue => Broken },
     label: "big 0 nonNeg",
   )
   expect(
-    condition: bigint.toString(of: bigint.fromU64(of: u64.maxValue)) == "18446744073709551615",
+    condition: bigint.toString(of: bigint.fromU64(of: u64.maxValue)) == "18446744073709551615" ? Holds : Broken,
     label: "big fromU64 max",
   )
   expect(
-    condition: bigint.toString(of: bigint.fromI64(of: i64.minValue)) == "-9223372036854775808",
+    condition: bigint.toString(of: bigint.fromI64(of: i64.minValue)) == "-9223372036854775808" ? Holds : Broken,
     label: "big fromI64 min",
   )
   expect(
-    condition: bigint.toInt(of: bigint.fromInt(of: -9007199254740991)) == Ok(-9007199254740991),
+    condition: bigint.toInt(of: bigint.fromInt(of: -9007199254740991)) == Ok(-9007199254740991) ? Holds : Broken,
     label: "big toInt minSafe",
   )
   expect(
-    condition: match bigint.toInt(of: mustBig(text: "9007199254740992")) { Err(_) => true, Ok(_) => false },
+    condition: match bigint.toInt(of: mustBig(text: "9007199254740992")) { Err(_) => Holds, Ok(_) => Broken },
     label: "big toInt overflow",
   )
 
@@ -673,11 +677,11 @@ function verifyBigIntSuite(): void {
   let a256 = mustBigHex(text: "0xdeadbeefcafebabe0123456789abcdef112233445566778899aabbccddeeff01")
   let b256 = mustBigHex(text: "-0x7fedcba987654321fedcba987654321000112233445566778899aabbccddeeff")
   expect(
-    condition: bigint.toHex(of: a256) == "deadbeefcafebabe0123456789abcdef112233445566778899aabbccddeeff01",
+    condition: bigint.toHex(of: a256) == "deadbeefcafebabe0123456789abcdef112233445566778899aabbccddeeff01" ? Holds : Broken,
     label: "big 256 hex roundtrip",
   )
   expect(
-    condition: bigint.fromString(of: bigint.toString(of: a256)) == Ok(a256),
+    condition: bigint.fromString(of: bigint.toString(of: a256)) == Ok(a256) ? Holds : Broken,
     label: "big 256 dec roundtrip",
   )
 
@@ -692,39 +696,39 @@ function verifyBigIntSuite(): void {
   let shl73 = match bigint.shiftLeft(of: a256, by: 73) { Ok(v) => v, Err(_) => panic("big shl") }
 
   expect(
-    condition: bigint.toString(of: sum256) == "42856554574877305017609814792793105916511472027288143457940490092831143170050",
+    condition: bigint.toString(of: sum256) == "42856554574877305017609814792793105916511472027288143457940490092831143170050" ? Holds : Broken,
     label: "big sum256 exact",
   )
   expect(
-    condition: bigint.toString(of: diff256) == "158584314873728324789610797169471770904249792521023607964234720981735330082304",
+    condition: bigint.toString(of: diff256) == "158584314873728324789610797169471770904249792521023607964234720981735330082304" ? Holds : Broken,
     label: "big diff256 exact",
   )
   expect(
-    condition: bigint.toString(of: prod256) == "-5828075163485093479863295737595648670910476279718234233196716390784891872089371868233261038799364928280324752999039348219570818218221332578017111049236479",
+    condition: bigint.toString(of: prod256) == "-5828075163485093479863295737595648670910476279718234233196716390784891872089371868233261038799364928280324752999039348219570818218221332578017111049236479" ? Holds : Broken,
     label: "big prod256 exact",
   )
   expect(
-    condition: bigint.toString(of: and256) == "57896405404310531115650324688454225051329346089191416748527689326364037615873",
+    condition: bigint.toString(of: and256) == "57896405404310531115650324688454225051329346089191416748527689326364037615873" ? Holds : Broken,
     label: "big and256 exact",
   )
   expect(
-    condition: bigint.toString(of: or256) == "-15039850829433226098040509895661119134817874061903273290587199233532894445823",
+    condition: bigint.toString(of: or256) == "-15039850829433226098040509895661119134817874061903273290587199233532894445823" ? Holds : Broken,
     label: "big or256 exact",
   )
   expect(
-    condition: bigint.toString(of: xor256) == "-72936256233743757213690834584115344186147220151094690039114888559896932061696",
+    condition: bigint.toString(of: xor256) == "-72936256233743757213690834584115344186147220151094690039114888559896932061696" ? Holds : Broken,
     label: "big xor256 exact",
   )
   expect(
-    condition: bigint.toString(of: negAnd) == "-115760285553736041001650815876793557545198506336059149001674804770816131071999",
+    condition: bigint.toString(of: negAnd) == "-115760285553736041001650815876793557545198506336059149001674804770816131071999" ? Holds : Broken,
     label: "big negAnd exact",
   )
   expect(
-    condition: bigint.toString(of: negShr) == "-421015139359409730866904219061975400064469142284853531259775012182",
+    condition: bigint.toString(of: negShr) == "-421015139359409730866904219061975400064469142284853531259775012182" ? Holds : Broken,
     label: "big negShr exact",
   )
   expect(
-    condition: bigint.toHex(of: shl73) == "1bd5b7ddf95fd757c02468acf13579bde22446688aaccef1133557799bbddfe02000000000000000000",
+    condition: bigint.toHex(of: shl73) == "1bd5b7ddf95fd757c02468acf13579bde22446688aaccef1133557799bbddfe02000000000000000000" ? Holds : Broken,
     label: "big shl73 exact",
   )
 
@@ -743,18 +747,18 @@ function verifyBigIntSuite(): void {
     Err(_) => panic("big 1024 divRem"),
   }
   expect(
-    condition: bigint.toString(of: bigQ) == "1313225006571021636246153133450560191807579022061106288543732430362115751163011863695712464223706073128392052918362634371329316220661149925611248535769315495683459390",
+    condition: bigint.toString(of: bigQ) == "1313225006571021636246153133450560191807579022061106288543732430362115751163011863695712464223706073128392052918362634371329316220661149925611248535769315495683459390" ? Holds : Broken,
     label: "big 1024 q exact",
   )
   expect(
-    condition: bigint.toString(of: bigR) == "28464218331561900326368069904109976510086957167889686354332670350829143734059367145659759447776699943636542038865795144211080681693526617979451",
+    condition: bigint.toString(of: bigR) == "28464218331561900326368069904109976510086957167889686354332670350829143734059367145659759447776699943636542038865795144211080681693526617979451" ? Holds : Broken,
     label: "big 1024 r exact",
   )
   expect(
     condition: bigint.eq(
       left: bigint.add(left: bigint.mul(left: bigQ, right: bigDivisor), right: bigR),
       right: bigDividend,
-    ),
+    ) ? Holds : Broken,
     label: "big 1024 divRem identity",
   )
 
@@ -765,11 +769,11 @@ function verifyBigIntSuite(): void {
   }
   expect(
     condition: bigint.eq(left: negDiv.quotient, right: bigint.neg(of: bigQ))
-      && bigint.eq(left: negDiv.remainder, right: bigint.neg(of: bigR)),
+      && bigint.eq(left: negDiv.remainder, right: bigint.neg(of: bigR)) ? Holds : Broken,
     label: "big truncating neg divRem",
   )
   expect(
-    condition: match bigint.div(left: a256, right: bigint.zero) { Err(DivisionByZero) => true, _ => false },
+    condition: match bigint.div(left: a256, right: bigint.zero) { Err(DivisionByZero) => Holds, _ => Broken },
     label: "big div by zero",
   )
 
@@ -779,15 +783,15 @@ function verifyBigIntSuite(): void {
     Ok(pair) => pair,
     Err(_) => panic("knuth stress"),
   }
-  expect(condition: bigint.toHex(of: knuthQ) == "fffffe000003", label: "big knuth q exact")
-  expect(condition: bigint.toHex(of: knuthR) == "7ffffb000003", label: "big knuth r exact")
+  expect(condition: bigint.toHex(of: knuthQ) == "fffffe000003" ? Holds : Broken, label: "big knuth q exact")
+  expect(condition: bigint.toHex(of: knuthR) == "7ffffb000003" ? Holds : Broken, label: "big knuth r exact")
 
   // GCD test with known factor.
   let factor = mustBig(text: "98765432109876543210987654321")
   let g1 = bigint.mul(left: factor, right: mustBig(text: "1000000007"))
   let g2 = bigint.mul(left: bigint.neg(of: factor), right: mustBig(text: "1000000009"))
   let gRes = bigint.gcd(left: g1, right: g2)
-  expect(condition: bigint.eq(left: gRes, right: factor), label: "big gcd")
+  expect(condition: bigint.eq(left: gRes, right: factor) ? Holds : Broken, label: "big gcd")
 
   // Regression: strictly tail-recursive limb ops at 96,000 bits & full 1,048,576 bits!
   let big96k = match bigint.shiftLeft(of: bigint.one, by: 96000) {
@@ -796,18 +800,18 @@ function verifyBigIntSuite(): void {
   }
   let big96kPlus1 = bigint.add(left: big96k, right: bigint.one)
   expect(
-    condition: bigint.eq(left: bigint.sub(left: big96kPlus1, right: big96k), right: bigint.one),
+    condition: bigint.eq(left: bigint.sub(left: big96kPlus1, right: big96k), right: bigint.one) ? Holds : Broken,
     label: "big 96k-bit add/sub",
   )
   expect(
-    condition: bigint.eq(left: bigint.bitAnd(left: big96kPlus1, right: bigint.one), right: bigint.one),
+    condition: bigint.eq(left: bigint.bitAnd(left: big96kPlus1, right: bigint.one), right: bigint.one) ? Holds : Broken,
     label: "big 96k-bit bitAnd",
   )
   let big96kShr = match bigint.shiftRight(of: big96kPlus1, by: 96000) {
     Ok(v) => v,
     Err(_) => panic("shr 96000"),
   }
-  expect(condition: bigint.eq(left: big96kShr, right: bigint.one), label: "big 96k-bit shiftRight")
+  expect(condition: bigint.eq(left: big96kShr, right: bigint.one) ? Holds : Broken, label: "big 96k-bit shiftRight")
 
   let big1M = match bigint.shiftLeft(of: bigint.one, by: 1048576) {
     Ok(v) => v,
@@ -815,14 +819,14 @@ function verifyBigIntSuite(): void {
   }
   let big1MPlus1 = bigint.add(left: big1M, right: bigint.one)
   expect(
-    condition: bigint.eq(left: bigint.sub(left: big1MPlus1, right: big1M), right: bigint.one),
+    condition: bigint.eq(left: bigint.sub(left: big1MPlus1, right: big1M), right: bigint.one) ? Holds : Broken,
     label: "big 1M-bit add/sub",
   )
   let big1MShr = match bigint.shiftRight(of: big1MPlus1, by: 1048576) {
     Ok(v) => v,
     Err(_) => panic("shr 1048576"),
   }
-  expect(condition: bigint.eq(left: big1MShr, right: bigint.one), label: "big 1M-bit shiftRight")
+  expect(condition: bigint.eq(left: big1MShr, right: bigint.one) ? Holds : Broken, label: "big 1M-bit shiftRight")
 
   // Deep million-bit mask = (1 << 1048576) - 1: shifts, signed bitAnd, small-factor mul in both orders.
   let mask1M = bigint.sub(left: big1M, right: bigint.one)
@@ -837,23 +841,23 @@ function verifyBigIntSuite(): void {
     },
     right: bigint.one,
   )
-  expect(condition: bigint.eq(left: maskShr1, right: halfMask), label: "big mask1M >> 1")
+  expect(condition: bigint.eq(left: maskShr1, right: halfMask) ? Holds : Broken, label: "big mask1M >> 1")
   let topBit1M = match bigint.shiftLeft(of: bigint.one, by: 1048575) {
     Ok(v) => v,
     Err(_) => panic("topBit 1 << 1048575"),
   }
   let maskedTop = bigint.bitAnd(left: mask1M, right: bigint.neg(of: topBit1M))
-  expect(condition: bigint.eq(left: maskedTop, right: topBit1M), label: "big mask1M & -(1 << 1048575)")
+  expect(condition: bigint.eq(left: maskedTop, right: topBit1M) ? Holds : Broken, label: "big mask1M & -(1 << 1048575)")
   let threeBig = bigint.fromInt(of: 3)
   let mulMaskRight = bigint.mul(left: mask1M, right: threeBig)
   let mulMaskLeft = bigint.mul(left: threeBig, right: mask1M)
-  expect(condition: bigint.eq(left: mulMaskRight, right: mulMaskLeft), label: "big mask1M * 3 == 3 * mask1M")
+  expect(condition: bigint.eq(left: mulMaskRight, right: mulMaskLeft) ? Holds : Broken, label: "big mask1M * 3 == 3 * mask1M")
 
   // Regression: pow exact bit-length bound & O(1) trivial bases.
   expect(
     condition: match bigint.pow(base: bigint.fromInt(of: 2), exponent: 999999999) {
-      Err(_) => true,
-      Ok(_) => false,
+      Err(_) => Holds,
+      Ok(_) => Broken,
     },
     label: "big pow(2, 999999999) bounded OutOfRange",
   )
@@ -863,8 +867,8 @@ function verifyBigIntSuite(): void {
   }
   expect(
     condition: match bigint.pow(base: halfBase3, exponent: 2) {
-      Err(_) => true,
-      Ok(_) => false,
+      Err(_) => Holds,
+      Ok(_) => Broken,
     },
     label: "big pow(3 << 524287, 2) exact bitLength OutOfRange",
   )
@@ -874,26 +878,26 @@ function verifyBigIntSuite(): void {
   }
   expect(
     condition: match bigint.pow(base: overBase3, exponent: 1) {
-      Err(_) => true,
-      Ok(_) => false,
+      Err(_) => Holds,
+      Ok(_) => Broken,
     },
     label: "big pow(3 << 1048576, 1) exact bitLength OutOfRange",
   )
   expect(
-    condition: bigint.pow(base: bigint.zero, exponent: 999999999) == Ok(bigint.zero),
+    condition: bigint.pow(base: bigint.zero, exponent: 999999999) == Ok(bigint.zero) ? Holds : Broken,
     label: "big pow(0, 999999999) O(1)",
   )
   expect(
-    condition: bigint.pow(base: bigint.one, exponent: 999999999) == Ok(bigint.one),
+    condition: bigint.pow(base: bigint.one, exponent: 999999999) == Ok(bigint.one) ? Holds : Broken,
     label: "big pow(1, 999999999) O(1)",
   )
   let negOneBig = bigint.fromInt(of: -1)
   expect(
-    condition: bigint.pow(base: negOneBig, exponent: 999999999) == Ok(negOneBig),
+    condition: bigint.pow(base: negOneBig, exponent: 999999999) == Ok(negOneBig) ? Holds : Broken,
     label: "big pow(-1, odd) O(1)",
   )
   expect(
-    condition: bigint.pow(base: negOneBig, exponent: 999999998) == Ok(bigint.one),
+    condition: bigint.pow(base: negOneBig, exponent: 999999998) == Ok(bigint.one) ? Holds : Broken,
     label: "big pow(-1, even) O(1)",
   )
 
@@ -929,78 +933,78 @@ function verifyDecimalSuite(): void {
   let d02 = mustDec(text: "0.2")
   let d03 = mustDec(text: "0.3")
   let sum03 = mustDecOk(res: decimal.add(left: d01, right: d02), label: "0.1+0.2")
-  expect(condition: decimal.eq(left: sum03, right: d03), label: "dec 0.1 + 0.2 == 0.3")
-  expect(condition: decimal.toString(of: sum03) == "0.3", label: "dec 0.1+0.2 str")
+  expect(condition: decimal.eq(left: sum03, right: d03) ? Holds : Broken, label: "dec 0.1 + 0.2 == 0.3")
+  expect(condition: decimal.toString(of: sum03) == "0.3" ? Holds : Broken, label: "dec 0.1+0.2 str")
 
   // High-precision financial calculation exceeding IEEE-754 double precision!
   let finA = mustDec(text: "10000000000000000.01")
   let finB = mustDec(text: "0.02")
   let finSum = mustDecOk(res: decimal.add(left: finA, right: finB), label: "fin add")
   expect(
-    condition: decimal.toString(of: finSum) == "10000000000000000.03",
+    condition: decimal.toString(of: finSum) == "10000000000000000.03" ? Holds : Broken,
     label: "dec high precision finance add",
   )
 
   // Scientific notation, trailing zeros, normalization, equality across scales.
-  expect(condition: decimal.toString(of: mustDec(text: "1e-6")) == "0.000001", label: "dec 1e-6")
-  expect(condition: decimal.toString(of: mustDec(text: "1.25E+4")) == "12500", label: "dec 1.25E+4")
-  expect(condition: decimal.toString(of: mustDec(text: "-123.450")) == "-123.450", label: "dec -123.450")
+  expect(condition: decimal.toString(of: mustDec(text: "1e-6")) == "0.000001" ? Holds : Broken, label: "dec 1e-6")
+  expect(condition: decimal.toString(of: mustDec(text: "1.25E+4")) == "12500" ? Holds : Broken, label: "dec 1.25E+4")
+  expect(condition: decimal.toString(of: mustDec(text: "-123.450")) == "-123.450" ? Holds : Broken, label: "dec -123.450")
   expect(
-    condition: decimal.toString(of: decimal.normalize(of: mustDec(text: "-123.450"))) == "-123.45",
+    condition: decimal.toString(of: decimal.normalize(of: mustDec(text: "-123.450"))) == "-123.45" ? Holds : Broken,
     label: "dec normalize -123.450",
   )
   expect(
-    condition: decimal.toString(of: decimal.normalize(of: mustDec(text: "0.000"))) == "0",
+    condition: decimal.toString(of: decimal.normalize(of: mustDec(text: "0.000"))) == "0" ? Holds : Broken,
     label: "dec normalize 0.000",
   )
   expect(
-    condition: decimal.eq(left: mustDec(text: "1.50"), right: mustDec(text: "1.5")),
+    condition: decimal.eq(left: mustDec(text: "1.50"), right: mustDec(text: "1.5")) ? Holds : Broken,
     label: "dec eq across scales",
   )
   expect(
-    condition: decimal.scale(of: mustDec(text: "1.50")) == 2,
+    condition: decimal.scale(of: mustDec(text: "1.50")) == 2 ? Holds : Broken,
     label: "dec scale 2",
   )
 
   // Reject invalid syntax / NaN / Infinity.
-  expect(condition: match decimal.fromString(of: "NaN") { Err(_) => true, Ok(_) => false }, label: "dec NaN")
-  expect(condition: match decimal.fromString(of: "Infinity") { Err(_) => true, Ok(_) => false }, label: "dec Inf")
-  expect(condition: match decimal.fromString(of: "") { Err(_) => true, Ok(_) => false }, label: "dec empty")
-  expect(condition: match decimal.fromString(of: "1.2.3") { Err(_) => true, Ok(_) => false }, label: "dec 1.2.3")
-  expect(condition: match decimal.fromString(of: "1e") { Err(_) => true, Ok(_) => false }, label: "dec 1e")
+  expect(condition: match decimal.fromString(of: "NaN") { Err(_) => Holds, Ok(_) => Broken }, label: "dec NaN")
+  expect(condition: match decimal.fromString(of: "Infinity") { Err(_) => Holds, Ok(_) => Broken }, label: "dec Inf")
+  expect(condition: match decimal.fromString(of: "") { Err(_) => Holds, Ok(_) => Broken }, label: "dec empty")
+  expect(condition: match decimal.fromString(of: "1.2.3") { Err(_) => Holds, Ok(_) => Broken }, label: "dec 1.2.3")
+  expect(condition: match decimal.fromString(of: "1e") { Err(_) => Holds, Ok(_) => Broken }, label: "dec 1e")
 
   // All 6 rounding modes on positive & negative half-ties: 2.5, 3.5, -2.5, -3.5!
-  expect(condition: roundStr(value: "2.5", scale: 0, mode: HalfEven) == "2", label: "HalfEven 2.5")
-  expect(condition: roundStr(value: "3.5", scale: 0, mode: HalfEven) == "4", label: "HalfEven 3.5")
-  expect(condition: roundStr(value: "-2.5", scale: 0, mode: HalfEven) == "-2", label: "HalfEven -2.5")
-  expect(condition: roundStr(value: "-3.5", scale: 0, mode: HalfEven) == "-4", label: "HalfEven -3.5")
+  expect(condition: roundStr(value: "2.5", scale: 0, mode: HalfEven) == "2" ? Holds : Broken, label: "HalfEven 2.5")
+  expect(condition: roundStr(value: "3.5", scale: 0, mode: HalfEven) == "4" ? Holds : Broken, label: "HalfEven 3.5")
+  expect(condition: roundStr(value: "-2.5", scale: 0, mode: HalfEven) == "-2" ? Holds : Broken, label: "HalfEven -2.5")
+  expect(condition: roundStr(value: "-3.5", scale: 0, mode: HalfEven) == "-4" ? Holds : Broken, label: "HalfEven -3.5")
 
-  expect(condition: roundStr(value: "2.5", scale: 0, mode: HalfUp) == "3", label: "HalfUp 2.5")
-  expect(condition: roundStr(value: "3.5", scale: 0, mode: HalfUp) == "4", label: "HalfUp 3.5")
-  expect(condition: roundStr(value: "-2.5", scale: 0, mode: HalfUp) == "-3", label: "HalfUp -2.5")
-  expect(condition: roundStr(value: "-3.5", scale: 0, mode: HalfUp) == "-4", label: "HalfUp -3.5")
+  expect(condition: roundStr(value: "2.5", scale: 0, mode: HalfUp) == "3" ? Holds : Broken, label: "HalfUp 2.5")
+  expect(condition: roundStr(value: "3.5", scale: 0, mode: HalfUp) == "4" ? Holds : Broken, label: "HalfUp 3.5")
+  expect(condition: roundStr(value: "-2.5", scale: 0, mode: HalfUp) == "-3" ? Holds : Broken, label: "HalfUp -2.5")
+  expect(condition: roundStr(value: "-3.5", scale: 0, mode: HalfUp) == "-4" ? Holds : Broken, label: "HalfUp -3.5")
 
-  expect(condition: roundStr(value: "2.5", scale: 0, mode: HalfDown) == "2", label: "HalfDown 2.5")
-  expect(condition: roundStr(value: "3.5", scale: 0, mode: HalfDown) == "3", label: "HalfDown 3.5")
-  expect(condition: roundStr(value: "-2.5", scale: 0, mode: HalfDown) == "-2", label: "HalfDown -2.5")
-  expect(condition: roundStr(value: "-3.5", scale: 0, mode: HalfDown) == "-3", label: "HalfDown -3.5")
+  expect(condition: roundStr(value: "2.5", scale: 0, mode: HalfDown) == "2" ? Holds : Broken, label: "HalfDown 2.5")
+  expect(condition: roundStr(value: "3.5", scale: 0, mode: HalfDown) == "3" ? Holds : Broken, label: "HalfDown 3.5")
+  expect(condition: roundStr(value: "-2.5", scale: 0, mode: HalfDown) == "-2" ? Holds : Broken, label: "HalfDown -2.5")
+  expect(condition: roundStr(value: "-3.5", scale: 0, mode: HalfDown) == "-3" ? Holds : Broken, label: "HalfDown -3.5")
 
-  expect(condition: roundStr(value: "2.5", scale: 0, mode: Floor) == "2", label: "Floor 2.5")
-  expect(condition: roundStr(value: "3.5", scale: 0, mode: Floor) == "3", label: "Floor 3.5")
-  expect(condition: roundStr(value: "-2.5", scale: 0, mode: Floor) == "-3", label: "Floor -2.5")
-  expect(condition: roundStr(value: "-3.5", scale: 0, mode: Floor) == "-4", label: "Floor -3.5")
-  expect(condition: roundStr(value: "-0.1", scale: 0, mode: Floor) == "-1", label: "Floor -0.1")
+  expect(condition: roundStr(value: "2.5", scale: 0, mode: Floor) == "2" ? Holds : Broken, label: "Floor 2.5")
+  expect(condition: roundStr(value: "3.5", scale: 0, mode: Floor) == "3" ? Holds : Broken, label: "Floor 3.5")
+  expect(condition: roundStr(value: "-2.5", scale: 0, mode: Floor) == "-3" ? Holds : Broken, label: "Floor -2.5")
+  expect(condition: roundStr(value: "-3.5", scale: 0, mode: Floor) == "-4" ? Holds : Broken, label: "Floor -3.5")
+  expect(condition: roundStr(value: "-0.1", scale: 0, mode: Floor) == "-1" ? Holds : Broken, label: "Floor -0.1")
 
-  expect(condition: roundStr(value: "2.5", scale: 0, mode: Ceiling) == "3", label: "Ceiling 2.5")
-  expect(condition: roundStr(value: "3.5", scale: 0, mode: Ceiling) == "4", label: "Ceiling 3.5")
-  expect(condition: roundStr(value: "-2.5", scale: 0, mode: Ceiling) == "-2", label: "Ceiling -2.5")
-  expect(condition: roundStr(value: "-3.5", scale: 0, mode: Ceiling) == "-3", label: "Ceiling -3.5")
-  expect(condition: roundStr(value: "0.1", scale: 0, mode: Ceiling) == "1", label: "Ceiling 0.1")
+  expect(condition: roundStr(value: "2.5", scale: 0, mode: Ceiling) == "3" ? Holds : Broken, label: "Ceiling 2.5")
+  expect(condition: roundStr(value: "3.5", scale: 0, mode: Ceiling) == "4" ? Holds : Broken, label: "Ceiling 3.5")
+  expect(condition: roundStr(value: "-2.5", scale: 0, mode: Ceiling) == "-2" ? Holds : Broken, label: "Ceiling -2.5")
+  expect(condition: roundStr(value: "-3.5", scale: 0, mode: Ceiling) == "-3" ? Holds : Broken, label: "Ceiling -3.5")
+  expect(condition: roundStr(value: "0.1", scale: 0, mode: Ceiling) == "1" ? Holds : Broken, label: "Ceiling 0.1")
 
-  expect(condition: roundStr(value: "2.5", scale: 0, mode: Truncate) == "2", label: "Truncate 2.5")
-  expect(condition: roundStr(value: "3.5", scale: 0, mode: Truncate) == "3", label: "Truncate 3.5")
-  expect(condition: roundStr(value: "-2.5", scale: 0, mode: Truncate) == "-2", label: "Truncate -2.5")
-  expect(condition: roundStr(value: "-3.5", scale: 0, mode: Truncate) == "-3", label: "Truncate -3.5")
+  expect(condition: roundStr(value: "2.5", scale: 0, mode: Truncate) == "2" ? Holds : Broken, label: "Truncate 2.5")
+  expect(condition: roundStr(value: "3.5", scale: 0, mode: Truncate) == "3" ? Holds : Broken, label: "Truncate 3.5")
+  expect(condition: roundStr(value: "-2.5", scale: 0, mode: Truncate) == "-2" ? Holds : Broken, label: "Truncate -2.5")
+  expect(condition: roundStr(value: "-3.5", scale: 0, mode: Truncate) == "-3" ? Holds : Broken, label: "Truncate -3.5")
 
   // divRounded & division by zero rejection & rescale.
   let oneThird = mustDecOk(
@@ -1012,7 +1016,7 @@ function verifyDecimalSuite(): void {
     ),
     label: "dec 1/3",
   )
-  expect(condition: decimal.toString(of: oneThird) == "0.333333", label: "dec 1/3 scale 6")
+  expect(condition: decimal.toString(of: oneThird) == "0.333333" ? Holds : Broken, label: "dec 1/3 scale 6")
   let twoThirds = mustDecOk(
     res: decimal.divRounded(
       left: decimal.fromInt(of: 2),
@@ -1022,7 +1026,7 @@ function verifyDecimalSuite(): void {
     ),
     label: "dec 2/3",
   )
-  expect(condition: decimal.toString(of: twoThirds) == "0.666667", label: "dec 2/3 scale 6")
+  expect(condition: decimal.toString(of: twoThirds) == "0.666667" ? Holds : Broken, label: "dec 2/3 scale 6")
   expect(
     condition: match decimal.divRounded(
       left: decimal.one,
@@ -1030,8 +1034,8 @@ function verifyDecimalSuite(): void {
       scale: 2,
       mode: HalfEven,
     ) {
-      Err(DivideByZero) => true,
-      _ => false,
+      Err(DivideByZero) => Holds,
+      _ => Broken,
     },
     label: "dec div by zero",
   )
@@ -1039,7 +1043,7 @@ function verifyDecimalSuite(): void {
     res: decimal.rescale(of: mustDec(text: "42.5"), scale: 4, mode: HalfEven),
     label: "dec rescale up",
   )
-  expect(condition: decimal.toString(of: rescaledUp) == "42.5000", label: "dec rescale up")
+  expect(condition: decimal.toString(of: rescaledUp) == "42.5000" ? Holds : Broken, label: "dec rescale up")
   let prodDec = mustDecOk(
     res: decimal.mul(left: mustDec(text: "19.99"), right: mustDec(text: "1.0825")),
     label: "dec tax mul",
@@ -1048,38 +1052,38 @@ function verifyDecimalSuite(): void {
     res: decimal.round(of: prodDec, scale: 2, mode: HalfEven),
     label: "dec tax round",
   )
-  expect(condition: decimal.toString(of: prodRounded) == "21.64", label: "dec tax mul+round")
+  expect(condition: decimal.toString(of: prodRounded) == "21.64" ? Holds : Broken, label: "dec tax mul+round")
 
   // Regression: extreme scientific exponents, O(1) zero/underflow paths, bounded mul/add!
   let zeroBigExp = mustDec(text: "0e100000")
-  expect(condition: decimal.eq(left: zeroBigExp, right: decimal.zero), label: "dec 0e100000 == 0")
-  expect(condition: decimal.toString(of: zeroBigExp) == "0", label: "dec 0e100000 str")
+  expect(condition: decimal.eq(left: zeroBigExp, right: decimal.zero) ? Holds : Broken, label: "dec 0e100000 == 0")
+  expect(condition: decimal.toString(of: zeroBigExp) == "0" ? Holds : Broken, label: "dec 0e100000 str")
 
   let hugePos = mustDec(text: "1e100000")
   let hugePosAlt = mustDec(text: "10e99999")
   let tinyPos = mustDec(text: "1e-100000")
-  expect(condition: decimal.toString(of: hugePos) == "1e+100000", label: "dec 1e100000 str")
-  expect(condition: decimal.toString(of: tinyPos) == "1e-100000", label: "dec 1e-100000 str")
-  expect(condition: decimal.eq(left: hugePos, right: hugePosAlt), label: "dec 1e100000 == 10e99999")
+  expect(condition: decimal.toString(of: hugePos) == "1e+100000" ? Holds : Broken, label: "dec 1e100000 str")
+  expect(condition: decimal.toString(of: tinyPos) == "1e-100000" ? Holds : Broken, label: "dec 1e-100000 str")
+  expect(condition: decimal.eq(left: hugePos, right: hugePosAlt) ? Holds : Broken, label: "dec 1e100000 == 10e99999")
   expect(
-    condition: match decimal.compare(left: hugePos, right: tinyPos) { Greater => true, _ => false },
+    condition: match decimal.compare(left: hugePos, right: tinyPos) { Greater => Holds, _ => Broken },
     label: "dec 1e100000 > 1e-100000 O(1)",
   )
   expect(
-    condition: decimal.toString(of: decimal.normalize(of: hugePos)) == "1e+100000",
+    condition: decimal.toString(of: decimal.normalize(of: hugePos)) == "1e+100000" ? Holds : Broken,
     label: "dec normalize 1e100000 O(1)",
   )
   expect(
     condition: match decimal.mul(left: tinyPos, right: tinyPos) {
-      Err(ScaleOutOfRange) => true,
-      _ => false,
+      Err(ScaleOutOfRange) => Holds,
+      _ => Broken,
     },
     label: "dec mul scale overflow Err(ScaleOutOfRange)",
   )
   expect(
     condition: match decimal.add(left: hugePos, right: decimal.one) {
-      Err(ScaleOutOfRange) => true,
-      _ => false,
+      Err(ScaleOutOfRange) => Holds,
+      _ => Broken,
     },
     label: "dec add extreme scale gap Err(ScaleOutOfRange)",
   )
@@ -1092,7 +1096,7 @@ function verifyDecimalSuite(): void {
     ),
     label: "dec 0e-100000 / 10",
   )
-  expect(condition: decimal.toString(of: zeroDivTiny) == "0.00", label: "dec 0e-100000 / 10 == 0.00")
+  expect(condition: decimal.toString(of: zeroDivTiny) == "0.00" ? Holds : Broken, label: "dec 0e-100000 / 10 == 0.00")
 
   let tinyDivEven = mustDecOk(
     res: decimal.divRounded(
@@ -1125,10 +1129,10 @@ function verifyDecimalSuite(): void {
     res: decimal.round(of: tinyPos, scale: 0, mode: Ceiling),
     label: "dec round tiny Ceiling",
   )
-  expect(condition: decimal.toString(of: tinyDivEven) == "0", label: "dec 1e-100000 / 10 HalfEven == 0")
-  expect(condition: decimal.toString(of: tinyDivCeil) == "1", label: "dec 1e-100000 / 10 Ceiling == 1")
-  expect(condition: decimal.toString(of: negTinyDivFloor) == "-1", label: "dec -1e-100000 / 10 Floor == -1")
-  expect(condition: decimal.toString(of: tinyRoundCeil) == "1", label: "dec round 1e-100000 Ceiling == 1")
+  expect(condition: decimal.toString(of: tinyDivEven) == "0" ? Holds : Broken, label: "dec 1e-100000 / 10 HalfEven == 0")
+  expect(condition: decimal.toString(of: tinyDivCeil) == "1" ? Holds : Broken, label: "dec 1e-100000 / 10 Ceiling == 1")
+  expect(condition: decimal.toString(of: negTinyDivFloor) == "-1" ? Holds : Broken, label: "dec -1e-100000 / 10 Floor == -1")
+  expect(condition: decimal.toString(of: tinyRoundCeil) == "1" ? Holds : Broken, label: "dec round 1e-100000 Ceiling == 1")
 
   // Boundary regression: round(rescale(0.01, 4002), 0, mode) matches divRounded!
   let rescaled4002 = mustDecOk(
@@ -1163,12 +1167,12 @@ function verifyDecimalSuite(): void {
   )
   expect(
     condition: decimal.toString(of: round4002Even) == "0"
-      && decimal.eq(left: round4002Even, right: div4002Even),
+      && decimal.eq(left: round4002Even, right: div4002Even) ? Holds : Broken,
     label: "dec round 4002 HalfEven matches divRounded",
   )
   expect(
     condition: decimal.toString(of: round4002Ceil) == "1"
-      && decimal.eq(left: round4002Ceil, right: div4002Ceil),
+      && decimal.eq(left: round4002Ceil, right: div4002Ceil) ? Holds : Broken,
     label: "dec round 4002 Ceiling matches divRounded",
   )
 

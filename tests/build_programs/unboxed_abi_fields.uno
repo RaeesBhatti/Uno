@@ -8,7 +8,7 @@ import { type Entry } from "uno:dict"
 import "uno:list" as list
 import "uno:string" as string
 import "file:./unboxed_abi_fields_module.uno" as shapes
-import { type Panel, type Size, Size } from "file:./unboxed_abi_fields_module.uno"
+import { type Panel, type PanelState, Open, Shut, type Size, Size } from "file:./unboxed_abi_fields_module.uno"
 
 extern "<string.h>" for posix {
   type "size_t" as HostSize(value: Int)
@@ -111,9 +111,9 @@ function lastRead(n: Int): String {
   return name + inspect(scalar)
 }
 
-function joined(flag: Bool): String {
-  let chosen = if (flag) { produce point(n: 1) } else { produce point(n: 2) }
-  let other = match flag { true => chosen, false => point(n: 3) }
+function joined(state: PanelState): String {
+  let chosen = if (state == Open) { produce point(n: 1) } else { produce point(n: 2) }
+  let other = match state { Open => chosen, Shut => point(n: 3) }
   return chosen.name + other.name
 }
 
@@ -126,13 +126,13 @@ function foreignLayouts(): Int {
   let resized = Size(width: size.height, height: size.width)
   return expect(
     name: "imported fields",
-    actual: panel.title + inspect([panel.size.width, size.height, resized.width, resized.height]) + inspect(panel.isOpen) + inspect(panel.scale) + openTitle(of: panel),
-    wanted: "t![5, 7, 7, 5]true0.5t!",
+    actual: panel.title + inspect([panel.size.width, size.height, resized.width, resized.height]) + inspect(panel.state) + inspect(panel.scale) + openTitle(of: panel),
+    wanted: "t![5, 7, 7, 5]Open0.5t!",
   )
 }
 
 function openTitle(of: Panel): String {
-  return of.isOpen ? of.title : "closed"
+  return of.state == Open ? of.title : "closed"
 }
 
 /// `Tagged` here is the imported constructor, chosen by the scrutinee's type.
@@ -282,12 +282,12 @@ function deepCalls(): Int {
 function words(): Int {
   let one = plus(left: 0, right: 1)
   let label = text(stem: "l", n: one)
-  let mixed = shapes.mixed(a: one, label: label, b: one == 1, c: half(of: 3.0), d: 2, e: 3, f: 4, g: 5, h: -6, tail: label, i: false, j: 1e-3)
-  check(name: "mixed operands", actual: mixed, wanted: "[1, 2, 3, 4, 5, -6]l-1[true, false][1.5, 0.001]l-1")
+  let mixed = shapes.mixed(a: one, label: label, b: one == 1 ? Open : Shut, c: half(of: 3.0), d: 2, e: 3, f: 4, g: 5, h: -6, tail: label, i: Shut, j: 1e-3)
+  check(name: "mixed operands", actual: mixed, wanted: "[1, 2, 3, 4, 5, -6]l-1[Open, Shut][1.5, 0.001]l-1")
   check(
     name: "imported words",
     actual: inspect([shapes.clamp(value: 9, low: 0, high: 5), shapes.clamp(value: -9, low: -4, high: 5)]) + inspect(shapes.has(text: label, atLeast: 4))
-      + inspect(shapes.pick(flag: one == 2, left: 1.0, right: 2.25)),
+      + inspect(shapes.pick(state: one == 2 ? Open : Shut, left: 1.0, right: 2.25)),
     wanted: "[5, -4]false2.25",
   )
   check(name: "region tail", actual: inspect(regionTail(n: 0, limit: 100)), wanted: "30")
@@ -376,7 +376,7 @@ function shadowedTailCalls(): Int {
 export function main(): Int {
   let cases = [
     temporaries(), nestedFields(), expect(name: "last read", actual: lastRead(n: 2), wanted: "p-22"),
-    expect(name: "joined records", actual: joined(flag: true) + joined(flag: false), wanted: "p-1p-1p-2p-3"),
+    expect(name: "joined records", actual: joined(state: Open) + joined(state: Shut), wanted: "p-1p-1p-2p-3"),
     foreignLayouts(), expect(name: "imported constructor", actual: foreignConstructor(weight: 4) + foreignConstructor(weight: 0), wanted: "n45none"),
     expect(name: "several constructors", actual: severalConstructors(of: Tagged(weight: "w", note: "n")) + severalConstructors(of: Bare(note: "b")), wanted: "wnb"),
     genericFields(), otherLayouts(), callableField(), captured(), deepCalls(), words(), references(), results(), cells(), shadowedTailCalls(),

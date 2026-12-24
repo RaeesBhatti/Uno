@@ -72,7 +72,7 @@ export function isCancelled(token: CancelToken): CancelStatus {
 }
 
 /// Open a stream that never carries data and reaches its end on cancellation.
-/// A reactor that adopts it reports `ReadChannelReady(closed: true)` from then
+/// A reactor that adopts it reports `ReadChannelReady(closed: HungUp)` from then
 /// on. Each call opens an independent stream, so every waiting thread has its
 /// own, and streams opened after cancellation are ready immediately.
 export function cancelWakeupStream(token: CancelToken): Result<=ReadStream, SystemError> {

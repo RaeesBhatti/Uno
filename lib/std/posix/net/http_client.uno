@@ -99,6 +99,7 @@ import {
   type Config,
   type =TransferTask,
   Config,
+  DecodeResponse,
   KernelStarted,
   KernelStartFailed,
   KernelFinished,
@@ -133,6 +134,7 @@ import {
   RegistrationCloseFailed,
   Watching,
   WatchFailed,
+  WatchActive,
 } from "posix:net"
 import "posix:net/tcp" as tcp
 import { SocketDetached } from "posix:net/tcp"
@@ -398,7 +400,7 @@ export function start(reactor: =Reactor, request: ClientRequest): =StartStep {
     maximumResponseBytes: maximumResponseBytes,
     maximumResponseHeaderBytes: 262144,
     maximumRedirects: maximumRedirects,
-    decompressResponse: true,
+    decoding: DecodeResponse,
     proxyUrl: proxyUrl,
     proxyHeaderBlock: proxyHeaderBlock,
     userAgent: "Uno/1 native-http-client",
@@ -924,7 +926,7 @@ function enableClientBody(
     RequestBodyWriting(channel, contents, offset) => match net.watchWriteChannel(
       reactor: reactor,
       channel: channel,
-      active: true,
+      watch: WatchActive,
     ) {
       Watching(=next) => RequestStarted(
         reactor: next,
@@ -1564,9 +1566,13 @@ export type PooledMethod =
   | PooledPatch
   | PooledDelete
 
+type OriginScheme =
+  | HttpsOrigin
+  | HttpOrigin
+
 /// Where a connection leads. A pool has exactly one trust configuration, so
 /// connections with equal origins are interchangeable.
-type Origin = Origin(secure: Bool, host: String, port: Int)
+type Origin = Origin(scheme: OriginScheme, host: String, port: Int)
 
 /// A validated request, already serialized: every request that can be built
 /// can be sent.
@@ -1866,8 +1872,8 @@ function requestOrigin(target: Url): Result<Origin, HttpClientError> {
     },
   }
   return match target.scheme {
-    "https" => Ok(Origin(secure: true, host: host, port: portOr(target: target, default: 443))),
-    "http" => Ok(Origin(secure: false, host: host, port: portOr(target: target, default: 80))),
+    "https" => Ok(Origin(scheme: HttpsOrigin, host: host, port: portOr(target: target, default: 443))),
+    "http" => Ok(Origin(scheme: HttpOrigin, host: host, port: portOr(target: target, default: 80))),
     _ => invalid(message: "URL must use http:// or https://"),
   }
 }
@@ -2186,7 +2192,7 @@ function openTransport(
       Ok(=socket) => {
         let SocketDetached(reactor: =reactor, handle: handle) = tcp.detach(socket: socket)
         let connection = tcp.connection(handle: handle)
-        produce if (origin.secure) {
+        produce if (origin.scheme == HttpsOrigin) {
           produce secureTransport(
             context: context,
             reactor: reactor,

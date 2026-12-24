@@ -20,6 +20,7 @@ import "file:./web_manifest.uno" as webManifest
 import { type Prepared, type ManifestError } from "file:./web_manifest.uno"
 import { type ImportedFunction } from "file:./check.uno"
 import {
+  type Visibility,
   type Module,
   Module,
   type Decl,
@@ -123,6 +124,10 @@ import {
   UNeg,
   UNot,
   UBorrow,
+  Unrestricted,
+  Internal,
+  Exported,
+  LitTrue,
 } from "file:./ast.uno"
 
 let webRuntime = nameRoles.webName(role: WebRuntime)
@@ -371,11 +376,11 @@ function jsResolveDeclarations(decls: List<Decl>, globals: JsScope, at: Int, ove
         DLet(name: name, linear: linear, ty: ty, value: value, exported: exported, span: span) => {
           let target = jsTarget(path: path)
           let later = jsResolveDeclarations(decls: rest, globals: globals, at: jsNext(index: at), overridden: overridden)
-          let publicBindings = if (exported) {
+          let publicBindings = if (exported == Exported) {
             produce list.prepend(item: JsBinding(source: name, target: target), onto: later.publicBindings)
           } else { produce later.publicBindings }
           produce JsDeclarations(decls: list.prepend(item: DLet(name: target, linear: linear, ty: ty,
-            value: jsResolveExpr(e: value, bindings: globals, path: path + "_value"), exported: false, span: span), onto: later.decls),
+            value: jsResolveExpr(e: value, bindings: globals, path: path + "_value"), exported: Internal, span: span), onto: later.decls),
             publicBindings: publicBindings)
         },
         _ => {
@@ -414,7 +419,7 @@ function jsParameterAliases(params: List<Param>, bindings: JsScope, path: String
       let next = jsParameterAliases(params: rest,
         bindings: jsBind(binding: JsBinding(source: param.name, target: target), bindings: bindings), path: path, at: jsNext(index: at))
       produce JsParameters(bindings: next.bindings, aliases: list.prepend(
-        item: ELet(name: target, linear: false, ty: Some(param.ty), value: EVar(name: param.name, span: param.span), span: param.span),
+        item: ELet(name: target, linear: Unrestricted, ty: Some(param.ty), value: EVar(name: param.name, span: param.span), span: param.span),
         onto: next.aliases))
     },
   }
@@ -446,7 +451,7 @@ function jsResolveItems(items: List<Expr>, bindings: JsScope, path: String, at: 
             [] => [EVar(name: "void", span: span)],
             _ => jsResolveItems(items: rest, bindings: scoped, path: path, at: jsNext(index: at)),
           }
-          produce list.prepend(item: ELet(name: subject, linear: false, ty: None,
+          produce list.prepend(item: ELet(name: subject, linear: Unrestricted, ty: None,
             value: jsResolveExpr(e: value, bindings: bindings, path: here + "_value"), span: span),
             onto: list.prepend(item: ELetPattern(pat: jsRenamePattern(pat: pat, bindings: scoped),
               value: EVar(name: subject, span: span), span: span), onto: remaining))
@@ -780,7 +785,7 @@ function runtimeImportItems(
 ): List<String> {
   return match items {
     [] => acc,
-    [item, ...rest] => if (item.isType
+    [item, ...rest] => if (item.isType == Yes
       || item.name == "Some" || item.name == "None"
       || item.name == "Ok" || item.name == "Err"
       || item.name == "Overflow" || item.name == "DivisionByZero") {
@@ -810,7 +815,7 @@ function runtimeImportItems(
 function hasRuntimeImportItems(items: List<ImportItem>): Pred {
   return match items {
     [] => No,
-    [item, ...rest] => if (item.isType
+    [item, ...rest] => if (item.isType == Yes
       || item.name == "Some" || item.name == "None"
       || item.name == "Ok" || item.name == "Err"
       || item.name == "Overflow" || item.name == "DivisionByZero") {
@@ -924,15 +929,15 @@ function emitTypeHelper(d: Decl): String {
   }
 }
 
-function emitCtorsJs(ctors: List<Ctor>, exported: Bool, acc: String): String {
+function emitCtorsJs(ctors: List<Ctor>, exported: Visibility, acc: String): String {
   return match ctors {
     [] => acc,
     [c, ...rest] => emitCtorsJs(ctors: rest, exported: exported, acc: acc + emitCtorJs(c: c, exported: exported)),
   }
 }
 
-function emitCtorJs(c: Ctor, exported: Bool): String {
-  let publication = if (exported) { produce "export " } else { produce "" }
+function emitCtorJs(c: Ctor, exported: Visibility): String {
+  let publication = if (exported == Exported) { produce "export " } else { produce "" }
   return match c {
     CtorNullary(name: name) =>
       publication + "const " + jsIdent(name: name) + (" = " + webRuntime + ".nullaryCtor(\"") + name + "\");\n",
@@ -943,7 +948,7 @@ function emitCtorJs(c: Ctor, exported: Bool): String {
       let names = fieldNames(fields: fields, acc: [])
       let params = ctorParams(names: names, acc: "", first: Yes)
       let props = recordProps(names: names, acc: "", first: Yes)
-      let visible = if (exported && constructorPrivateFields(fields: fields) == No) { produce "export " } else { produce "" }
+      let visible = if (exported == Exported && constructorPrivateFields(fields: fields) == No) { produce "export " } else { produce "" }
       produce visible + "function " + jsIdent(name: name) + "(" + params + (") { return " + webRuntime + ".shapeCtor(\"")
         + name + "\", { " + props + " }); }\n"
     },
@@ -953,7 +958,7 @@ function emitCtorJs(c: Ctor, exported: Bool): String {
 function constructorPrivateFields(fields: List<CtorField>): Pred {
   return match fields {
     [] => No,
-    [field, ...rest] => if (field.isPrivate) { produce Yes } else { produce constructorPrivateFields(fields: rest) },
+    [field, ...rest] => if (field.isPrivate == Yes) { produce Yes } else { produce constructorPrivateFields(fields: rest) },
   }
 }
 
@@ -1015,14 +1020,14 @@ function emitDecl(d: Decl, overridden: List<String>): String {
         // Reserved schema helpers are private to Uno source. They are exported
         // only in generated JavaScript because checker-injected shape closures
         // cross an ES-module boundary after name checking has completed.
-        let publication = if (exported
+        let publication = if (exported == Exported
           || util.startsWith(s: name, prefix: "compilerShape") == Yes) {
           produce "export { " + jsIdent(name: name) + " as " + name + " };\n"
         } else {
           produce ""
         }
-        let effect = if (isAsync) { produce "async " } else { produce "" }
-        let bodyStart = if (isAsync) {
+        let effect = if (isAsync == Yes) { produce "async " } else { produce "" }
+        let bodyStart = if (isAsync == Yes) {
           produce ("      const " + webResult + " = await (async () => {\n")
         } else {
           produce ("      const " + webResult + " = (() => {\n")
@@ -1032,7 +1037,7 @@ function emitDecl(d: Decl, overridden: List<String>): String {
           + "  for (;;) {\n"
           + "    try {\n"
           + bodyStart
-          + emitFunctionStatementBlock(items: body, indent: "        ", self: name, valueRegion: false)
+          + emitFunctionStatementBlock(items: body, indent: "        ", self: name, region: StatementRegion)
           + "      })();\n"
           + "      if (" + webResult + " && " + webResult + "[\"" + webTailMarker + "\"] === true) {\n"
           + "        ([" + paramText + "] = " + webResult + "[\"" + webTailArguments + "\"]);\n"
@@ -1047,7 +1052,7 @@ function emitDecl(d: Decl, overridden: List<String>): String {
       }
     },
     DLet(name: name, linear: _, ty: _, value: value, exported: exported, span: _) =>
-      if (exported) {
+      if (exported == Exported) {
         produce "export const " + jsIdent(name: name) + " = " + emitExpr(e: value) + ";\n\n"
       } else {
         produce "const " + jsIdent(name: name) + " = " + emitExpr(e: value) + ";\n\n"
@@ -1186,7 +1191,7 @@ function emitWebImplementationExports(
             exported: exported,
             isAsync: _,
             span: _,
-          ) => if (exported) {
+          ) => if (exported == Exported) {
               produce "export { " + jsIdent(name: name) + " as " + name + " };\n"
             } else {
               produce ""
@@ -1344,10 +1349,10 @@ function emitTailRegionBlock(
               elseItems: elseItems,
               indent: indent,
               self: self,
-              valueRegion: true,
+              region: ValueRegion,
             ),
           EBlock(items: nested, span: _) =>
-            emitNestedStatementBlock(items: nested, indent: indent, self: self, valueRegion: true),
+            emitNestedStatementBlock(items: nested, indent: indent, self: self, region: ValueRegion),
           _ => indent + emitExpr(e: e) + ";\n",
         }
         produce emitTailRegionBlock(
@@ -1361,21 +1366,26 @@ function emitTailRegionBlock(
   }
 }
 
+/// `produce` exits only a value region.
+type RegionKind =
+  | StatementRegion
+  | ValueRegion
+
 function emitFunctionIfStatement(
   cond: Expr,
   thenItems: List<Expr>,
   elseItems: List<Expr>,
   indent: String,
   self: String,
-  valueRegion: Bool,
+  region: RegionKind,
 ): String {
   let thenText = indent + ("if (" + webRuntime + ".toBool(") + emitExpr(e: cond) + ")) {\n"
-    + emitFunctionStatementBlock(items: thenItems, indent: indent + "  ", self: self, valueRegion: valueRegion)
+    + emitFunctionStatementBlock(items: thenItems, indent: indent + "  ", self: self, region: region)
     + indent + "}"
   return match elseItems {
     [] => thenText + "\n",
     _ => thenText + " else {\n"
-      + emitFunctionStatementBlock(items: elseItems, indent: indent + "  ", self: self, valueRegion: valueRegion)
+      + emitFunctionStatementBlock(items: elseItems, indent: indent + "  ", self: self, region: region)
       + indent + "}\n",
   }
 }
@@ -1386,7 +1396,7 @@ function emitFunctionStatementBlock(
   items: List<Expr>,
   indent: String,
   self: String,
-  valueRegion: Bool,
+  region: RegionKind,
 ): String {
   return match items {
     [] => "",
@@ -1398,7 +1408,7 @@ function emitFunctionStatementBlock(
           emitLetPattern(pat: pat, value: value, indent: indent),
         EReturn(inner: inner, span: _) =>
           indent + "return " + emitTailExpr(e: inner, self: self) + ";\n",
-        EProduce(inner: inner, span: _) => if (valueRegion) {
+        EProduce(inner: inner, span: _) => if (region == ValueRegion) {
           produce indent + "return " + emitTailExpr(e: inner, self: self) + ";\n"
         } else {
           // The checker rejects this form; never lower it as a function exit.
@@ -1413,17 +1423,17 @@ function emitFunctionStatementBlock(
             elseItems: elseItems,
             indent: indent,
             self: self,
-            valueRegion: valueRegion,
+            region: region,
           ),
         EBlock(items: nested, span: _) =>
-          emitNestedStatementBlock(items: nested, indent: indent, self: self, valueRegion: valueRegion),
+          emitNestedStatementBlock(items: nested, indent: indent, self: self, region: region),
         _ => indent + emitExpr(e: e) + ";\n",
       }
       produce line + emitFunctionStatementBlock(
         items: rest,
         indent: indent,
         self: self,
-        valueRegion: valueRegion,
+        region: region,
       )
     },
   }
@@ -1431,8 +1441,8 @@ function emitFunctionStatementBlock(
 
 /// A statement-position nested block is a plain JS block, never an IIFE: an
 /// IIFE would trap an early `produce` meant for the enclosing value region.
-function emitNestedStatementBlock(items: List<Expr>, indent: String, self: String, valueRegion: Bool): String {
-  return indent + "{\n" + emitFunctionStatementBlock(items: items, indent: indent + "  ", self: self, valueRegion: valueRegion) + indent + "}\n"
+function emitNestedStatementBlock(items: List<Expr>, indent: String, self: String, region: RegionKind): String {
+  return indent + "{\n" + emitFunctionStatementBlock(items: items, indent: indent + "  ", self: self, region: region) + indent + "}\n"
 }
 
 function emitTailExpr(e: Expr, self: String): String {
@@ -1541,10 +1551,10 @@ function emitBlockGo(items: List<Expr>, indent: String, acc: String): String {
               elseItems: elseItems,
               indent: indent,
               self: "",
-              valueRegion: true,
+              region: ValueRegion,
             ),
           EBlock(items: nested, span: _) =>
-            emitNestedStatementBlock(items: nested, indent: indent, self: "", valueRegion: true),
+            emitNestedStatementBlock(items: nested, indent: indent, self: "", region: ValueRegion),
           _ => indent + emitExpr(e: e) + ";\n",
         }
         produce emitBlockGo(items: rest, indent: indent, acc: acc + line)
@@ -1557,7 +1567,7 @@ function emitExpr(e: Expr): String {
   return match e {
     EInt(value: v, span: _) => util.intToString(n: v),
     EFloat(value: text, span: _) => text,
-    EBool(value: v, span: _) => if (v) {
+    EBool(value: v, span: _) => if (v == LitTrue) {
       produce "true"
     } else {
       produce "false"
@@ -1941,7 +1951,7 @@ function emitPatCond(pat: Pattern, scrut: String): String {
     PAlias(pattern: pattern, name: _) => emitPatCond(pat: pattern, scrut: scrut),
     PLitInt(value: v) => scrut + " === " + util.intToString(n: v),
     PLitStr(value: v) => scrut + " === \"" + jsEscape(s: v) + "\"",
-    PLitBool(value: v) => if (v) {
+    PLitBool(value: v) => if (v == LitTrue) {
       produce scrut + " === true"
     } else {
       produce scrut + " === false"

@@ -153,6 +153,12 @@ export type =CompressStep =
   | KernelCompressedChunk(compressor: =Compressor, output: Bytes)
   | KernelCompressFailed(error: KernelError)
 
+/// How much of the compressed stream has been read.
+type StreamPhase =
+  | StreamEmpty
+  | StreamStarted
+  | StreamFinished
+
 export type =Decompressor = Decompressor(
   private library: Library,
   private stream: =Stream,
@@ -161,8 +167,7 @@ export type =Decompressor = Decompressor(
   private scratch: =Buffer,
   private maximumOutputBytes: Int,
   private totalOutputBytes: Int,
-  private finished: Bool,
-  private sawInput: Bool,
+  private phase: StreamPhase,
 )
 
 export type =DecompressStep =
@@ -355,7 +360,12 @@ function withErrorDetail(primary: KernelError, extra: String): KernelError {
   return KernelError(message: primary.message + "; " + extra)
 }
 
-function destroyCompressor(compressor: =Compressor, allowIncomplete: Bool): Result<Int, KernelError> {
+/// Whether zlib may report an unfinished stream when a compressor is released.
+type DeflateEnd =
+  | IncompleteAllowed
+  | CompleteRequired
+
+function destroyCompressor(compressor: =Compressor, end: DeflateEnd): Result<Int, KernelError> {
   let Compressor(library, =stream, =deflateFn, =endFn, =scratch) = compressor
   let ended = callEnd(fn: *endFn, stream: *stream).value
   endStream(of: stream)
@@ -363,7 +373,7 @@ function destroyCompressor(compressor: =Compressor, allowIncomplete: Bool): Resu
   endFinish(fn: endFn)
   releaseBuffer(buffer: scratch)
   let closed = closeLibrary(library: library).value
-  let endOk = ended == zOk || (allowIncomplete && ended == zDataError)
+  let endOk = ended == zOk || (end == IncompleteAllowed && ended == zDataError)
   if (endOk && closed == 0) {
     return Ok(0)
   }
@@ -380,7 +390,7 @@ function destroyCompressor(compressor: =Compressor, allowIncomplete: Bool): Resu
 }
 
 function destroyDecompressor(decompressor: =Decompressor): Result<Int, KernelError> {
-  let Decompressor(library, =stream, =inflateFn, =endFn, =scratch, _, _, _, _) = decompressor
+  let Decompressor(library, =stream, =inflateFn, =endFn, =scratch, _, _, _) = decompressor
   let ended = callEnd(fn: *endFn, stream: *stream).value
   endStream(of: stream)
   endInflate(fn: inflateFn)
@@ -403,7 +413,7 @@ function destroyDecompressor(decompressor: =Decompressor): Result<Int, KernelErr
 }
 
 function failCompressor(compressor: =Compressor, primary: KernelError): KernelError {
-  return match destroyCompressor(compressor: compressor, allowIncomplete: true) {
+  return match destroyCompressor(compressor: compressor, end: IncompleteAllowed) {
     Ok(_) => primary,
     Err(cleanup) => withErrorDetail(primary: primary, extra: cleanup.message),
   }
@@ -875,7 +885,7 @@ function drainDeflateFinish(
         scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
       )
       if (status == zStreamEnd) {
-        produce match destroyCompressor(compressor: nextCompressor, allowIncomplete: false) {
+        produce match destroyCompressor(compressor: nextCompressor, end: CompleteRequired) {
           Ok(_) => Ok(byteModule.concatAll(chunks: list.reverse(of: nextChunks))),
           Err(error) => Err(error),
         }
@@ -893,7 +903,7 @@ export function finishCompress(compressor: =Compressor): Result<Bytes, KernelErr
 
 /// Abort a streaming compressor and release all native resources.
 export function abortCompress(compressor: =Compressor): void {
-  match destroyCompressor(compressor: compressor, allowIncomplete: true) {
+  match destroyCompressor(compressor: compressor, end: IncompleteAllowed) {
     Ok(_) => void,
     Err(_) => void,
   }
@@ -1009,8 +1019,7 @@ export function startDecompress(windowBits: Int, maximumOutputBytes: Int): Resul
               scratch: scratch,
               maximumOutputBytes: maximumOutputBytes,
               totalOutputBytes: 0,
-              finished: false,
-              sawInput: false,
+              phase: StreamEmpty,
             )),
           }
         }
@@ -1019,9 +1028,14 @@ export function startDecompress(windowBits: Int, maximumOutputBytes: Int): Resul
   }
 }
 
+/// Whether the caller holds input beyond the current slice.
+type RemainingInput =
+  | MoreSlices
+  | LastSlice
+
 function drainInflatePush(
   decompressor: =Decompressor,
-  hasMoreSlices: Bool,
+  remaining: RemainingInput,
   chunks: List<Bytes>,
 ): =DrainInflateResult {
   let Decompressor(
@@ -1032,8 +1046,7 @@ function drainInflatePush(
     =scratch,
     maximumOutputBytes,
     totalOutputBytes,
-    finished,
-    sawInput,
+    phase,
   ) = decompressor
   let Buffer(=scratchStorage, =scratchReservation, scratchCapacity) = scratch
   let availBefore = remainingInput(of: *stream).value
@@ -1063,8 +1076,7 @@ function drainInflatePush(
       scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
       maximumOutputBytes: maximumOutputBytes,
       totalOutputBytes: totalOutputBytes,
-      finished: finished,
-      sawInput: sawInput,
+      phase: phase,
     )
     return DrainInflateOk(decompressor: nextDecompressor, chunks: chunks)
   }
@@ -1077,8 +1089,7 @@ function drainInflatePush(
       scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
       maximumOutputBytes: maximumOutputBytes,
       totalOutputBytes: totalOutputBytes,
-      finished: finished,
-      sawInput: sawInput,
+      phase: phase,
     )
     return DrainInflateFailed(error: failDecompressor(
       decompressor: failed,
@@ -1094,15 +1105,14 @@ function drainInflatePush(
       scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
       maximumOutputBytes: maximumOutputBytes,
       totalOutputBytes: totalOutputBytes,
-      finished: finished,
-      sawInput: sawInput,
+      phase: phase,
     )
     return DrainInflateFailed(error: failDecompressor(
       decompressor: failed,
       primary: KernelError(message: "gzip.decompress: output exceeded maximumOutputBytes (" + int.toString(of: maximumOutputBytes) + ")"),
     ))
   }
-  if (status == zStreamEnd && (availAfter > 0 || hasMoreSlices)) {
+  if (status == zStreamEnd && (availAfter > 0 || remaining == MoreSlices)) {
     let =failed = Decompressor(
       library: library,
       stream: stream,
@@ -1111,8 +1121,7 @@ function drainInflatePush(
       scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
       maximumOutputBytes: maximumOutputBytes,
       totalOutputBytes: totalOutputBytes,
-      finished: true,
-      sawInput: sawInput,
+      phase: StreamFinished,
     )
     return DrainInflateFailed(error: failDecompressor(
       decompressor: failed,
@@ -1144,8 +1153,7 @@ function drainInflatePush(
         scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
         maximumOutputBytes: maximumOutputBytes,
         totalOutputBytes: nextTotal,
-        finished: nextFinished,
-        sawInput: sawInput,
+        phase: nextFinished ? StreamFinished : phase,
       )
       produce DrainInflateFailed(error: failDecompressor(decompressor: failed, primary: error))
     },
@@ -1163,8 +1171,7 @@ function drainInflatePush(
         scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
         maximumOutputBytes: maximumOutputBytes,
         totalOutputBytes: nextTotal,
-        finished: nextFinished,
-        sawInput: sawInput,
+        phase: nextFinished ? StreamFinished : phase,
       )
       if (nextFinished) {
         produce DrainInflateOk(decompressor: nextDecompressor, chunks: nextChunks)
@@ -1175,7 +1182,7 @@ function drainInflatePush(
             primary: KernelError(message: "gzip.decompress: inflate made no progress"),
           ))
         } else {
-          produce drainInflatePush(decompressor: nextDecompressor, hasMoreSlices: hasMoreSlices, chunks: nextChunks)
+          produce drainInflatePush(decompressor: nextDecompressor, remaining: remaining, chunks: nextChunks)
         }
       } else {
         produce DrainInflateOk(decompressor: nextDecompressor, chunks: nextChunks)
@@ -1193,8 +1200,7 @@ function clearDecompressorInput(decompressor: =Decompressor): =Decompressor {
     =scratch,
     maximumOutputBytes,
     totalOutputBytes,
-    finished,
-    sawInput,
+    phase,
   ) = decompressor
   setInput(of: *stream, to: noPointer)
   setInputLength(of: *stream, to: CUInt(value: 0))
@@ -1206,8 +1212,7 @@ function clearDecompressorInput(decompressor: =Decompressor): =Decompressor {
     scratch: scratch,
     maximumOutputBytes: maximumOutputBytes,
     totalOutputBytes: totalOutputBytes,
-    finished: finished,
-    sawInput: sawInput,
+    phase: phase,
   )
 }
 
@@ -1232,10 +1237,9 @@ function pushDecompressSlices(
     =scratch,
     maximumOutputBytes,
     totalOutputBytes,
-    finished,
-    _,
+    phase,
   ) = decompressor
-  if (finished) {
+  if (phase == StreamFinished) {
     let =failed = Decompressor(
       library: library,
       stream: stream,
@@ -1244,8 +1248,7 @@ function pushDecompressSlices(
       scratch: scratch,
       maximumOutputBytes: maximumOutputBytes,
       totalOutputBytes: totalOutputBytes,
-      finished: true,
-      sawInput: true,
+      phase: StreamFinished,
     )
     return KernelDecompressFailed(error: failDecompressor(
       decompressor: failed,
@@ -1255,7 +1258,7 @@ function pushDecompressSlices(
   let remaining = exactSub(left: totalLength, right: offset, message: "gzip decompress slice remaining underflow")
   let pieceLength = if (remaining > inputSliceBytes) { produce inputSliceBytes } else { produce remaining }
   let nextOffset = exactAdd(left: offset, right: pieceLength, message: "gzip decompress slice end overflow")
-  let hasMoreSlices = nextOffset < totalLength
+  let following = nextOffset < totalLength ? MoreSlices : LastSlice
   let piece = if (offset == 0 && pieceLength == totalLength) {
     produce chunk
   } else {
@@ -1271,8 +1274,7 @@ function pushDecompressSlices(
         scratch: scratch,
         maximumOutputBytes: maximumOutputBytes,
         totalOutputBytes: totalOutputBytes,
-        finished: false,
-        sawInput: true,
+        phase: StreamStarted,
       )
       produce KernelDecompressFailed(error: failDecompressor(decompressor: failed, primary: error))
     },
@@ -1289,10 +1291,9 @@ function pushDecompressSlices(
         scratch: scratch,
         maximumOutputBytes: maximumOutputBytes,
         totalOutputBytes: totalOutputBytes,
-        finished: false,
-        sawInput: true,
+        phase: StreamStarted,
       )
-      produce match drainInflatePush(decompressor: armed, hasMoreSlices: hasMoreSlices, chunks: chunks) {
+      produce match drainInflatePush(decompressor: armed, remaining: following, chunks: chunks) {
         DrainInflateFailed(error) => {
           releaseBuffer(buffer: Buffer(storage: inputStorage, reservation: inputReservation, capacity: inputCapacity))
           produce KernelDecompressFailed(error: error)
@@ -1341,10 +1342,9 @@ function drainInflateFinish(
     =scratch,
     maximumOutputBytes,
     totalOutputBytes,
-    finished,
-    sawInput,
+    phase,
   ) = decompressor
-  if (finished) {
+  if (phase == StreamFinished) {
     let =done = Decompressor(
       library: library,
       stream: stream,
@@ -1353,15 +1353,14 @@ function drainInflateFinish(
       scratch: scratch,
       maximumOutputBytes: maximumOutputBytes,
       totalOutputBytes: totalOutputBytes,
-      finished: true,
-      sawInput: sawInput,
+      phase: StreamFinished,
     )
     return match destroyDecompressor(decompressor: done) {
       Ok(_) => Ok(byteModule.concatAll(chunks: list.reverse(of: chunks))),
       Err(error) => Err(error),
     }
   }
-  if (!sawInput) {
+  if (phase == StreamEmpty) {
     let =emptyFail = Decompressor(
       library: library,
       stream: stream,
@@ -1370,8 +1369,7 @@ function drainInflateFinish(
       scratch: scratch,
       maximumOutputBytes: maximumOutputBytes,
       totalOutputBytes: totalOutputBytes,
-      finished: false,
-      sawInput: false,
+      phase: StreamEmpty,
     )
     return Err(failDecompressor(
       decompressor: emptyFail,
@@ -1406,8 +1404,7 @@ function drainInflateFinish(
       scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
       maximumOutputBytes: maximumOutputBytes,
       totalOutputBytes: totalOutputBytes,
-      finished: false,
-      sawInput: sawInput,
+      phase: phase,
     )
     let primary = if (status == zBufError) {
       produce KernelError(message: "gzip.decompress: truncated or incomplete compressed stream")
@@ -1425,8 +1422,7 @@ function drainInflateFinish(
       scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
       maximumOutputBytes: maximumOutputBytes,
       totalOutputBytes: totalOutputBytes,
-      finished: false,
-      sawInput: sawInput,
+      phase: phase,
     )
     return Err(failDecompressor(
       decompressor: failed,
@@ -1457,8 +1453,7 @@ function drainInflateFinish(
         scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
         maximumOutputBytes: maximumOutputBytes,
         totalOutputBytes: nextTotal,
-        finished: status == zStreamEnd,
-        sawInput: sawInput,
+        phase: status == zStreamEnd ? StreamFinished : phase,
       )
       produce Err(failDecompressor(decompressor: failed, primary: error))
     },
@@ -1476,8 +1471,7 @@ function drainInflateFinish(
         scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
         maximumOutputBytes: maximumOutputBytes,
         totalOutputBytes: nextTotal,
-        finished: status == zStreamEnd,
-        sawInput: sawInput,
+        phase: status == zStreamEnd ? StreamFinished : phase,
       )
       if (status == zStreamEnd) {
         produce match destroyDecompressor(decompressor: nextDecompressor) {

@@ -1,6 +1,10 @@
+export type Side =
+  | Up
+  | Down
+
 export type Shape =
   | Dot(n: Int)
-  | Flag(b: Bool)
+  | Flag(b: Side)
 
 export function emptyInts(s: Shape): List<Int> {
   return match s | Dot(_) => [] | Flag(_) => []
@@ -15,7 +19,7 @@ export function emptyFloats(s: Shape): List<Float> {
 }
 
 export function flip(s: Shape): Shape {
-  return match s | Dot(_) => Flag(b: true) | Flag(_) => Dot(n: 0)
+  return match s | Dot(_) => Flag(b: Up) | Flag(_) => Dot(n: 0)
 }
 
 export function tag(s: Shape): Int {

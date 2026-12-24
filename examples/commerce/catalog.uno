@@ -19,9 +19,9 @@ import { type Currency, type Money } from "file:./money.uno"
 import "file:./text.uno" as text
 import { HasPrefix, NoPrefix, NotWhitespace } from "file:./text.uno"
 import "file:./product.uno" as product
-import { type Product, Product, type Image, Image, Gallery, type Variant, Variant, Variants, type ProductOption, ProductOption, SelectedOption, type Seo, Seo, Listed, Hidden } from "file:./product.uno"
+import { type Product, Product, type Image, Image, Gallery, type Variant, Variant, Variants, type ProductOption, ProductOption, SelectedOption, type Seo, Seo, Listed, Hidden, type Availability, Available, Unavailable } from "file:./product.uno"
 import "file:./sorting.uno" as sorting
-import { type Sorting, Relevance, BestSelling, CreatedAt, Price } from "file:./sorting.uno"
+import { type Sorting, Relevance, BestSelling, CreatedAt, Price, Reversed } from "file:./sorting.uno"
 
 export let schemaFileName: String = "catalog.schema.json"
 export let catalogFileName: String = "catalog.json"
@@ -77,7 +77,7 @@ export type Catalog = Catalog(
 type SeoWire = SeoWire(title: String, description: String)
 type ImageWire = ImageWire(file: String, altText: String, width: Int, height: Int)
 type OptionWire = OptionWire(id: String, name: String, values: List<String>)
-type VariantWire = VariantWire(id: String, optionValues: List<String>, priceCents: Int, availableForSale: Bool)
+type VariantWire = VariantWire(id: String, optionValues: List<String>, priceCents: Int, availableForSale: Availability)
 type ProductWire = ProductWire(
   id: String,
   handle: String,
@@ -171,7 +171,7 @@ let variantWire: Schema<VariantWire> = schema.shape({
   id: schema.required(values: gidSchema(kind: "ProductVariant")),
   optionValues: schema.required(values: sized(of: textSchema, minimum: 1, maximum: None)),
   priceCents: schema.required(values: intRange(minimum: 1, maximum: 100000000)),
-  availableForSale: schema.required(values: schema.bool),
+  availableForSale: schema.required(values: schema.flag(whenTrue: Available, whenFalse: Unavailable)),
 })
 
 let productWire: Schema<ProductWire> = schema.shape({
@@ -519,18 +519,22 @@ type Validity = | Valid | Invalid
 
 // `^[a-z0-9]+(?:-[a-z0-9]+)*$`
 function isHandle(value: String): Validity {
-  return handleBytes(input: bytes.fromUtf8(of: value), at: 0, previousHyphen: true)
+  return handleBytes(input: bytes.fromUtf8(of: value), at: 0, previous: AfterHyphen)
 }
 
-function handleBytes(input: Bytes, at: Int, previousHyphen: Bool): Validity {
+type SlugByte =
+  | AfterHyphen
+  | AfterAlphanumeric
+
+function handleBytes(input: Bytes, at: Int, previous: SlugByte): Validity {
   if (at >= bytes.length(of: input)) {
-    return at > 0 && !previousHyphen ? Valid : Invalid
+    return at > 0 && previous == AfterAlphanumeric ? Valid : Invalid
   }
   let value = byteAt(input: input, at: at)
   if (value == 45) {
-    return previousHyphen ? Invalid : handleBytes(input: input, at: step(at: at), previousHyphen: true)
+    return previous == AfterHyphen ? Invalid : handleBytes(input: input, at: step(at: at), previous: AfterHyphen)
   }
-  return (value >= 97 && value <= 122) || (value >= 48 && value <= 57) ? handleBytes(input: input, at: step(at: at), previousHyphen: false) : Invalid
+  return (value >= 97 && value <= 122) || (value >= 48 && value <= 57) ? handleBytes(input: input, at: step(at: at), previous: AfterAlphanumeric) : Invalid
 }
 
 // `^[a-z0-9]+(?:-[a-z0-9]+)*\.png$`
@@ -763,7 +767,7 @@ function ordered(entries: List<Entry>, sort: Sorting): List<Product> {
     Price => list.sort(over: positioned, by: (left: Indexed<Entry>, right: Indexed<Entry>) => tieByIndex(order: compareInt(left: money.cents(of: product.minPrice(of: left.value.product)), right: money.cents(of: product.minPrice(of: right.value.product))), left: left, right: right)),
   }
   let products = list.map(over: sorted, transform: (item: Indexed<Entry>) => item.value.product)
-  return sort.reverse ? list.reverse(of: products) : products
+  return sort.direction == Reversed ? list.reverse(of: products) : products
 }
 
 function tieByIndex<T>(order: Ordering, left: Indexed<T>, right: Indexed<T>): Ordering {

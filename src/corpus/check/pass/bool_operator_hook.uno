@@ -1,9 +1,9 @@
-function has(value: Bool): Bool {
-  return value
+function has(value: Int): Bool {
+  return value > 0
 }
 
 export function main(): Int {
-  if (has(value: true)) {
+  if (has(value: 1)) {
     return 0
   }
 

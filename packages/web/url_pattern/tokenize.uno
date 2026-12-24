@@ -261,7 +261,7 @@ function tokenizeRegexp(t: Tokenizer): Result<Tokenizer, TokenizeError> {
   let regexpPosition = t.nextIndex
   let regexpStart = regexpPosition
   let scanned = try scanRegexp(t, depth, regexpPosition, regexpStart)
-  if (scanned.error) {
+  if (scanned.validity == RegexpRejected) {
     return tokenizeLoop(t: scanned.t)
   }
 
@@ -295,7 +295,11 @@ function tokenizeRegexp(t: Tokenizer): Result<Tokenizer, TokenizeError> {
   return tokenizeLoop(t: t2)
 }
 
-type RegexpScan = RegexpScan(t: Tokenizer, depth: Int, regexpPosition: Int, error: Bool)
+type RegexpValidity =
+  | RegexpRejected
+  | RegexpAccepted
+
+type RegexpScan = RegexpScan(t: Tokenizer, depth: Int, regexpPosition: Int, validity: RegexpValidity)
 
 function scanRegexp(
   t: Tokenizer,
@@ -305,7 +309,7 @@ function scanRegexp(
 ): Result<RegexpScan, TokenizeError> {
   let len = string.length(of: t.input)
   if (regexpPosition >= len) {
-    return Ok(RegexpScan(t, depth, regexpPosition, error: false))
+    return Ok(RegexpScan(t, depth, regexpPosition, validity: RegexpAccepted))
   }
 
   let t1 = try seekGet(t, index: regexpPosition)
@@ -314,20 +318,20 @@ function scanRegexp(
   // Non-ASCII rejected in regexp bodies (spec).
   if (string.utf16Length(of: c) != 1) {
     let t2 = try processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index)
-    return Ok(RegexpScan(t: t2, depth, regexpPosition, error: true))
+    return Ok(RegexpScan(t: t2, depth, regexpPosition, validity: RegexpRejected))
   }
 
   // Reject (? at start of regexp (spec).
   if (regexpPosition == regexpStart && c == "?") {
     let t2 = try processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index)
-    return Ok(RegexpScan(t: t2, depth, regexpPosition, error: true))
+    return Ok(RegexpScan(t: t2, depth, regexpPosition, validity: RegexpRejected))
   }
 
   if (c == "\\") {
     let last = try len - 1 |> result.mapErr(to: toTokenizeArith)
     if (regexpPosition == last) {
       let t2 = try processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index)
-      return Ok(RegexpScan(t: t2, depth, regexpPosition, error: true))
+      return Ok(RegexpScan(t: t2, depth, regexpPosition, validity: RegexpRejected))
     }
 
     let t2 = try getNext(t: t1)
@@ -337,7 +341,7 @@ function scanRegexp(
   if (c == ")") {
     let newDepth = try depth - 1 |> result.mapErr(to: toTokenizeArith)
     if (newDepth == 0) {
-      return Ok(RegexpScan(t: t1, depth: 0, regexpPosition: t1.nextIndex, error: false))
+      return Ok(RegexpScan(t: t1, depth: 0, regexpPosition: t1.nextIndex, validity: RegexpAccepted))
     }
 
     return scanRegexp(t: t1, depth: newDepth, regexpPosition: t1.nextIndex, regexpStart)
@@ -347,7 +351,7 @@ function scanRegexp(
     let last = try len - 1 |> result.mapErr(to: toTokenizeArith)
     if (regexpPosition == last) {
       let t2 = try processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index)
-      return Ok(RegexpScan(t: t2, depth, regexpPosition, error: true))
+      return Ok(RegexpScan(t: t2, depth, regexpPosition, validity: RegexpRejected))
     }
 
     let temporaryPosition = t1.nextIndex

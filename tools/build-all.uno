@@ -206,7 +206,7 @@ function buildEditor(root: String, options: BuildOptions): Int {
     if (grammar != 0) {
       return grammar
     } else {
-      return buildZedExtension(root: root, grammarBuilt: options.skipGrammar == No)
+      return buildZedExtension(root: root, grammarBuilt: options.skipGrammar == No ? Yes : No)
     }
   }
 }
@@ -471,7 +471,7 @@ function rewriteGrammarLines(
   }
 }
 
-function buildZedExtension(root: String, grammarBuilt: Bool): Int {
+function buildZedExtension(root: String, grammarBuilt: Pred): Int {
   let cleared = lib.runExit(cmd: "rm", args: ["-f", "zed-extension/extension.wasm"])
   if (cleared != 0) {
     io.eprint(message: "error: cannot clear stale Zed extension WASM")
@@ -510,7 +510,7 @@ function buildZedExtension(root: String, grammarBuilt: Bool): Int {
     } else {
       io.print(message: "==> build-all complete")
       io.print(message: "    compiler:  " + root + "/bin/uno")
-      if (grammarBuilt) {
+      if (grammarBuilt == Yes) {
         io.print(message: "    grammar:   " + root + "/zed-extension/grammars/uno.wasm")
       } else {
         io.print(message: "    grammar:   skipped")

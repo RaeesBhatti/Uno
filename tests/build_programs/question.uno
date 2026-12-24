@@ -4,15 +4,19 @@ type Fail =
   | Nope
   | ArithFail
 
-function mayFail(flag: Bool): Result<Int, Fail> {
-  if (flag) {
+type Switch =
+  | On
+  | Off
+
+function mayFail(flag: Switch): Result<Int, Fail> {
+  if (flag == On) {
     return Ok(42)
   }
 
   return Err(Nope)
 }
 
-function pipeline(flag: Bool): Result<Int, Fail> {
+function pipeline(flag: Switch): Result<Int, Fail> {
   let x = try mayFail(flag)
   return match x + 1 {
     Ok(v) => Ok(v),
@@ -23,7 +27,7 @@ function pipeline(flag: Bool): Result<Int, Fail> {
 }
 
 export function main(): Int {
-  match pipeline(flag: true) {
+  match pipeline(flag: On) {
     Ok(n) => {
       if (!(n == 43)) {
         panic("assertion failed")
@@ -33,7 +37,7 @@ export function main(): Int {
     },
     Err(e) => panic("expected Ok: " + inspect(e)),
   }
-  match pipeline(flag: false) {
+  match pipeline(flag: Off) {
     Ok(v) => panic("expected Err: " + inspect(v)),
     Err(e) => {
       if (!(e == Nope)) {

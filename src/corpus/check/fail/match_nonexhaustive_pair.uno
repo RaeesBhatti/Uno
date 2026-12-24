@@ -1,10 +1,14 @@
+type Side =
+  | Raised
+  | Lowered
+
 type Pair =
-  | Pair(left: Bool, right: Bool)
+  | Pair(left: Side, right: Side)
 
 function score(pair: Pair): Int {
-  return match pair | Pair(left: true, right: _) => 1 | Pair(left: false, right: true) => 0
+  return match pair | Pair(left: Raised, right: _) => 1 | Pair(left: Lowered, right: Raised) => 0
 }
 
 export function main(): Int {
-  return score(pair: Pair(left: false, right: false))
+  return score(pair: Pair(left: Lowered, right: Lowered))
 }

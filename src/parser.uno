@@ -84,6 +84,8 @@ import {
 } from "file:./token.uno"
 import "file:./ast.uno" as ast
 import {
+  type Linearity,
+  type Visibility,
   type Module,
   type Decl,
   type Expr,
@@ -265,6 +267,12 @@ import {
   UNot,
   UBorrow,
   EExternBorrowAtBytes,
+  Linear,
+  Unrestricted,
+  Exported,
+  Internal,
+  LitTrue,
+  LitFalse,
 } from "file:./ast.uno"
 
 export type ParseResult = ParseResult(module: Module, diagnostics: List<Diagnostic>)
@@ -575,14 +583,6 @@ function kindEq(a: TokenKind, b: TokenKind): Pred {
   }
 }
 
-/// Keep `export` live without mutating parse state.
-function markExport(p: Parser, isExport: Pred): Parser {
-  return match isExport {
-    Yes => skipNl(p: p),
-    No => skipNl(p: p),
-  }
-}
-
 // ─── imports ──────────────────────────────────────────────────────────
 
 type ImpR = ImpR(p: Parser, imp: Import)
@@ -735,7 +735,7 @@ function parseNamedImportItems(p: Parser, items: List<ImportItem>): NamedItems {
             TkUpper(name) => appendNamedImportItem(
               p: bump(p: pEq),
               items: items,
-              item: ImportItem(name: name, isType: true, linear: true),
+              item: ImportItem(name: name, isType: Yes, linear: Linear),
             ),
             // Host E0023: `type =parse` — named import items must be uppercase.
             TkLower(name) => NamedItems(
@@ -746,7 +746,7 @@ function parseNamedImportItems(p: Parser, items: List<ImportItem>): NamedItems {
                 message: "named import items must be types or constructors (uppercase names)",
               ),
               items: list.append(
-                item: ImportItem(name: name, isType: true, linear: true),
+                item: ImportItem(name: name, isType: Yes, linear: Linear),
                 onto: items,
               ),
             ),
@@ -764,7 +764,7 @@ function parseNamedImportItems(p: Parser, items: List<ImportItem>): NamedItems {
         TkUpper(name) => appendNamedImportItem(
           p: bump(p: p2),
           items: items,
-          item: ImportItem(name: name, isType: true, linear: false),
+          item: ImportItem(name: name, isType: Yes, linear: Unrestricted),
         ),
         // Host E0023: `type parse` — named import items must be uppercase.
         TkLower(name) => NamedItems(
@@ -775,7 +775,7 @@ function parseNamedImportItems(p: Parser, items: List<ImportItem>): NamedItems {
             message: "named import items must be types or constructors (uppercase names)",
           ),
           items: list.append(
-            item: ImportItem(name: name, isType: true, linear: false),
+            item: ImportItem(name: name, isType: Yes, linear: Unrestricted),
             onto: items,
           ),
         ),
@@ -788,14 +788,14 @@ function parseNamedImportItems(p: Parser, items: List<ImportItem>): NamedItems {
     TkUpper(name) => appendNamedImportItem(
       p: bump(p: p0),
       items: items,
-      item: ImportItem(name: name, isType: false, linear: false),
+      item: ImportItem(name: name, isType: No, linear: Unrestricted),
     ),
     TkLower(name) => {
       // allow `type X` was handled; bare lower rare in named imports
       produce appendNamedImportItem(
         p: bump(p: p0),
         items: items,
-        item: ImportItem(name: name, isType: false, linear: false),
+        item: ImportItem(name: name, isType: No, linear: Unrestricted),
       )
     },
     _ => NamedItems(
@@ -815,11 +815,11 @@ function parseDecl(p: Parser): DeclR {
   return match t.kind {
     TkKwExport => {
       let p1 = bump(p: p0)
-      produce parseDeclAfterExport(p: skipNl(p: p1), isExport: Yes, start: t.span)
+      produce parseDeclAfterExport(p: skipNl(p: p1), exported: Exported, start: t.span)
     },
-    TkKwFunction => parseFunction(p: bump(p: p0), isExport: No, isAsync: No, start: t.span),
-    TkKwLet => parseLetDecl(p: bump(p: p0), isExport: No, start: t.span),
-    TkKwType => parseTypeDecl(p: bump(p: p0), isExport: No, start: t.span),
+    TkKwFunction => parseFunction(p: bump(p: p0), exported: Internal, isAsync: No, start: t.span),
+    TkKwLet => parseLetDecl(p: bump(p: p0), exported: Internal, start: t.span),
+    TkKwType => parseTypeDecl(p: bump(p: p0), exported: Internal, start: t.span),
     TkKwExtern => parseExtern(p: bump(p: p0), start: t.span),
     TkKwTest => parseTest(p: bump(p: p0), start: t.span),
     TkKwAsync => {
@@ -827,7 +827,7 @@ function parseDecl(p: Parser): DeclR {
       let p2 = skipNl(p: p1)
       let t2 = peek(p: p2)
       produce match t2.kind {
-        TkKwFunction => parseFunction(p: bump(p: p2), isExport: No, isAsync: Yes, start: t.span),
+        TkKwFunction => parseFunction(p: bump(p: p2), exported: Internal, isAsync: Yes, start: t.span),
         TkKwTest => parseTest(p: bump(p: p2), start: t.span),
         _ => {
           let p1 = report(
@@ -844,10 +844,10 @@ function parseDecl(p: Parser): DeclR {
             ),
             decl: DLet(
               name: "err",
-      linear: false,
+      linear: Unrestricted,
               ty: None,
               value: EInt(value: 0, span: t.span),
-              exported: false,
+              exported: Internal,
               span: t.span,
             ),
           )
@@ -859,7 +859,7 @@ function parseDecl(p: Parser): DeclR {
     TkFloat(_) => moduleLevelExprDecl(p: p0, span: t.span, found: "float"),
     TkStr(_) => moduleLevelExprDecl(p: p0, span: t.span, found: "string"),
     TkLower(name) => if (name == "law") {
-      produce parseLaw(p: bump(p: p0), isExport: No, start: t.span)
+      produce parseLaw(p: bump(p: p0), exported: Internal, start: t.span)
     } else if (name == "proof") {
       produce parseProof(p: bump(p: p0), start: t.span)
     } else {
@@ -880,10 +880,10 @@ function parseDecl(p: Parser): DeclR {
         p: ensureProgress(before: p0, after: p1, why: "expected a declaration"),
         decl: DLet(
           name: "err",
-      linear: false,
+      linear: Unrestricted,
           ty: None,
           value: EInt(value: 0, span: t.span),
-          exported: false,
+          exported: Internal,
           span: t.span,
         ),
       )
@@ -904,29 +904,29 @@ function moduleLevelExprDecl(p: Parser, span: Span, found: String): DeclR {
     p: bump(p: p1),
     decl: DLet(
       name: "err",
-      linear: false,
+      linear: Unrestricted,
       ty: None,
       value: EInt(value: 0, span: span),
-      exported: false,
+      exported: Internal,
       span: span,
     ),
   )
 }
 
-function parseDeclAfterExport(p: Parser, isExport: Pred, start: Span): DeclR {
+function parseDeclAfterExport(p: Parser, exported: Visibility, start: Span): DeclR {
   let t = peek(p: p)
   return match t.kind {
     TkLower(name) => if (name == "law") {
-      produce parseLaw(p: bump(p: p), isExport: isExport, start: start)
+      produce parseLaw(p: bump(p: p), exported: exported, start: start)
     } else {
       produce DeclR(
         p: report(p: p, code: "E0011", span: t.span, message: "expected declaration after `export`"),
-        decl: DLet(name: "err", linear: false, ty: None, value: EInt(value: 0, span: start), exported: false, span: start),
+        decl: DLet(name: "err", linear: Unrestricted, ty: None, value: EInt(value: 0, span: start), exported: Internal, span: start),
       )
     },
-    TkKwFunction => parseFunction(p: bump(p: p), isExport: isExport, isAsync: No, start: start),
-    TkKwLet => parseLetDecl(p: bump(p: p), isExport: isExport, start: start),
-    TkKwType => parseTypeDecl(p: bump(p: p), isExport: isExport, start: start),
+    TkKwFunction => parseFunction(p: bump(p: p), exported: exported, isAsync: No, start: start),
+    TkKwLet => parseLetDecl(p: bump(p: p), exported: exported, start: start),
+    TkKwType => parseTypeDecl(p: bump(p: p), exported: exported, start: start),
     // Host E0022: `export` is not legal on extern / test.
     TkKwExtern => DeclR(
       p: report(
@@ -949,7 +949,7 @@ function parseDeclAfterExport(p: Parser, isExport: Pred, start: Span): DeclR {
     TkKwAsync => {
       let p1 = bump(p: p)
       let p2 = skipNl(p: p1)
-      produce parseFunction(p: bump(p: p2), isExport: isExport, isAsync: Yes, start: start)
+      produce parseFunction(p: bump(p: p2), exported: exported, isAsync: Yes, start: start)
     },
     _ => {
       let p1 = report(
@@ -962,10 +962,10 @@ function parseDeclAfterExport(p: Parser, isExport: Pred, start: Span): DeclR {
         p: ensureProgress(before: p, after: p1, why: "expected declaration after `export`"),
         decl: DLet(
           name: "err",
-      linear: false,
+      linear: Unrestricted,
           ty: None,
           value: EInt(value: 0, span: start),
-          exported: false,
+          exported: Internal,
           span: start,
         ),
       )
@@ -973,8 +973,8 @@ function parseDeclAfterExport(p: Parser, isExport: Pred, start: Span): DeclR {
   }
 }
 
-function parseFunction(p: Parser, isExport: Pred, isAsync: Pred, start: Span): DeclR {
-  let p0 = markExport(p: p, isExport: isExport)
+function parseFunction(p: Parser, exported: Visibility, isAsync: Pred, start: Span): DeclR {
+  let p0 = skipNl(p: p)
   let tName = peek(p: p0)
   return match tName.kind {
     TkLower(name) => {
@@ -997,8 +997,8 @@ function parseFunction(p: Parser, isExport: Pred, isAsync: Pred, start: Span): D
           params: pr.params,
           ret: retR.ty,
           body: body.items,
-          exported: match isExport { Yes => true, No => false },
-          isAsync: match isAsync { Yes => true, No => false },
+          exported: exported,
+          isAsync: isAsync,
           span: start,
         ),
       )
@@ -1011,8 +1011,8 @@ function parseFunction(p: Parser, isExport: Pred, isAsync: Pred, start: Span): D
         params: [],
         ret: TEHole,
         body: [],
-        exported: false,
-        isAsync: false,
+        exported: Internal,
+        isAsync: No,
         span: start,
       ),
     ),
@@ -1095,12 +1095,8 @@ function parseParams(p: Parser, params: List<Param>): ParamsR {
   }
 }
 
-function parseLetDecl(p: Parser, isExport: Pred, start: Span): DeclR {
-  let p0 = markExport(p: p, isExport: isExport)
-  let exported = match isExport {
-    Yes => true,
-    No => false,
-  }
+function parseLetDecl(p: Parser, exported: Visibility, start: Span): DeclR {
+  let p0 = skipNl(p: p)
   let t = peek(p: p0)
   // R-LINEAR: module-level `let =x = …` binder sigil (always E0421 in checker).
   return match t.kind {
@@ -1111,7 +1107,7 @@ function parseLetDecl(p: Parser, isExport: Pred, start: Span): DeclR {
         TkLower(name) => parseLetDeclNamed(
           p: bump(p: pLin),
           name: name,
-          linear: true,
+          linear: Linear,
           exported: exported,
           start: start,
         ),
@@ -1124,10 +1120,10 @@ function parseLetDecl(p: Parser, isExport: Pred, start: Span): DeclR {
           ),
           decl: DLet(
             name: "_",
-            linear: true,
+            linear: Linear,
             ty: None,
             value: EInt(value: 0, span: start),
-            exported: false,
+            exported: Internal,
             span: start,
           ),
         ),
@@ -1136,7 +1132,7 @@ function parseLetDecl(p: Parser, isExport: Pred, start: Span): DeclR {
     TkLower(name) => parseLetDeclNamed(
       p: bump(p: p0),
       name: name,
-      linear: false,
+      linear: Unrestricted,
       exported: exported,
       start: start,
     ),
@@ -1144,10 +1140,10 @@ function parseLetDecl(p: Parser, isExport: Pred, start: Span): DeclR {
       p: report(p: p0, code: "E0011", span: t.span, message: "expected let name"),
       decl: DLet(
         name: "_",
-        linear: false,
+        linear: Unrestricted,
         ty: None,
         value: EInt(value: 0, span: start),
-        exported: false,
+        exported: Internal,
         span: start,
       ),
     ),
@@ -1157,8 +1153,8 @@ function parseLetDecl(p: Parser, isExport: Pred, start: Span): DeclR {
 function parseLetDeclNamed(
   p: Parser,
   name: String,
-  linear: Bool,
-  exported: Bool,
+  linear: Linearity,
+  exported: Visibility,
   start: Span,
 ): DeclR {
   let p2 = skipNl(p: p)
@@ -1192,9 +1188,8 @@ function parseLetDeclNamed(
 
 type TyOptR = TyOptR(p: Parser, ty: Option<TypeExpr>)
 
-function parseTypeDecl(p: Parser, isExport: Pred, start: Span): DeclR {
-  let p0 = markExport(p: p, isExport: isExport)
-  let exported = match isExport { Yes => true, No => false }
+function parseTypeDecl(p: Parser, exported: Visibility, start: Span): DeclR {
+  let p0 = skipNl(p: p)
   let t = peek(p: p0)
   // R-LINEAR: `type =Name = …` declaration sigil.
   return match t.kind {
@@ -1205,7 +1200,7 @@ function parseTypeDecl(p: Parser, isExport: Pred, start: Span): DeclR {
         TkUpper(name) => parseTypeDeclNamed(
           p: bump(p: pLin),
           name: name,
-          linear: true,
+          linear: Linear,
           exported: exported,
           start: start,
         ),
@@ -1218,7 +1213,7 @@ function parseTypeDecl(p: Parser, isExport: Pred, start: Span): DeclR {
           ),
           decl: DType(
             name: "_",
-            linear: true,
+            linear: Linear,
             generics: [],
             ctors: [],
             exported: exported,
@@ -1230,13 +1225,13 @@ function parseTypeDecl(p: Parser, isExport: Pred, start: Span): DeclR {
     TkUpper(name) => parseTypeDeclNamed(
       p: bump(p: p0),
       name: name,
-      linear: false,
+      linear: Unrestricted,
       exported: exported,
       start: start,
     ),
     _ => DeclR(
       p: report(p: p0, code: "E0011", span: t.span, message: "expected type name"),
-      decl: DType(name: "_", linear: false, generics: [], ctors: [], exported: exported, span: start),
+      decl: DType(name: "_", linear: Unrestricted, generics: [], ctors: [], exported: exported, span: start),
     ),
   }
 }
@@ -1244,8 +1239,8 @@ function parseTypeDecl(p: Parser, isExport: Pred, start: Span): DeclR {
 function parseTypeDeclNamed(
   p: Parser,
   name: String,
-  linear: Bool,
-  exported: Bool,
+  linear: Linearity,
+  exported: Visibility,
   start: Span,
 ): DeclR {
   // Optional generics <...>; empty `<>` is E0011 (host §3.6).
@@ -1281,9 +1276,9 @@ function parseTypeDeclNamed(
 function parseTypeDeclRhs(
   p: Parser,
   name: String,
-  linear: Bool,
+  linear: Linearity,
   generics: List<String>,
-  exported: Bool,
+  exported: Visibility,
   span: Span,
 ): DeclR {
   let t = peek(p: p)
@@ -1430,9 +1425,9 @@ function parseTypeDeclRhs(
 function parseTypeSubset(
   p: Parser,
   name: String,
-  linear: Bool,
+  linear: Linearity,
   generics: List<String>,
-  exported: Bool,
+  exported: Visibility,
   span: Span,
   constructors: List<String>,
 ): DeclR {
@@ -1504,9 +1499,9 @@ function parseTypeSubset(
 function finishTypeSubset(
   p: Parser,
   name: String,
-  linear: Bool,
+  linear: Linearity,
   generics: List<String>,
-  exported: Bool,
+  exported: Visibility,
   span: Span,
   constructors: List<String>,
 ): DeclR {
@@ -1792,14 +1787,14 @@ function parseCtorShape(p: Parser, name: String, fields: List<CtorField>): CtorR
         p: skipNl(p: p1),
         name: name,
         fields: fields,
-        isPrivate: true,
+        isPrivate: Yes,
       )
     },
     TkLower(_) => parseCtorShapeField(
       p: p0,
       name: name,
       fields: fields,
-      isPrivate: false,
+      isPrivate: No,
     ),
     // Host E0014: mixed shape + payload (`C(a: Int, Float)`).
     TkUpper(_) => CtorR(
@@ -1822,7 +1817,7 @@ function parseCtorShapeField(
   p: Parser,
   name: String,
   fields: List<CtorField>,
-  isPrivate: Bool,
+  isPrivate: Pred,
 ): CtorR {
   let p0 = skipNl(p: p)
   let t = peek(p: p0)
@@ -2100,7 +2095,7 @@ function parseExternPosixDeclarations(
     TkKwType => parseExternPosixType(
       p: bump(p: p0),
       span: token.span,
-      exported: false,
+      exported: Internal,
       types: types,
       functionTypes: functionTypes,
       constants: constants,
@@ -2114,7 +2109,7 @@ function parseExternPosixDeclarations(
         TkKwType => parseExternPosixType(
           p: bump(p: afterExport),
           span: token.span,
-          exported: true,
+          exported: Exported,
           types: types,
           functionTypes: functionTypes,
           constants: constants,
@@ -2140,7 +2135,7 @@ function parseExternPosixDeclarations(
       produce parseExternPosixCallback(
         p: bump(p: p0),
         span: token.span,
-        threaded: false,
+        threaded: No,
         types: types,
         functionTypes: functionTypes,
         constants: constants,
@@ -2154,7 +2149,7 @@ function parseExternPosixDeclarations(
         TkLower("callback") => parseExternPosixCallback(
           p: bump(p: afterThread),
           span: token.span,
-          threaded: true,
+          threaded: Yes,
           types: types,
           functionTypes: functionTypes,
           constants: constants,
@@ -2182,7 +2177,7 @@ function parseExternPosixDeclarations(
         TkLower("view") => parseExternPosixView(
           p: bump(p: afterMutable),
           span: token.span,
-          mutableView: true,
+          mutableView: Yes,
           types: types,
           functionTypes: functionTypes,
           constants: constants,
@@ -2217,7 +2212,7 @@ function parseExternPosixDeclarations(
       produce parseExternPosixView(
         p: bump(p: p0),
         span: token.span,
-        mutableView: false,
+        mutableView: No,
         types: types,
         functionTypes: functionTypes,
         constants: constants,
@@ -2228,7 +2223,7 @@ function parseExternPosixDeclarations(
       produce parseExternPosixConstant(
         p: bump(p: p0),
         span: token.span,
-        variable: false,
+        variable: No,
         types: types,
         functionTypes: functionTypes,
         constants: constants,
@@ -2239,7 +2234,7 @@ function parseExternPosixDeclarations(
       produce parseExternPosixConstant(
         p: bump(p: p0),
         span: token.span,
-        variable: true,
+        variable: Yes,
         types: types,
         functionTypes: functionTypes,
         constants: constants,
@@ -2361,7 +2356,7 @@ function parseExternPosixDeclarations(
 function parseExternPosixType(
   p: Parser,
   span: Span,
-  exported: Bool,
+  exported: Visibility,
   types: List<ExternType>,
   functionTypes: List<ExternFunctionType>,
   constants: List<ExternConstant>,
@@ -2400,8 +2395,8 @@ function parseExternPosixType(
   }
   let p2 = skipNl(p: bump(p: p1))
   let localToken = peek(p: p2)
-  let linear = match localToken.kind { TkEq => true, _ => false }
-  let p3 = if (linear) { produce skipNl(p: bump(p: p2)) } else { produce p2 }
+  let linear = match localToken.kind { TkEq => Linear, _ => Unrestricted }
+  let p3 = if (linear == Linear) { produce skipNl(p: bump(p: p2)) } else { produce p2 }
   let local = peek(p: p3)
   return match local.kind {
     TkUpper(name) => {
@@ -2409,7 +2404,7 @@ function parseExternPosixType(
       let afterCarrier = skipNl(p: carrier.p)
       let open = peek(p: afterCarrier)
       let opaqueOperations = match open.kind {
-        TkLBrace => if (linear && match carrier.carrier { None => true, Some(_) => false }) {
+        TkLBrace => if (linear == Linear && match carrier.carrier { None => true, Some(_) => false }) {
           produce parseExternOpaqueOperations(p: bump(p: afterCarrier), operations: [])
         } else {
           produce ExtStorageOpsR(
@@ -2433,10 +2428,10 @@ function parseExternPosixType(
             linear: linear,
             exported: exported,
             carrier: carrier.carrier,
-            storage: false,
-            view: false,
-            mutableView: false,
-            dynamic: false,
+            storage: No,
+            view: No,
+            mutableView: No,
+            dynamic: No,
             layout: None,
             operations: opaqueOperations.operations,
             span: span,
@@ -2631,8 +2626,8 @@ function parseExternPosixFunctionType(
   }
   let p2 = skipNl(p: bump(p: p1))
   let linearToken = peek(p: p2)
-  let linear = match linearToken.kind { TkEq => true, _ => false }
-  let p3 = if (linear) { produce skipNl(p: bump(p: p2)) } else { produce p2 }
+  let linear = match linearToken.kind { TkEq => Linear, _ => Unrestricted }
+  let p3 = if (linear == Linear) { produce skipNl(p: bump(p: p2)) } else { produce p2 }
   let localToken = peek(p: p3)
   return match localToken.kind {
     TkUpper(local) => {
@@ -2761,7 +2756,7 @@ function parseExternFunctionOperations(
 function parseExternPosixCallback(
   p: Parser,
   span: Span,
-  threaded: Bool,
+  threaded: Pred,
   types: List<ExternType>,
   functionTypes: List<ExternFunctionType>,
   constants: List<ExternConstant>,
@@ -2921,13 +2916,13 @@ function parseExternPosixStorage(
               item: ExternType(
                 foreign: foreign,
                 local: local,
-                linear: true,
-                exported: false,
+                linear: Linear,
+                exported: Internal,
                 carrier: None,
-                storage: true,
-                view: false,
-                mutableView: false,
-                dynamic: dynamic,
+                storage: Yes,
+                view: No,
+                mutableView: No,
+                dynamic: dynamic ? Yes : No,
                 layout: parsed.layout,
                 operations: parsed.operations,
                 span: span,
@@ -3243,7 +3238,7 @@ function parseExternLayoutFields(
 function parseExternPosixView(
   p: Parser,
   span: Span,
-  mutableView: Bool,
+  mutableView: Pred,
   types: List<ExternType>,
   functionTypes: List<ExternFunctionType>,
   constants: List<ExternConstant>,
@@ -3295,13 +3290,13 @@ function parseExternPosixView(
               item: ExternType(
                 foreign: foreign,
                 local: local,
-                linear: false,
-                exported: false,
+                linear: Unrestricted,
+                exported: Internal,
                 carrier: None,
-                storage: false,
-                view: true,
+                storage: No,
+                view: Yes,
                 mutableView: mutableView,
-                dynamic: true,
+                dynamic: Yes,
                 layout: None,
                 operations: parsed.operations,
                 span: span,
@@ -3435,7 +3430,7 @@ function parseExternViewOperations(
 function parseExternPosixConstant(
   p: Parser,
   span: Span,
-  variable: Bool,
+  variable: Pred,
   types: List<ExternType>,
   functionTypes: List<ExternFunctionType>,
   constants: List<ExternConstant>,
@@ -4418,7 +4413,7 @@ function parseTest(p: Parser, start: Span): DeclR {
 
 // Proof syntax is contextual: ordinary Uno code may still use identifiers
 // named law, proof, calc, by, definition, and congruence.
-function parseLaw(p: Parser, isExport: Pred, start: Span): DeclR {
+function parseLaw(p: Parser, exported: Visibility, start: Span): DeclR {
   let p0 = skipNl(p: p)
   let tName = peek(p: p0)
   return match tName.kind {
@@ -4438,7 +4433,7 @@ function parseLaw(p: Parser, isExport: Pred, start: Span): DeclR {
           name: name,
           params: params.params,
           claim: claim.expr,
-          exported: match isExport { Yes => true, No => false },
+          exported: exported,
           span: diag.span(
             start: start.start,
             end: consumedEnd(before: claimStart, after: claim.p, last: colon.span.end),
@@ -4451,8 +4446,8 @@ function parseLaw(p: Parser, isExport: Pred, start: Span): DeclR {
       decl: DLaw(
         name: "_",
         params: [],
-        claim: EBool(value: false, span: start),
-        exported: false,
+        claim: EBool(value: LitFalse, span: start),
+        exported: Internal,
         span: start,
       ),
     ),
@@ -4961,7 +4956,7 @@ type TyR = TyR(p: Parser, ty: TypeExpr)
 
 /// Attach the surface `=` sigil to a named type (R-LINEAR). Non-named forms are
 /// left unchanged so the checker can reject `=` on free types (E0418).
-function typeExprWithLinear(ty: TypeExpr, linear: Bool): TypeExpr {
+function typeExprWithLinear(ty: TypeExpr, linear: Linearity): TypeExpr {
   return match ty {
     TENamed(name: name, args: args, linear: _) => TENamed(
       name: name,
@@ -4995,7 +4990,7 @@ function parseTypeExprGo(p: Parser): TyR {
       produce match t1.kind {
         TkUpper(_) => {
           let inner = parseTypeExprBare(p: p1)
-          produce TyR(p: inner.p, ty: typeExprWithLinear(ty: inner.ty, linear: true))
+          produce TyR(p: inner.p, ty: typeExprWithLinear(ty: inner.ty, linear: Linear))
         },
         _ => {
           let pBad = report(
@@ -5026,13 +5021,13 @@ function parseTypeExprBare(p: Parser): TyR {
       produce match t2.kind {
         TkLt => {
           let ar = parseTypeArgs(p: bump(p: p2), args: [])
-          produce TyR(p: ar.p, ty: TENamed(name: name, args: ar.args, linear: false))
+          produce TyR(p: ar.p, ty: TENamed(name: name, args: ar.args, linear: Unrestricted))
         },
         // R-LINEAR / R-TERNARY-style split: `Result<=File, E>` is `<` then `=File`.
         TkLtEq => {
           let afterLe = bump(p: p2)
           let firstBare = parseTypeExpr(p: skipNl(p: afterLe))
-          let first = typeExprWithLinear(ty: firstBare.ty, linear: true)
+          let first = typeExprWithLinear(ty: firstBare.ty, linear: Linear)
           let pAfter = skipNl(p: firstBare.p)
           let tAfter = peek(p: pAfter)
           produce match tAfter.kind {
@@ -5043,12 +5038,12 @@ function parseTypeExprBare(p: Parser): TyR {
               )
               produce TyR(
                 p: ar.p,
-                ty: TENamed(name: name, args: ar.args, linear: false),
+                ty: TENamed(name: name, args: ar.args, linear: Unrestricted),
               )
             },
             TkGt => TyR(
               p: bump(p: pAfter),
-              ty: TENamed(name: name, args: [first], linear: false),
+              ty: TENamed(name: name, args: [first], linear: Unrestricted),
             ),
             _ => {
               let pN = ensureProgress(
@@ -5058,12 +5053,12 @@ function parseTypeExprBare(p: Parser): TyR {
               )
               produce TyR(
                 p: pN,
-                ty: TENamed(name: name, args: [first], linear: false),
+                ty: TENamed(name: name, args: [first], linear: Unrestricted),
               )
             },
           }
         },
-        _ => TyR(p: p2, ty: TENamed(name: name, args: [], linear: false)),
+        _ => TyR(p: p2, ty: TENamed(name: name, args: [], linear: Unrestricted)),
       }
     },
     TkLower(name) => {
@@ -5083,12 +5078,12 @@ function parseTypeExprBare(p: Parser): TyR {
                 span: t.span,
                 message: "module-qualified type `" + name + "." + uname + "` is not allowed",
               ),
-              ty: TENamed(name: uname, args: [], linear: false),
+              ty: TENamed(name: uname, args: [], linear: Unrestricted),
             ),
-            _ => TyR(p: p1, ty: TENamed(name: name, args: [], linear: false)),
+            _ => TyR(p: p1, ty: TENamed(name: name, args: [], linear: Unrestricted)),
           }
         },
-        _ => TyR(p: p1, ty: TENamed(name: name, args: [], linear: false)),
+        _ => TyR(p: p1, ty: TENamed(name: name, args: [], linear: Unrestricted)),
       }
     },
     TkKwVoid => TyR(p: bump(p: p0), ty: TEVoid),
@@ -5422,7 +5417,7 @@ function desugarRecordPattern(
     [] => items,
     [name, ...rest] => {
       let field = EField(base: EVar(name: tmp, span: span), name: name, span: span)
-      let bind = ELet(name: name, linear: false, ty: None, value: field, span: span)
+      let bind = ELet(name: name, linear: Unrestricted, ty: None, value: field, span: span)
       produce desugarRecordPattern(
         names: rest,
         tmp: tmp,
@@ -5503,7 +5498,7 @@ function parseBlockItemsInnerGo(p: Parser, items: List<Expr>): ItemsR {
               let parsed = parseBlockLetNamed(
                 p: bump(p: pLin),
                 name: name,
-                linear: true,
+                linear: Linear,
                 letSpan: t.span,
               )
               produce parseBlockItemsInner(
@@ -5526,7 +5521,7 @@ function parseBlockItemsInnerGo(p: Parser, items: List<Expr>): ItemsR {
           let parsed = parseBlockLetNamed(
             p: bump(p: p2),
             name: name,
-            linear: false,
+            linear: Unrestricted,
             letSpan: t.span,
           )
           produce parseBlockItemsInner(
@@ -5560,7 +5555,7 @@ function parseBlockItemsInnerGo(p: Parser, items: List<Expr>): ItemsR {
             _ => {
               // Bind a temp then project fields: let $r = e; let a = $r.a; …
               let tmp = "$rec"
-              let bindTmp = ELet(name: tmp, linear: false, ty: None, value: er.expr, span: t.span)
+              let bindTmp = ELet(name: tmp, linear: Unrestricted, ty: None, value: er.expr, span: t.span)
               let withFields = desugarRecordPattern(
                 names: fr.names,
                 tmp: tmp,
@@ -6563,8 +6558,8 @@ function parsePrimary(p: Parser): ExprR {
       head: head,
       interpolations: [],
     ),
-    TkKwTrue => ExprR(p: bump(p: p), expr: EBool(value: true, span: t.span)),
-    TkKwFalse => ExprR(p: bump(p: p), expr: EBool(value: false, span: t.span)),
+    TkKwTrue => ExprR(p: bump(p: p), expr: EBool(value: LitTrue, span: t.span)),
+    TkKwFalse => ExprR(p: bump(p: p), expr: EBool(value: LitFalse, span: t.span)),
     TkKwVoid => ExprR(p: bump(p: p), expr: EVar(name: "void", span: t.span)),
     TkLower(name) => {
       // Host E0020: unparenthesized lambda `x => …` is malformed.
@@ -7862,10 +7857,10 @@ function patternsSame(left: Pattern, right: Pattern): Pred {
       _ => No,
     },
     PLitBool(value: a) => match right {
-      PLitBool(value: b) => if (a) {
-        produce if (b) { produce Yes } else { produce No }
+      PLitBool(value: b) => if (a == LitTrue) {
+        produce if (b == LitTrue) { produce Yes } else { produce No }
       } else {
-        produce if (b) { produce No } else { produce Yes }
+        produce if (b == LitTrue) { produce No } else { produce Yes }
       },
       _ => No,
     },
@@ -7953,7 +7948,7 @@ type BlockLetR = BlockLetR(p: Parser, expr: Expr)
 function parseBlockLetNamed(
   p: Parser,
   name: String,
-  linear: Bool,
+  linear: Linearity,
   letSpan: Span,
 ): BlockLetR {
   let p4 = skipNl(p: p)
@@ -8043,7 +8038,7 @@ function parsePatternPrimary(p: Parser): PatR {
             pat: PWild,
           )
         } else {
-          produce PatR(p: bump(p: p1), pat: PBind(name: name, linear: true))
+          produce PatR(p: bump(p: p1), pat: PBind(name: name, linear: Linear))
         },
         _ => PatR(
           p: report(
@@ -8059,7 +8054,7 @@ function parsePatternPrimary(p: Parser): PatR {
     TkLower(name) => if (name == "_") {
       produce PatR(p: bump(p: p0), pat: PWild)
     } else {
-      produce PatR(p: bump(p: p0), pat: PBind(name: name, linear: false))
+      produce PatR(p: bump(p: p0), pat: PBind(name: name, linear: Unrestricted))
     },
     TkUpper(name) => {
       let p1 = bump(p: p0)
@@ -8111,8 +8106,8 @@ function parsePatternPrimary(p: Parser): PatR {
       pat: PWild,
     ),
     TkStr(v) => PatR(p: bump(p: p0), pat: PLitStr(value: v)),
-    TkKwTrue => PatR(p: bump(p: p0), pat: PLitBool(value: true)),
-    TkKwFalse => PatR(p: bump(p: p0), pat: PLitBool(value: false)),
+    TkKwTrue => PatR(p: bump(p: p0), pat: PLitBool(value: LitTrue)),
+    TkKwFalse => PatR(p: bump(p: p0), pat: PLitBool(value: LitFalse)),
     TkKwVoid => PatR(p: bump(p: p0), pat: PLitVoid),
     TkLBracket => parseListPat(p: bump(p: p0), items: [], rest: None),
     _ => {
@@ -8166,11 +8161,11 @@ function parsePatArgs(p: Parser, args: List<LabeledValue<Pattern>>): PatArgsR {
         },
         TkComma => parsePatArgs(
           p: bump(p: p2),
-          args: list.append(item: LabeledValue(label: None, value: PBind(name: lab, linear: false)), onto: args),
+          args: list.append(item: LabeledValue(label: None, value: PBind(name: lab, linear: Unrestricted)), onto: args),
         ),
         TkRParen => PatArgsR(
           p: bump(p: p2),
-          args: list.append(item: LabeledValue(label: None, value: PBind(name: lab, linear: false)), onto: args),
+          args: list.append(item: LabeledValue(label: None, value: PBind(name: lab, linear: Unrestricted)), onto: args),
         ),
         _ => {
           let pr = parsePattern(p: p0)

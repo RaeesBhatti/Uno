@@ -377,22 +377,30 @@ function parseExponent(
     at: digitsAt,
     end: end,
     value: 0,
-    negative: negative,
-    started: false,
+    sign: negative ? NegativeExponent : PositiveExponent,
+    digits: NoDigits,
   )
 }
+
+type ExponentSign =
+  | NegativeExponent
+  | PositiveExponent
+
+type ExponentDigits =
+  | DigitsSeen
+  | NoDigits
 
 function parseExponentDigits(
   source: MutableChars,
   at: Int,
   end: Int,
   value: Int,
-  negative: Bool,
-  started: Bool,
+  sign: ExponentSign,
+  digits: ExponentDigits,
 ): Option<Int> {
   if (at == end) {
-    return if (started) {
-      produce Some(if (negative) {
+    return if (digits == DigitsSeen) {
+      produce Some(if (sign == NegativeExponent) {
         produce exactSubtract(left: 0, right: value)
       } else {
         produce value
@@ -413,8 +421,8 @@ function parseExponentDigits(
       left: exactMultiply(left: value, right: 10),
       right: exactSubtract(left: byte, right: 48),
     ),
-    negative: negative,
-    started: true,
+    sign: sign,
+    digits: DigitsSeen,
   )
 }
 

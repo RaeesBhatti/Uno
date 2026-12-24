@@ -790,12 +790,17 @@ function withLastError(symbols: Symbols, detail: String): String {
   return text
 }
 
+/// Whether OpenSSL reported that a call wrote its output.
+type OutputCall =
+  | OutputWritten
+  | OutputFailed
+
 /// The bytes one OpenSSL call wrote, or its erased buffer and an error.
 /// `succeeded` and the reported length must both hold.
 function finishOutput(
   symbols: Symbols,
   buffer: =Buffer,
-  succeeded: Bool,
+  succeeded: OutputCall,
   written: Int,
   minimum: Int,
   operation: String,
@@ -803,7 +808,7 @@ function finishOutput(
 ): Result<Bytes, CryptoAsymError> {
   let Buffer(=storage, =reservation, capacity) = buffer
   let =whole = Buffer(storage: storage, reservation: reservation, capacity: capacity)
-  if (succeeded && written >= minimum && written <= capacity) {
+  if (succeeded == OutputWritten && written >= minimum && written <= capacity) {
     return Ok(freeze(buffer: whole, initialized: written))
   }
   discard(symbols: symbols, buffer: whole)
@@ -1055,7 +1060,7 @@ function signAndFree(
       produce finishOutput(
         symbols: symbols,
         buffer: Buffer(storage: storage, reservation: reservation, capacity: allocated),
-        succeeded: succeeded,
+        succeeded: succeeded ? OutputWritten : OutputFailed,
         written: written,
         minimum: minimum,
         operation: operation,
@@ -1424,7 +1429,7 @@ export function ed25519PublicKey(seed32: Bytes): Result<Bytes, CryptoAsymError> 
       produce finishOutput(
         symbols: symbols,
         buffer: Buffer(storage: storage, reservation: reservation, capacity: capacity),
-        succeeded: status.value == 1,
+        succeeded: status.value == 1 ? OutputWritten : OutputFailed,
         written: written,
         minimum: capacity,
         operation: operation,
@@ -1518,7 +1523,7 @@ export function p256PublicKey(secret32: Bytes): Result<Bytes, CryptoAsymError> {
       produce finishOutput(
         symbols: symbols,
         buffer: Buffer(storage: storage, reservation: reservation, capacity: capacity),
-        succeeded: status.value == 1,
+        succeeded: status.value == 1 ? OutputWritten : OutputFailed,
         written: written,
         minimum: capacity,
         operation: operation,
@@ -1644,7 +1649,7 @@ function deriveAndFree(
       produce finishOutput(
         symbols: symbols,
         buffer: Buffer(storage: storage, reservation: reservation, capacity: capacity),
-        succeeded: succeeded,
+        succeeded: succeeded ? OutputWritten : OutputFailed,
         written: written,
         minimum: capacity,
         operation: operation,
@@ -1774,7 +1779,7 @@ export function aes128GcmSeal(
       produce finishOutput(
         symbols: symbols,
         buffer: Buffer(storage: storage, reservation: reservation, capacity: capacity),
-        succeeded: succeeded,
+        succeeded: succeeded ? OutputWritten : OutputFailed,
         written: capacity,
         minimum: capacity,
         operation: operation,
@@ -1884,7 +1889,7 @@ export function aes128GcmOpen(
         produce finishOutput(
           symbols: symbols,
           buffer: output,
-          succeeded: authenticated,
+          succeeded: authenticated ? OutputWritten : OutputFailed,
           written: plaintextLength,
           minimum: plaintextLength,
           operation: operation,
@@ -2128,7 +2133,7 @@ export function scryptDerive(
       produce finishOutput(
         symbols: symbols,
         buffer: Buffer(storage: storage, reservation: reservation, capacity: capacity),
-        succeeded: status.value == 1,
+        succeeded: status.value == 1 ? OutputWritten : OutputFailed,
         written: capacity,
         minimum: capacity,
         operation: operation,

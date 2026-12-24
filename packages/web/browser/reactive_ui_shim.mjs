@@ -6,8 +6,10 @@ import {
   ctorName,
   eq,
   isConstructor,
+  isCtor,
   isErr,
   isSome,
+  nullaryCtor,
   shapeCtor,
   structuralKey,
 } from "#uno-runtime";
@@ -24,6 +26,12 @@ import {
 } from "./reactive_shim.mjs";
 
 const HOST_HANDLE = Symbol.for("uno.host.handle");
+const Held = nullaryCtor("Held");
+const Released = nullaryCtor("Released");
+
+function keyState(held) {
+  return held ? Held : Released;
+}
 
 const pendingDomWrites = new Set();
 let flushScheduled = false;
@@ -205,7 +213,9 @@ export function attrSignal(name, of, render) {
 
 export function boolPropertySignal(name, of) {
   const binding = new BindingHandle(of, (value) => {
-    if (typeof value !== "boolean") throw new TypeError("ui.signalBoolProperty requires Signal<Bool>");
+    if (!isCtor(value, "PropertyOn") && !isCtor(value, "PropertyOff")) {
+      throw new TypeError("ui.signalBoolProperty requires Signal<PropertyState>");
+    }
     return value;
   }, false);
   return shapeCtor("BoundBoolProperty", { name, current: binding.current, binding });
@@ -244,7 +254,7 @@ function applyBoundAttr(element, prop) {
 
 function applyBoundBoolProperty(element, prop) {
   const write = () => {
-    const value = prop.binding.current;
+    const value = isCtor(prop.binding.current, "PropertyOn");
     if (prop.name in element && element[prop.name] !== value) element[prop.name] = value;
     if (element.hasAttribute(prop.name) !== value) element.toggleAttribute(prop.name, value);
   };
@@ -602,7 +612,7 @@ function moveBefore(mounted, parent, before) {
 
 function installEvents(root, store, step) {
   function dispatch(kind, action, payload, value, control, alt, shift, meta) {
-    const result = step(snapshotStore(store), kind, action, payload, value, control, alt, shift, meta);
+    const result = step(snapshotStore(store), kind, action, payload, value, keyState(control), keyState(alt), keyState(shift), keyState(meta));
     if (isSome(result)) replaceStore(store, result.value);
   }
 
@@ -613,7 +623,7 @@ function installManagedEvents(root, handle) {
   function dispatch(kind, action, payload, value, control, alt, shift, meta) {
     let task;
     try {
-      task = handle(kind, action, payload, value, control, alt, shift, meta);
+      task = handle(kind, action, payload, value, keyState(control), keyState(alt), keyState(shift), keyState(meta));
     } catch (error) {
       console.error("[uno:ui] managed event handler threw", error);
       throw error;
@@ -688,15 +698,15 @@ function installDomEvents(root, dispatch) {
   });
 }
 
-export function startFineGrained(selector, store, vnode, step, allowResume) {
+export function startFineGrained(selector, store, vnode, step, mount) {
   if (typeof document === "undefined") throw new Error("ui.startFineGrained requires a browser document");
   const root = document.querySelector(selector);
   if (!root) throw new Error("ui.startFineGrained: no element matches " + JSON.stringify(selector));
-  mountFineRoot(root, vnode, allowResume);
+  mountFineRoot(root, vnode, mount);
   installEvents(root, store, step);
 }
 
-export function startManagedFineGrained(selector, store, vnode, handle, allowResume) {
+export function startManagedFineGrained(selector, store, vnode, handle, mount) {
   if (typeof document === "undefined") {
     throw new Error("ui.startManagedFineGrained requires a browser document");
   }
@@ -704,13 +714,13 @@ export function startManagedFineGrained(selector, store, vnode, handle, allowRes
   if (!root) {
     throw new Error("ui.startManagedFineGrained: no element matches " + JSON.stringify(selector));
   }
-  mountFineRoot(root, vnode, allowResume);
+  mountFineRoot(root, vnode, mount);
   installManagedEvents(root, handle);
 }
 
-function mountFineRoot(root, vnode, allowResume) {
+function mountFineRoot(root, vnode, mount) {
   const canResume =
-    allowResume &&
+    isCtor(mount, "ResumeExisting") &&
     root.getAttribute("data-uno-ssr") === "1" &&
     root.childNodes.length > 0;
   if (canResume) {

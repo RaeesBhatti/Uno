@@ -207,8 +207,12 @@ function feedHmac(mac: =HmacSha256, data: Bytes, at: Int, step: Int, mode: Int):
   )
 }
 
-function check(label: String, passed: Bool): Int {
-  if (passed) {
+type Verdict =
+  | Holds
+  | Broken
+
+function check(label: String, passed: Verdict): Int {
+  if (passed == Holds) {
     return 0
   }
   io.print(message: "FAIL " + label)
@@ -217,8 +221,8 @@ function check(label: String, passed: Bool): Int {
 
 function checkHex(label: String, actual: Result<Bytes, CryptoError>, expected: String): Int {
   return match actual {
-    Ok(value) => check(label: label, passed: crypto.encodeHex(of: value) == expected),
-    Err(error) => check(label: label + ": " + error.message, passed: false),
+    Ok(value) => check(label: label, passed: crypto.encodeHex(of: value) == expected ? Holds : Broken),
+    Err(error) => check(label: label + ": " + error.message, passed: Broken),
   }
 }
 
@@ -414,18 +418,18 @@ function fingerprint(of: Bytes): String {
 
 function opens(label: String, result: Result<Bytes, CryptoError>, expected: Bytes): Int {
   return match result {
-    Ok(value) => check(label: label, passed: fingerprint(of: value) == fingerprint(of: expected)),
-    Err(error) => check(label: label + ": " + error.message, passed: false),
+    Ok(value) => check(label: label, passed: fingerprint(of: value) == fingerprint(of: expected) ? Holds : Broken),
+    Err(error) => check(label: label + ": " + error.message, passed: Broken),
   }
 }
 
 // Authentication failures must surface as the opener's CryptoError.
 function rejects(label: String, result: Result<Bytes, CryptoError>): Int {
   return match result {
-    Ok(_) => check(label: label + " accepted", passed: false),
+    Ok(_) => check(label: label + " accepted", passed: Broken),
     Err(error) => check(
       label: label + ": " + error.message,
-      passed: string.contains(of: error.message, substring: "crypto.aes256GcmOpen"),
+      passed: string.contains(of: error.message, substring: "crypto.aes256GcmOpen") ? Holds : Broken,
     ),
   }
 }
@@ -444,22 +448,22 @@ type GcmCase = GcmCase(name: String, plaintext: Bytes, associatedData: Bytes)
 function gcmCase(key: Aes256GcmKey, nonce: GcmNonce, gcm: GcmCase, mode: Int): Int {
   let label = "gcm " + gcm.name + " " + modeName(mode: mode)
   return match streamSeal(key: key, nonce: nonce, plaintext: gcm.plaintext, associatedData: gcm.associatedData, mode: mode) {
-    Err(error) => check(label: label + " seal: " + error.message, passed: false),
+    Err(error) => check(label: label + " seal: " + error.message, passed: Broken),
     Ok(sealing) => {
       let sealed = bytes.concat(left: sealing.ciphertext, right: sealing.tag)
-      let tag = check(label: label + " node tag", passed: crypto.encodeHex(of: sealing.tag) == oracle(name: "gcm." + gcm.name + ".tag"))
+      let tag = check(label: label + " node tag", passed: crypto.encodeHex(of: sealing.tag) == oracle(name: "gcm." + gcm.name + ".tag") ? Holds : Broken)
       let node = checkHex(label: label + " node sealed", actual: crypto.sha256Sync(of: sealed), expected: oracle(name: "gcm." + gcm.name + ".sealed256"))
       let oneShotSeal = check(label: label + " one-shot seal", passed: match crypto.aes256GcmSealSync(
         key: key, nonce: nonce, plaintext: gcm.plaintext, associatedData: gcm.associatedData,
       ) {
-        Ok(value) => fingerprint(of: crypto.sealedBytes(sealed: value)) == fingerprint(of: sealed),
-        Err(_) => false,
+        Ok(value) => fingerprint(of: crypto.sealedBytes(sealed: value)) == fingerprint(of: sealed) ? Holds : Broken,
+        Err(_) => Broken,
       })
       let oneShotOpen = check(label: label + " one-shot open", passed: match crypto.aes256GcmSealed(value: sealed) {
-        Err(_) => false,
+        Err(_) => Broken,
         Ok(wire) => match crypto.aes256GcmOpenSync(key: key, nonce: nonce, sealed: wire, associatedData: gcm.associatedData) {
-          Ok(value) => fingerprint(of: value) == fingerprint(of: gcm.plaintext),
-          Err(_) => false,
+          Ok(value) => fingerprint(of: value) == fingerprint(of: gcm.plaintext) ? Holds : Broken,
+          Err(_) => Broken,
         },
       })
       let opened = opens(
@@ -574,8 +578,8 @@ function aborts(key: Aes256GcmKey, nonce: GcmNonce, oversized: Bytes): Int {
     },
   }
   return add(
-    left: add(left: check(label: "seal abort", passed: sealAbort == 0), right: check(label: "open abort", passed: openAbort == 0)),
-    right: add(left: check(label: "immediate open abort", passed: immediate == 0), right: check(label: "oversized chunk", passed: oversizedChunk == 0)),
+    left: add(left: check(label: "seal abort", passed: sealAbort == 0 ? Holds : Broken), right: check(label: "open abort", passed: openAbort == 0 ? Holds : Broken)),
+    right: add(left: check(label: "immediate open abort", passed: immediate == 0 ? Holds : Broken), right: check(label: "oversized chunk", passed: oversizedChunk == 0 ? Holds : Broken)),
   )
 }
 

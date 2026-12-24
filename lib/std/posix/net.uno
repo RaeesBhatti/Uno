@@ -70,6 +70,12 @@ import {
   KernelListenerEvent,
   KernelPendingEvent,
   KernelConnectionEvent,
+  type FlagPresence,
+  FlagPresent,
+  FlagAbsent,
+  type KernelChannelWatch,
+  KernelWatchActive,
+  KernelWatchPaused,
   KernelReadEvent,
   KernelWriteEvent,
 } from "posix:internal/reactor_kernel"
@@ -130,17 +136,27 @@ export type Watch =
   | Writable
   | ReadableAndWritable
 
+/// Whether an operation on a connection would make progress now.
+export type Readiness =
+  | IsReady
+  | NotReady
+
+/// Whether the host reported a hangup or error on the descriptor.
+export type ClosedState =
+  | HungUp
+  | StillOpen
+
 export type Event =
   | ListenerReady(listener: Listener)
   | PendingConnectionReady(connection: PendingConnection)
   | ConnectionReady(
       connection: Connection,
-      readable: Bool,
-      writable: Bool,
-      closed: Bool,
+      readable: Readiness,
+      writable: Readiness,
+      closed: ClosedState,
     )
-  | ReadChannelReady(channel: ReadChannel, closed: Bool)
-  | WriteChannelReady(channel: WriteChannel, closed: Bool)
+  | ReadChannelReady(channel: ReadChannel, closed: ClosedState)
+  | WriteChannelReady(channel: WriteChannel, closed: ClosedState)
 
 export type =AdoptReadStep =
   | ReadChannelAdopted(reactor: =Reactor, channel: ReadChannel)
@@ -371,6 +387,27 @@ export function finishConnect(
   }
 }
 
+function readiness(flag: FlagPresence): Readiness {
+  return match flag {
+    FlagPresent => IsReady,
+    FlagAbsent => NotReady,
+  }
+}
+
+function closedState(flag: FlagPresence): ClosedState {
+  return match flag {
+    FlagPresent => HungUp,
+    FlagAbsent => StillOpen,
+  }
+}
+
+function kernelWatch(watch: ChannelWatch): KernelChannelWatch {
+  return match watch {
+    WatchActive => KernelWatchActive,
+    WatchPaused => KernelWatchPaused,
+  }
+}
+
 export function wait(reactor: =Reactor, timeout: WaitTimeout): =WaitStep {
   let Reactor(=owned) = reactor
   let WaitTimeout(milliseconds) = timeout
@@ -395,17 +432,17 @@ function publicEvent(event: KernelEvent): Event {
     ),
     KernelConnectionEvent(connection, readable, writable, closed) => ConnectionReady(
       connection: Connection(kernel: connection),
-      readable: readable,
-      writable: writable,
-      closed: closed,
+      readable: readiness(flag: readable),
+      writable: readiness(flag: writable),
+      closed: closedState(flag: closed),
     ),
     KernelReadEvent(channel, closed) => ReadChannelReady(
       channel: ReadChannel(kernel: channel),
-      closed: closed,
+      closed: closedState(flag: closed),
     ),
     KernelWriteEvent(channel, closed) => WriteChannelReady(
       channel: WriteChannel(kernel: channel),
-      closed: closed,
+      closed: closedState(flag: closed),
     ),
   }
 }
@@ -742,29 +779,34 @@ export function watch(
   )
 }
 
+/// Whether an adopted channel's readiness is reported.
+export type ChannelWatch =
+  | WatchActive
+  | WatchPaused
+
 export function watchReadChannel(
   reactor: =Reactor,
   channel: ReadChannel,
-  active: Bool,
+  watch: ChannelWatch,
 ): =WatchStep {
   let Reactor(=owned) = reactor
   let ReadChannel(found) = channel
   return watchResult(
     operation: "net.watchReadChannel",
-    result: kernel.watchRead(reactor: owned, channel: found, active: active),
+    result: kernel.watchRead(reactor: owned, channel: found, active: kernelWatch(watch: watch)),
   )
 }
 
 export function watchWriteChannel(
   reactor: =Reactor,
   channel: WriteChannel,
-  active: Bool,
+  watch: ChannelWatch,
 ): =WatchStep {
   let Reactor(=owned) = reactor
   let WriteChannel(found) = channel
   return watchResult(
     operation: "net.watchWriteChannel",
-    result: kernel.watchWrite(reactor: owned, channel: found, active: active),
+    result: kernel.watchWrite(reactor: owned, channel: found, active: kernelWatch(watch: watch)),
   )
 }
 

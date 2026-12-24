@@ -1499,29 +1499,60 @@ different actions, or `Option`/`Result` with a used payload. Presence checks
 return `Option` and use R-TOBOOL in boolean contexts: `if (specialScheme(s))`,
 `if (pathSepChar(c, scheme: …))`, `if (isOpen(tok))`.
 
-Internal parser **fields** may still use `Bool` state bits.
+Parser state fields name their states too (`InsideBrackets | OutsideBrackets`);
+R-NO-PROP covers stored fields as well as results.
 
-## R-NO-PROP — Functions must not return pure propositions (2026-07-22)
+## R-NO-PROP — `Bool` does not cross a function or data boundary (2026-07-22, extended 2026-12-24)
 
-**Law:** A function’s result type must not be pure **`Bool`**.
+**Law:** A function’s result type must not be pure **`Bool`**, and no parameter
+or stored field may have a type that contains `Bool`.
+
+Why: `true` answers the condition that computed it and nothing else. At a call
+(`open(path, true)`) or in a stored value (`closed: false`) the reader must look
+up which outcome it stands for, two flags can be swapped without a type error,
+and a third outcome has no place to go. A named constructor fixes all three.
 
 1. Result type must not be `Bool` after expansion (including abstract types whose
    equation is `Bool`).
 2. **Domain ADTs are allowed as results**, including two-nullary sums
    (`Yes|No`, `Close|KeepAlive`, `IncludeFragment|ExcludeFragment`, …). Prefer
    named constructors over `Bool` when the arms drive different domain actions.
-3. **Bool remains** for `if` conditions (via R-TOBOOL on non-Bool operands),
-   relational/logical operators, match on Bool, `Schema<Bool>`, and record
-   **fields**.
-4. **Lambdas are functions:** a lambda typed as `(…) -> Bool` is E0410. HOFs
-   must not demand `(T) -> Bool`. Domain-ADT returns from lambdas are fine.
+3. **Parameters and fields** must not have a type containing `Bool`: not `Bool`,
+   not `Option<Bool>`, `List<Bool>`, `Result<Bool, E>` or any other type
+   argument, and not a function type that takes or returns `Bool`. This covers
+   functions (also `async`), lambdas (also when the parameter type is inferred),
+   constructor payloads and shape fields.
+4. **Bool remains** for `if` / `?:` / guard conditions (via R-TOBOOL on non-Bool
+   operands), relational and logical operators, match on Bool, and `let`
+   bindings of a condition. A generic function may still be called with a Bool.
+   HOFs take domain ADTs (`Keep | Drop`) instead of `(T) => Bool`.
 5. **Empty success** is a **domain nullary ADT** (or opaque non-Bool brand),
    not abstract Bool and **not** ambient `Done`: `Logged`, `Written`,
    `Handled`, `OutOfRange`, module-local tokens like `Cancelled`.
-6. **Exception:** home `toBool` / `eq` / order ops / `has` may return `Bool`
-   (R-TOBOOL / R-OP-OVERLOAD).
+6. **Result exception:** home `toBool` / `eq` / order ops / `has` / `contains`
+   may return `Bool` (R-TOBOOL / R-OP-OVERLOAD).
+7. **Parameter and field exceptions** are a closed list, keyed by the module's
+   place in the standard library, so a user module cannot claim one:
+   - `uno:bool`: the parameters of `toString`, `toBool` and `eq`;
+   - `uno:json_value`: the payload of `JsonBool`;
+   - `uno:schema`: the parameters of `encodeBool` and `writeBool`, which
+     implement `schema.bool`;
+   - types that C chooses: extern signatures, a function that an extern block
+     names as a callback's implementation, and an unexported shape that receives
+     a `pod` output.
 
-Error: **E0410** — `function must not return a pure proposition` (`Bool` only).
+JSON flags decode straight into the domain:
+`schema.flag(whenTrue: EmailVerified, whenFalse: EmailUnverified)`. `flag`
+compares its type parameter, so like `list.find` it admits only comparable types
+(E0810).
+
+Code that runs on a foreign thread cannot use an ADT, because a constructor is
+managed memory. It names its modes as host scalars instead, for example
+`type "int" as HeaderMode(value: Int)`.
+
+Error: **E0410** — `function must not return a pure proposition`,
+``function parameter `x` must not have type `Bool` `` (or `lambda parameter`), and
+``type field `x` must not have type `Bool` ``.
 
 Presence without pure-Bool APIs:
 

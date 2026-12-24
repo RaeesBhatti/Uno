@@ -22,7 +22,7 @@ export type SelectedOption = SelectedOption(name: String, value: String)
 export type Variant = Variant(
   id: String,
   title: String,
-  availableForSale: Bool,
+  availableForSale: Availability,
   selectedOptions: List<SelectedOption>,
   price: Money,
 )
@@ -76,7 +76,7 @@ export function availability(of: Product): Availability {
   return list.fold(
     over: variantList(of: of),
     from: Unavailable,
-    with: (found: Availability, variant: Variant) => variant.availableForSale ? Available : found,
+    with: (found: Availability, variant: Variant) => variant.availableForSale == Available ? Available : found,
   )
 }
 
@@ -139,7 +139,7 @@ export function selectorVisibility(of: Product): SelectorVisibility {
 /// variant's options keyed by lowercased option name, and each option's
 /// URL parameter with its values.
 export type Selector = Selector(private combinations: List<Combination>, private parameters: List<Parameter>)
-type Combination = Combination(availableForSale: Bool, pairs: List<Pair>)
+type Combination = Combination(availableForSale: Availability, pairs: List<Pair>)
 type Parameter = Parameter(name: String, values: List<String>)
 
 export function selector(of: Product): Selector {
@@ -159,7 +159,7 @@ export function selector(of: Product): Selector {
 export function valueAvailability(selector: Selector, params: List<Pair>, parameter: String, value: String): Availability {
   let candidate = urlencoded.set(pairs: params, name: parameter, value: value)
   let relevant = list.filter(over: uniqueByName(pairs: candidate), where: (pair: Pair) => isOptionPair(parameters: selector.parameters, pair: pair))
-  return match list.filter(over: selector.combinations, where: (combination: Combination) => combination.availableForSale ? matchesAll(pairs: combination.pairs, wanted: relevant) : Drop) {
+  return match list.filter(over: selector.combinations, where: (combination: Combination) => combination.availableForSale == Available ? matchesAll(pairs: combination.pairs, wanted: relevant) : Drop) {
     [] => Unavailable,
     [_, ..._] => Available,
   }
@@ -241,7 +241,7 @@ export let selectedOptionSchema: Schema<SelectedOption> = schema.shape({
 export let variantSchema: Schema<Variant> = schema.shape({
   id: schema.required(values: schema.string),
   title: schema.required(values: schema.string),
-  availableForSale: schema.required(values: schema.bool),
+  availableForSale: schema.required(values: schema.flag(whenTrue: Available, whenFalse: Unavailable)),
   selectedOptions: schema.required(values: schema.list(of: selectedOptionSchema)),
   price: schema.required(values: money.moneySchema),
 })

@@ -50,6 +50,10 @@ extern "rt:compiler/module_check" {
   ): Result<List<Tree>, Int>
 }
 
+type Switch =
+  | On
+  | Off
+
 function plus(left: Int, right: Int): Int {
   return match left + right {
     Ok(sum) => sum,
@@ -337,28 +341,28 @@ function pairOf(value: String): Swapped {
   return Swapped(first: value, second: value)
 }
 
-function failing(value: Swapped, fails: Bool): Result<Swapped, Rejected> {
+function failing(value: Swapped, fails: Switch): Result<Swapped, Rejected> {
   let Swapped(first, second) = value
   let checked = try fallible(value: first, fails: fails)
   return Ok(Swapped(first: checked, second: second))
 }
 
-function fallible(value: String, fails: Bool): Result<String, Rejected> {
-  return fails ? Err(Rejected(reason: "failed " + value)) : Ok(value)
+function fallible(value: String, fails: Switch): Result<String, Rejected> {
+  return fails == On ? Err(Rejected(reason: "failed " + value)) : Ok(value)
 }
 
 /// `value` dies on one branch, survives the other, and is read after both.
-function branches(value: String, other: String, flag: Bool): String {
-  let picked = if (flag) {
+function branches(value: String, other: String, flag: Switch): String {
+  let picked = if (flag == On) {
     produce value + other
   } else {
     produce other
   }
   let again = match flag {
-    true => other,
-    false => value + picked,
+    On => other,
+    Off => value + picked,
   }
-  return picked + again + (flag && string.length(of: value) > 0 ? value : "")
+  return picked + again + (flag == On && string.length(of: value) > 0 ? value : "")
 }
 
 function repeated(value: String): String {
@@ -384,10 +388,10 @@ function control(): Int {
     actual: inspect(earlyReturn(value: shared, mode: 1)) + inspect(earlyReturn(value: shared, mode: 2)) + inspect(shared),
     wanted: inspect(Swapped(first: "b-8", second: "a-7")) + inspect(Swapped(first: "a-7", second: "b-8a-7")) + inspect(pair(a: 7, b: 8)),
   )
-  check(name: "try succeeds", actual: inspect(failing(value: pair(a: 1, b: 2), fails: false)), wanted: inspect(Ok(pair(a: 1, b: 2))))
-  check(name: "try fails", actual: inspect(failing(value: pair(a: 1, b: 2), fails: true)), wanted: "Err(Rejected(reason: \"failed a-1\"))")
-  check(name: "branch taken", actual: branches(value: text(stem: "v", n: 1), other: text(stem: "o", n: 1), flag: true), wanted: "v-1o-1o-1v-1")
-  check(name: "branch skipped", actual: branches(value: text(stem: "v", n: 1), other: text(stem: "o", n: 1), flag: false), wanted: "o-1v-1o-1")
+  check(name: "try succeeds", actual: inspect(failing(value: pair(a: 1, b: 2), fails: Off)), wanted: inspect(Ok(pair(a: 1, b: 2))))
+  check(name: "try fails", actual: inspect(failing(value: pair(a: 1, b: 2), fails: On)), wanted: "Err(Rejected(reason: \"failed a-1\"))")
+  check(name: "branch taken", actual: branches(value: text(stem: "v", n: 1), other: text(stem: "o", n: 1), flag: On), wanted: "v-1o-1o-1v-1")
+  check(name: "branch skipped", actual: branches(value: text(stem: "v", n: 1), other: text(stem: "o", n: 1), flag: Off), wanted: "o-1v-1o-1")
   check(name: "repeated reads", actual: repeated(value: text(stem: "r", n: 1)), wanted: repeated(value: "r-1"))
   check(name: "coalesce", actual: shortCircuit(value: text(stem: "v", n: 1), fallback: None), wanted: "v-1")
   return expect(name: "coalesce some", actual: shortCircuit(value: text(stem: "v", n: 1), fallback: Some(text(stem: "f", n: 1))), wanted: "f-1v-1")
@@ -434,8 +438,8 @@ function hostBorrow(): Int {
 
 /// `label` and `minus` name locals only inside the first block. The lambda's own
 /// `label` and its call to the function `minus` must not capture them.
-function endedScopes(flag: Bool): String {
-  let first = if (flag) {
+function endedScopes(flag: Switch): String {
+  let first = if (flag == On) {
     let label = text(stem: "outer", n: 1)
     let minus = label + "!"
     produce label + minus
@@ -454,7 +458,7 @@ function endedScopes(flag: Bool): String {
 }
 
 function captures(): Int {
-  return expect(name: "ended scopes", actual: endedScopes(flag: true), wanted: "inner-0outer-1outer-1!outer-1outer-1!")
+  return expect(name: "ended scopes", actual: endedScopes(flag: On), wanted: "inner-0outer-1outer-1!outer-1outer-1!")
 }
 
 // ---- linear wrappers

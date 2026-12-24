@@ -1,11 +1,15 @@
 type Fail =
   | Failed
 
-function pick(flag: Bool): Result<Int, Fail> {
-  let value = flag ? Ok(1) : Err("text")
+type Switch =
+  | On
+  | Off
+
+function pick(flag: Switch): Result<Int, Fail> {
+  let value = flag == On ? Ok(1) : Err("text")
   return value
 }
 
 export function main(): Int {
-  return match pick(flag: true) | Ok(n) => n | Err(_) => 0
+  return match pick(flag: On) | Ok(n) => n | Err(_) => 0
 }

@@ -5,6 +5,7 @@ import "file:../../src/ast.uno" as ast
 import {
   type Expr,
   type Module,
+  Unrestricted,
   DFunction,
   Param,
   TERecord,
@@ -113,7 +114,7 @@ export function main(): Int {
   if (!match matched {
     EMatch(scrut: EVar(name: "value", span: _), arms: [
       MatchArm(
-        pattern: PAlias(pattern: PCtor(name: "Some", args: [LabeledValue(label: None, value: PBind(name: "n", linear: false))]), name: "whole"),
+        pattern: PAlias(pattern: PCtor(name: "Some", args: [LabeledValue(label: None, value: PBind(name: "n", linear: Unrestricted))]), name: "whole"),
         guard: Some(EBinary(op: OpGt, left: EVar(name: "n", span: _), right: EInt(value: 0, span: _), span: _)),
         body: EVar(name: "n", span: _),
       ),
@@ -127,8 +128,8 @@ export function main(): Int {
   let labeled = expression(source: "let x = match value { Pair(right: b, left: a) => a, Other => 0 }")
   if (!match labeled {
     EMatch(scrut: _, arms: [MatchArm(pattern: PCtor(name: "Pair", args: [
-      LabeledValue(label: Some("right"), value: PBind(name: "b", linear: false)),
-      LabeledValue(label: Some("left"), value: PBind(name: "a", linear: false)),
+      LabeledValue(label: Some("right"), value: PBind(name: "b", linear: Unrestricted)),
+      LabeledValue(label: Some("left"), value: PBind(name: "a", linear: Unrestricted)),
     ]), guard: None, body: _), _], span: _) => true,
     _ => false,
   }) {
@@ -138,8 +139,8 @@ export function main(): Int {
   let typed = parsedModule(source: "function f(value: { first: Int, second: String }): Int { return 0 }")
   if (!match typed.decls {
     [DFunction(name: "f", generics: _, params: [Param(name: "value", ty: TERecord(fields: [
-      NamedValue(name: "first", value: TENamed(name: "Int", args: [], linear: false)),
-      NamedValue(name: "second", value: TENamed(name: "String", args: [], linear: false)),
+      NamedValue(name: "first", value: TENamed(name: "Int", args: [], linear: Unrestricted)),
+      NamedValue(name: "second", value: TENamed(name: "String", args: [], linear: Unrestricted)),
     ]), span: _)], ret: _, body: _, exported: _, isAsync: _, span: _)] => true,
     _ => false,
   }) {
@@ -147,8 +148,8 @@ export function main(): Int {
   }
 
   let signature = NamedValue(name: "Pair", value: [
-    LabeledValue(label: Some("left"), value: TENamed(name: "Int", args: [], linear: false)),
-    LabeledValue(label: Some("right"), value: TENamed(name: "Int", args: [], linear: false)),
+    LabeledValue(label: Some("left"), value: TENamed(name: "Int", args: [], linear: Unrestricted)),
+    LabeledValue(label: Some("right"), value: TENamed(name: "Int", args: [], linear: Unrestricted)),
   ])
   let sparse = ast.resolveConstructorPattern(
     constructor: signature,
@@ -169,7 +170,7 @@ export function main(): Int {
     Ok(PResolvedCtor(resolved)) => ast.mapResolvedConstructorFields(
       resolved: resolved,
       transform: (field: ConstructorPatternField) => if (field.index == 1) {
-        produce PBind(name: "rewritten", linear: false)
+        produce PBind(name: "rewritten", linear: Unrestricted)
       } else {
         produce panic("resolved field rewrite changed its source index")
       },
@@ -182,7 +183,7 @@ export function main(): Int {
       let fields = ast.resolvedConstructorFields(resolved: resolved)
       produce layout.name == "Pair" && layout.value == [Some("left"), Some("right")]
         && match fields {
-          [ConstructorPatternField(index: 1, pattern: PBind(name: "rewritten", linear: false))] => true,
+          [ConstructorPatternField(index: 1, pattern: PBind(name: "rewritten", linear: Unrestricted))] => true,
           _ => false,
         }
     },

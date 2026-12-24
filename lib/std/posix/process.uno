@@ -40,6 +40,7 @@ import {
   type SpawnEnvironmentEntry,
   type SpawnPreparationError,
   type KernelError,
+  type ChildDescriptor,
   type =KernelTerminalEndpoint,
   InheritHostEnvironment,
   ChildStandardInput,
@@ -65,6 +66,8 @@ import {
   KernelWaitFailed,
   KernelExited,
   KernelSignaled,
+  KernelSignalChild,
+  KernelSignalGroup,
   KernelInterrupt,
   KernelRequestTermination,
   KernelForceTermination,
@@ -454,8 +457,13 @@ type =RunState = RunState(
   deadline: Int,
 )
 
+/// Whether one pass over the child's streams moved any data.
+type RunProgress =
+  | Progressed
+  | Idle
+
 type =RunOutputAdvance =
-  | RunOutputAdvanced(reactor: =Reactor, output: RunOutputCapture, progressed: Bool)
+  | RunOutputAdvanced(reactor: =Reactor, output: RunOutputCapture, progressed: RunProgress)
   | RunOutputLimitExceeded(reactor: =Reactor, output: RunOutputCapture)
   | RunOutputFailed(reactor: =Reactor, error: SystemError)
 
@@ -505,7 +513,7 @@ function configureStandardIoActions(
     InputActionConfigured(=actions, =source) => match configureOutputAction(
       actions: actions,
       sink: stdout,
-      targetError: false,
+      target: ChildStandardOutput,
     ) {
       OutputActionFailed(=actions, =sink, code) => StandardIoActionsFailed(
         actions: actions,
@@ -518,7 +526,7 @@ function configureStandardIoActions(
       ) => match configureOutputAction(
         actions: actions,
         sink: stderr,
-        targetError: true,
+        target: ChildStandardError,
       ) {
         OutputActionFailed(
           actions: =actions,
@@ -603,13 +611,8 @@ function configureInputAction(
 function configureOutputAction(
   actions: =SpawnFileActions,
   sink: =OutputSink,
-  targetError: Bool,
+  target: ChildDescriptor,
 ): =OutputActionStep {
-  let target = if (targetError) {
-    produce ChildStandardError
-  } else {
-    produce ChildStandardOutput
-  }
   return match sink {
     InheritOutput => match spawnKernel.addInheritedStandard(
       actions: actions,
@@ -1531,7 +1534,7 @@ type =RunInputWithChild =
       reactor: =Reactor,
       child: =RunChild,
       input: RunInputCapture,
-      progressed: Bool,
+      progressed: RunProgress,
     )
   | RunInputWithChildFailed(
       reactor: =Reactor,
@@ -1550,14 +1553,14 @@ function closeRunInput(
       reactor: reactor,
       child: child,
       input: input,
-      progressed: false,
+      progressed: Idle,
     ),
     Some(open) => match net.closeWriteChannel(reactor: reactor, channel: open) {
       RegistrationClosed(=next) => RunInputWithChild(
         reactor: next,
         child: child,
         input: RunInputCapture(channel: None, contents: contents, offset: offset),
-        progressed: true,
+        progressed: Progressed,
       ),
       RegistrationCloseFailed(=next, error) => RunInputWithChildFailed(
         reactor: next,
@@ -1579,7 +1582,7 @@ function advanceRunInput(
       reactor: reactor,
       child: child,
       input: input,
-      progressed: false,
+      progressed: Idle,
     ),
     Some(open) => {
       let length = byteSequence.length(of: contents)
@@ -1599,7 +1602,7 @@ function advanceRunInput(
                 reactor: next,
                 child: child,
                 input: input,
-                progressed: false,
+                progressed: Idle,
               )
             } else {
               produce RunInputWithChild(
@@ -1610,7 +1613,7 @@ function advanceRunInput(
                   contents: contents,
                   offset: nextOffset,
                 ),
-                progressed: true,
+                progressed: Progressed,
               )
             }
           },
@@ -1618,7 +1621,7 @@ function advanceRunInput(
             reactor: next,
             child: child,
             input: input,
-            progressed: false,
+            progressed: Idle,
           ),
           ChannelWriteFailed(=next, error) => RunInputWithChildFailed(
             reactor: next,
@@ -1668,7 +1671,7 @@ function advanceRunOutput(
     limit: limit,
   ) = output
   return match channel {
-    None => RunOutputAdvanced(reactor: reactor, output: output, progressed: false),
+    None => RunOutputAdvanced(reactor: reactor, output: output, progressed: Idle),
     Some(open) => {
       let remaining = runSub(left: limit, right: length)
       let proofSize = runAdd(left: remaining, right: 1)
@@ -1705,7 +1708,7 @@ function advanceRunOutput(
                 length: runAdd(left: length, right: chunkLength),
                 limit: limit,
               ),
-              progressed: true,
+              progressed: Progressed,
             )
           }
         },
@@ -1721,7 +1724,7 @@ function advanceRunOutput(
               length: length,
               limit: limit,
             ),
-            progressed: true,
+            progressed: Progressed,
           ),
           RegistrationCloseFailed(=closed, error) => RunOutputFailed(
             reactor: closed,
@@ -1731,7 +1734,7 @@ function advanceRunOutput(
         ChannelReadWouldBlock(=next) => RunOutputAdvanced(
           reactor: next,
           output: output,
-          progressed: false,
+          progressed: Idle,
         ),
         ChannelReadFailed(=next, error) => RunOutputFailed(
           reactor: next,
@@ -1748,7 +1751,7 @@ function continueAfterStdout(
   input: RunInputCapture,
   stderr: RunOutputCapture,
   deadline: Int,
-  progressed: Bool,
+  progressed: RunProgress,
 ): Result<=BoundedOutcome, SystemError> {
   return match step {
     RunOutputFailed(=reactor, error) => closeAfterFailure(
@@ -1771,7 +1774,7 @@ function continueAfterStdout(
         input: input,
         stdout: stdout,
         deadline: deadline,
-        progressed: progressed || stdoutProgressed,
+        progressed: progressed == Progressed || stdoutProgressed == Progressed ? Progressed : Idle,
       )
     },
   }
@@ -1783,7 +1786,7 @@ function continueAfterStderr(
   input: RunInputCapture,
   stdout: RunOutputCapture,
   deadline: Int,
-  progressed: Bool,
+  progressed: RunProgress,
 ): Result<=BoundedOutcome, SystemError> {
   return match step {
     RunOutputFailed(=reactor, error) => closeAfterFailure(
@@ -1807,14 +1810,14 @@ function continueAfterStderr(
         stderr: stderr,
         deadline: deadline,
       ),
-      progressed: progressed || stderrProgressed,
+      progressed: progressed == Progressed || stderrProgressed == Progressed ? Progressed : Idle,
     ),
   }
 }
 
 function continueRunIteration(
   state: =RunState,
-  progressed: Bool,
+  progressed: RunProgress,
 ): Result<=BoundedOutcome, SystemError> {
   let RunState(
     reactor: =reactor,
@@ -1825,7 +1828,7 @@ function continueRunIteration(
     deadline: deadline,
   ) = state
   return match child {
-    RunChildFinished(status) => if (progressed) {
+    RunChildFinished(status) => if (progressed == Progressed) {
       produce runLoop(state: RunState(
         reactor: reactor,
         child: RunChildFinished(status: status),
@@ -1856,7 +1859,7 @@ function continueRunIteration(
           stdout: stdout,
           stderr: stderr,
         )
-      } else if (progressed) {
+      } else if (progressed == Progressed) {
         produce runLoop(state: RunState(
           reactor: reactor,
           child: RunChildRunning(process: process),
@@ -2174,12 +2177,12 @@ export function wait(process: =Process, mode: WaitMode): =WaitStep {
     },
     ManagedChild(identity) => waitHost(
       identity: identity,
-      processGroup: false,
+      family: ChildProcess,
       mode: mode,
     ),
     ManagedGroup(identity) => waitHost(
       identity: identity,
-      processGroup: true,
+      family: NewProcessGroup,
       mode: mode,
     ),
   }
@@ -2190,9 +2193,9 @@ export function signal(process: =Process, signal: PortableSignal): =ControlStep 
   return match process {
     KernelManaged(=child, family) => match spawnKernel.signal(
       child: child,
-      processGroup: match family {
-        ChildProcess => false,
-        NewProcessGroup => true,
+      target: match family {
+        ChildProcess => KernelSignalChild,
+        NewProcessGroup => KernelSignalGroup,
       },
       signal: match signal {
         Interrupt => KernelInterrupt,
@@ -2211,12 +2214,12 @@ export function signal(process: =Process, signal: PortableSignal): =ControlStep 
     },
     ManagedChild(identity) => signalHost(
       identity: identity,
-      processGroup: false,
+      family: ChildProcess,
       signal: signal,
     ),
     ManagedGroup(identity) => signalHost(
       identity: identity,
-      processGroup: true,
+      family: NewProcessGroup,
       signal: signal,
     ),
   }
@@ -2224,16 +2227,15 @@ export function signal(process: =Process, signal: PortableSignal): =ControlStep 
 
 function hostWait(
   identity: ProcessIdentity,
-  blocking: Bool,
+  mode: WaitMode,
 ): Result<HostWaitStatus, HostWaitError> {
   let =status = makeWaitStatus()
   let result = rawWaitPid(
     identity: identity,
     status: *status,
-    options: if (blocking) {
-      produce HostInt(value: 0)
-    } else {
-      produce noHangWait
+    options: match mode {
+      BlockUntilExit => HostInt(value: 0),
+      CheckWithoutBlocking => noHangWait,
     },
   )
   let code = hostErrno.value
@@ -2277,21 +2279,17 @@ function waitStatusU32(value: Int): U32 {
 
 function waitHost(
   identity: ProcessIdentity,
-  processGroup: Bool,
+  family: ProcessFamily,
   mode: WaitMode,
 ): =WaitStep {
-  let blocking = match mode {
-    BlockUntilExit => true,
-    CheckWithoutBlocking => false,
-  }
-  return match hostWait(identity: identity, blocking: blocking) {
+  return match hostWait(identity: identity, mode: mode) {
     Err(HostWaitError(code)) => WaitFailed(
-      process: processFromHost(identity: identity, processGroup: processGroup),
+      process: processFromHost(identity: identity, family: family),
       error: hostError(operation: "process.wait", code: code),
     ),
     Ok(status) => if (status.state == hostProcessRunning) {
       produce StillRunning(
-        process: processFromHost(identity: identity, processGroup: processGroup),
+        process: processFromHost(identity: identity, family: family),
       )
     } else if (status.state == hostProcessExited) {
       produce Finished(status: Exited(code: status.value))
@@ -2305,7 +2303,7 @@ function waitHost(
 
 function signalHost(
   identity: ProcessIdentity,
-  processGroup: Bool,
+  family: ProcessFamily,
   signal: PortableSignal,
 ): =ControlStep {
   let signalNumber = match signal {
@@ -2313,25 +2311,24 @@ function signalHost(
     RequestTermination => hostRequestTermination,
     ForceTermination => hostForceTermination,
   }
-  let status = if (processGroup) {
-    produce hostSignalGroup(
+  let status = match family {
+    NewProcessGroup => hostSignalGroup(
       identity: identity,
       signalNumber: signalNumber,
-    ).value
-  } else {
-    produce hostSignalChild(
+    ).value,
+    ChildProcess => hostSignalChild(
       identity: identity,
       signalNumber: signalNumber,
-    ).value
+    ).value,
   }
   let code = hostErrno.value
   return if (status == 0) {
     produce ControlAccepted(
-      process: processFromHost(identity: identity, processGroup: processGroup),
+      process: processFromHost(identity: identity, family: family),
     )
   } else {
     produce ControlFailed(
-      process: processFromHost(identity: identity, processGroup: processGroup),
+      process: processFromHost(identity: identity, family: family),
       error: hostError(operation: "process.signal", code: code),
     )
   }
@@ -2339,12 +2336,11 @@ function signalHost(
 
 function processFromHost(
   identity: ProcessIdentity,
-  processGroup: Bool,
+  family: ProcessFamily,
 ): =Process {
-  return if (processGroup) {
-    produce ManagedGroup(pid: identity)
-  } else {
-    produce ManagedChild(pid: identity)
+  return match family {
+    NewProcessGroup => ManagedGroup(pid: identity),
+    ChildProcess => ManagedChild(pid: identity),
   }
 }
 

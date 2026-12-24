@@ -1,6 +1,10 @@
 // A return/panic branch has no ownership obligations at the following join.
 type =File = File(fd: Int)
 
+type Switch =
+  | On
+  | Off
+
 function open(seed: Int): =File {
   return File(fd: seed)
 }
@@ -10,17 +14,17 @@ function close(file: =File): Int {
   return fd
 }
 
-function finish(early: Bool): Int {
+function finish(early: Switch): Int {
   let =file = open(seed: 1)
-  if (early) {
+  if (early == On) {
     return close(file: file)
   }
   return close(file: file)
 }
 
-function abortOrFinish(abort: Bool): Int {
+function abortOrFinish(abort: Switch): Int {
   let =file = open(seed: 2)
-  if (abort) {
+  if (abort == On) {
     panic("aborted")
   }
   return close(file: file)

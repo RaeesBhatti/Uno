@@ -14,10 +14,15 @@ export type MaskPolicy =
   | RequireMask
   | ForbidMask
 
+/// Whether a frame ends its message (the FIN bit).
+export type FrameFinality =
+  | FinalFrame
+  | MoreFrames
+
 export type Frame =
-  | Continuation(final: Bool, payload: Bytes)
-  | TextFrame(final: Bool, payload: Bytes)
-  | BinaryFrame(final: Bool, payload: Bytes)
+  | Continuation(final: FrameFinality, payload: Bytes)
+  | TextFrame(final: FrameFinality, payload: Bytes)
+  | BinaryFrame(final: FrameFinality, payload: Bytes)
   | CloseFrame(payload: Bytes)
   | Ping(payload: Bytes)
   | Pong(payload: Bytes)
@@ -114,9 +119,9 @@ export function encode(frame: Frame, masking: OutboundMask): Result<Bytes, WebSo
     Continuation(final, payload) => FrameInfo(final: final, opcode: 0, payload: payload),
     TextFrame(final, payload) => FrameInfo(final: final, opcode: 1, payload: payload),
     BinaryFrame(final, payload) => FrameInfo(final: final, opcode: 2, payload: payload),
-    CloseFrame(payload) => FrameInfo(final: true, opcode: 8, payload: payload),
-    Ping(payload) => FrameInfo(final: true, opcode: 9, payload: payload),
-    Pong(payload) => FrameInfo(final: true, opcode: 10, payload: payload),
+    CloseFrame(payload) => FrameInfo(final: FinalFrame, opcode: 8, payload: payload),
+    Ping(payload) => FrameInfo(final: FinalFrame, opcode: 9, payload: payload),
+    Pong(payload) => FrameInfo(final: FinalFrame, opcode: 10, payload: payload),
   }
   let length = bytes.length(of: info.payload)
   if (length > maximumPayloadBytes) {
@@ -129,12 +134,12 @@ export function encode(frame: Frame, masking: OutboundMask): Result<Bytes, WebSo
     try validateClosePayload(payload: info.payload)
   }
   let mask = try outboundMask(masking: masking)
-  let first = if (info.final) {
+  let first = if (info.final == FinalFrame) {
     produce tryAdd(left: 128, right: info.opcode)
   } else {
     produce info.opcode
   }
-  let lengthBytes = encodeLength(length: length, masked: match mask | Some(_) => true | None => false)
+  let lengthBytes = encodeLength(length: length, masked: match mask | Some(_) => MaskPresent | None => MaskAbsent)
   let wirePayload = match mask {
     None => info.payload,
     Some(key) => applyMask(payload: info.payload, mask: key, at: 0, acc: []),
@@ -161,7 +166,7 @@ export function acceptFrame(state: FragmentState, frame: Frame): MessageStep {
       Err(error) => MessageFailed(error: error),
     },
     TextFrame(final, payload) => match state {
-      BetweenMessages => if (final) {
+      BetweenMessages => if (final == FinalFrame) {
         produce finishText(payload: payload)
       } else {
         produce MessagePending(state: CollectingText(payload: payload))
@@ -169,7 +174,7 @@ export function acceptFrame(state: FragmentState, frame: Frame): MessageStep {
       _ => MessageFailed(error: WebSocketError(message: "new data frame during fragmented message")),
     },
     BinaryFrame(final, payload) => match state {
-      BetweenMessages => if (final) {
+      BetweenMessages => if (final == FinalFrame) {
         produce MessageReady(state: BetweenMessages, message: Binary(value: payload))
       } else {
         produce MessagePending(state: CollectingBinary(payload: payload))
@@ -180,7 +185,7 @@ export function acceptFrame(state: FragmentState, frame: Frame): MessageStep {
       BetweenMessages => MessageFailed(error: WebSocketError(message: "continuation without fragmented message")),
       CollectingText(previous) => match appendFragment(previous: previous, next: payload) {
         Err(error) => MessageFailed(error: error),
-        Ok(combined) => if (final) {
+        Ok(combined) => if (final == FinalFrame) {
           produce finishText(payload: combined)
         } else {
           produce MessagePending(state: CollectingText(payload: combined))
@@ -188,7 +193,7 @@ export function acceptFrame(state: FragmentState, frame: Frame): MessageStep {
       },
       CollectingBinary(previous) => match appendFragment(previous: previous, next: payload) {
         Err(error) => MessageFailed(error: error),
-        Ok(combined) => if (final) {
+        Ok(combined) => if (final == FinalFrame) {
           produce MessageReady(state: BetweenMessages, message: Binary(value: combined))
         } else {
           produce MessagePending(state: CollectingBinary(payload: combined))
@@ -198,7 +203,7 @@ export function acceptFrame(state: FragmentState, frame: Frame): MessageStep {
   }
 }
 
-type FrameInfo = FrameInfo(final: Bool, opcode: Int, payload: Bytes)
+type FrameInfo = FrameInfo(final: FrameFinality, opcode: Int, payload: Bytes)
 
 function finishText(payload: Bytes): MessageStep {
   return match bytes.toUtf8(of: payload) {
@@ -248,8 +253,12 @@ function outboundMask(masking: OutboundMask): Result<Option<Bytes>, WebSocketErr
   }
 }
 
-function encodeLength(length: Int, masked: Bool): Bytes {
-  let maskBit = if (masked) { produce 128 } else { produce 0 }
+type MaskBit =
+  | MaskPresent
+  | MaskAbsent
+
+function encodeLength(length: Int, masked: MaskBit): Bytes {
+  let maskBit = if (masked == MaskPresent) { produce 128 } else { produce 0 }
   if (length <= 125) {
     return bytes.u8(of: tryAdd(left: maskBit, right: length))
   }
@@ -291,7 +300,7 @@ function decodeFirst(
     return decodeHeader(
       buffer: buffer,
       masking: masking,
-      final: true,
+      final: FinalFrame,
       first: withoutFinal,
       second: second,
     )
@@ -299,7 +308,7 @@ function decodeFirst(
   return decodeHeader(
     buffer: buffer,
     masking: masking,
-    final: false,
+    final: MoreFrames,
     first: first,
     second: second,
   )
@@ -308,7 +317,7 @@ function decodeFirst(
 function decodeHeader(
   buffer: Bytes,
   masking: MaskPolicy,
-  final: Bool,
+  final: FrameFinality,
   first: Int,
   second: Int,
 ): DecodeStep {
@@ -331,7 +340,7 @@ function decodeHeader(
       buffer: buffer,
       final: final,
       opcode: first,
-      masked: masked,
+      masked: masked ? MaskPresent : MaskAbsent,
       length: lengthInfo.length,
       payloadAt: lengthInfo.payloadAt,
     ),
@@ -376,16 +385,16 @@ function payloadLength(
 
 function finishDecode(
   buffer: Bytes,
-  final: Bool,
+  final: FrameFinality,
   opcode: Int,
-  masked: Bool,
+  masked: MaskBit,
   length: Int,
   payloadAt: Int,
 ): DecodeStep {
   if (length > maximumPayloadBytes) {
     return DecodeFailed(error: WebSocketError(message: "WebSocket payload exceeds 16 MiB limit"))
   }
-  let maskBytes = if (masked) { produce 4 } else { produce 0 }
+  let maskBytes = if (masked == MaskPresent) { produce 4 } else { produce 0 }
   return match payloadAt + maskBytes {
     Err(_) => DecodeFailed(error: WebSocketError(message: "WebSocket length overflow")),
     Ok(dataAt) => match dataAt + length {
@@ -406,9 +415,9 @@ function finishDecode(
 
 function finishPayload(
   buffer: Bytes,
-  final: Bool,
+  final: FrameFinality,
   opcode: Int,
-  masked: Bool,
+  masked: MaskBit,
   length: Int,
   payloadAt: Int,
   dataAt: Int,
@@ -417,11 +426,11 @@ function finishPayload(
   if (bytes.length(of: buffer) < end) {
     return NeedMore
   }
-  if (opcode >= 8 && (!final || length > 125)) {
+  if (opcode >= 8 && (final == MoreFrames || length > 125)) {
     return DecodeFailed(error: WebSocketError(message: "invalid fragmented/oversized control frame"))
   }
   let encoded = bytes.slice(of: buffer, from: dataAt, to: end)
-  let payload = if (masked) {
+  let payload = if (masked == MaskPresent) {
     produce applyMask(
       payload: encoded,
       mask: bytes.slice(of: buffer, from: payloadAt, to: dataAt),

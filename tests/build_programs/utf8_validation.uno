@@ -46,7 +46,7 @@ function requireValid(): void {
     [224, 160, 128], [237, 159, 191], [238, 128, 128], [239, 191, 191],
     [240, 144, 128, 128], [244, 143, 191, 191],
     [195, 169, 226, 130, 172, 240, 159, 152, 131],
-  ], valid: true)
+  ], valid: ValidUtf8)
 }
 
 function requireInvalid(): void {
@@ -63,10 +63,14 @@ function requireInvalid(): void {
     [194], [224, 160], [226], [240, 144, 128], [240, 144], [240],
     // A later byte that continues nothing.
     [194, 65], [224, 160, 65], [240, 144, 128, 65], [226, 40, 161],
-  ], valid: false)
+  ], valid: InvalidUtf8)
 }
 
-function requireEach(sequences: List<List<Int>>, valid: Bool): void {
+type Encoding =
+  | ValidUtf8
+  | InvalidUtf8
+
+function requireEach(sequences: List<List<Int>>, valid: Encoding): void {
   return list.fold(
     over: sequences,
     from: void,
@@ -86,7 +90,7 @@ function requireEach(sequences: List<List<Int>>, valid: Bool): void {
             Some(text) => Some(bytes.toIntList(of: bytes.fromUtf8(of: text))),
             None => None,
           }
-          produce output == (valid ? Some(bytes.toIntList(of: input)) : None)
+          produce output == (valid == ValidUtf8 ? Some(bytes.toIntList(of: input)) : None)
             ? done
             : panic("wrong answer for " + inspect(sequence) + " after " + inspect(before) + " and before " + inspect(after))
         },

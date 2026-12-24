@@ -375,7 +375,7 @@ function parseHeaderLine(header: Bytes, from: Int, to: Int): HeaderValue {
       at: valueStart,
       to: to,
       value: 0,
-      foundDigit: false,
+      digits: NoDigitSeen,
     )
     },
   }
@@ -428,15 +428,19 @@ function skipHeaderSpaces(header: Bytes, at: Int, to: Int): Int {
   }
 }
 
+type LengthDigits =
+  | DigitSeen
+  | NoDigitSeen
+
 function parseLengthDigits(
   header: Bytes,
   at: Int,
   to: Int,
   value: Int,
-  foundDigit: Bool,
+  digits: LengthDigits,
 ): HeaderValue {
   if (at >= to) {
-    return if (foundDigit) { produce ContentLength(value: value) } else { produce InvalidContentLength }
+    return if (digits == DigitSeen) { produce ContentLength(value: value) } else { produce InvalidContentLength }
   }
   let byte = byteAt(header: header, at: at)
   if (byte >= 48 && byte <= 57) {
@@ -450,10 +454,10 @@ function parseLengthDigits(
       at: exactAdd(left: at, right: 1),
       to: to,
       value: next,
-      foundDigit: true,
+      digits: DigitSeen,
     )
   }
-  return if ((byte == 32 || byte == 9) && foundDigit) {
+  return if ((byte == 32 || byte == 9) && digits == DigitSeen) {
     produce if (skipHeaderSpaces(header: header, at: at, to: to) == to) {
       produce ContentLength(value: value)
     } else {

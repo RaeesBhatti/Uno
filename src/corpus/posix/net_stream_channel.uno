@@ -26,6 +26,8 @@ import {
   ReactorWaitFailed,
   RegistrationClosed,
   RegistrationCloseFailed,
+  WatchActive,
+  WatchPaused,
 } from "posix:net"
 import "posix:io/fd" as stream
 import { type =Pipe, Pipe, type =ReadStream, type =WriteStream, StreamClosed, StreamCloseFailed } from "posix:io/fd"
@@ -154,7 +156,7 @@ function afterWrite(
   return match net.watchWriteChannel(
     reactor: reactor,
     channel: writeChannel,
-    active: false,
+    watch: WatchPaused,
   ) {
     WatchFailed(=next, _) => finish(
       reactor: next,
@@ -241,7 +243,7 @@ function runChannels(
   return match net.watchWriteChannel(
     reactor: reactor,
     channel: writeChannel,
-    active: true,
+    watch: WatchActive,
   ) {
     WatchFailed(=next, _) => finish(
       reactor: next,

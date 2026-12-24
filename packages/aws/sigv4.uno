@@ -49,12 +49,17 @@ type HexClass = HexDigit | NotHex
 function hexClass(value: Int): HexClass {
   return value >= 48 && value <= 57 || value >= 65 && value <= 70 || value >= 97 && value <= 102 ? HexDigit : NotHex
 }
-function encode(source: Bytes, at: Int, slash: Bool, accumulated: String): String {
+/// How `/` is encoded: kept in a path, along with existing escapes, or escaped in a query.
+type SlashEncoding =
+  | KeepSlash
+  | EscapeSlash
+
+function encode(source: Bytes, at: Int, slash: SlashEncoding, accumulated: String): String {
   if (at == bytes.length(of: source)) {
     return accumulated
   }
   let octet = byteAt(source: source, at: at)
-  if (slash && octet == 37 && plus(a: at, b: 2) < bytes.length(of: source)) {
+  if (slash == KeepSlash && octet == 37 && plus(a: at, b: 2) < bytes.length(of: source)) {
     let high = byteAt(source, at: plus(a: at, b: 1))
     let low = byteAt(source, at: plus(a: at, b: 2))
     if (hexClass(value: high) == HexDigit && hexClass(value: low) == HexDigit) {
@@ -62,14 +67,14 @@ function encode(source: Bytes, at: Int, slash: Bool, accumulated: String): Strin
       return encode(source, at: plus(a: at, b: 3), slash, accumulated: accumulated + "%" + escape)
     }
   }
-  let part = if (unreserved(value: octet) == Unreserved || (slash && octet == 47)) {
+  let part = if (unreserved(value: octet) == Unreserved || (slash == KeepSlash && octet == 47)) {
     produce string.fromCodePoint(of: octet)
   } else {
     produce "%" + hexDigit(value: div(a: octet, b: 16)) + hexDigit(value: rem(a: octet, b: 16))
   }
   return encode(source: source, at: plus(a: at, b: 1), slash: slash, accumulated: accumulated + part)
 }
-function uriEncode(value: String, slash: Bool): String {
+function uriEncode(value: String, slash: SlashEncoding): String {
   return encode(source: bytes.fromUtf8(of: value), at: 0, slash: slash, accumulated: "")
 }
 function normalizeSegments(parts: List<String>, reversed: List<String>): List<String> {
@@ -88,17 +93,17 @@ function normalizeSegments(parts: List<String>, reversed: List<String>): List<St
 function canonicalPath(path: String, service: String): String {
   let absolute = string.startsWith(of: path, prefix: "/") == AffixPresent ? path : "/" + path
   if (service == "s3") {
-    return uriEncode(value: absolute, slash: true)
+    return uriEncode(value: absolute, slash: KeepSlash)
   }
   let segments = normalizeSegments(parts: string.split(of: absolute, separator: "/"), reversed: [])
   let trailing = segments != [] && string.endsWith(of: absolute, suffix: "/") == AffixPresent ? "/" : ""
   let normalized = "/" + string.join(items: segments, separator: "/") + trailing
-  return string.replaceAll(of: uriEncode(value: normalized, slash: true), target: "%", with: "%25")
+  return string.replaceAll(of: uriEncode(value: normalized, slash: KeepSlash), target: "%", with: "%25")
 }
 function queryLess(left: QueryParam, right: QueryParam): Ordering {
-  let keyOrder = string.compare(left: uriEncode(value: left.key, slash: false), right: uriEncode(value: right.key, slash: false))
+  let keyOrder = string.compare(left: uriEncode(value: left.key, slash: EscapeSlash), right: uriEncode(value: right.key, slash: EscapeSlash))
   return match keyOrder {
-    Equal => string.compare(left: uriEncode(value: left.value, slash: false), right: uriEncode(value: right.value, slash: false)),
+    Equal => string.compare(left: uriEncode(value: left.value, slash: EscapeSlash), right: uriEncode(value: right.value, slash: EscapeSlash)),
     _ => keyOrder,
   }
 }
@@ -109,8 +114,8 @@ function queryText(params: List<QueryParam>, accumulated: String): String {
       let separator = if (accumulated == "") { produce "" } else { produce "&" }
       produce queryText(
         params: rest,
-        accumulated: accumulated + separator + uriEncode(value: first.key, slash: false)
-          + "=" + uriEncode(value: first.value, slash: false),
+        accumulated: accumulated + separator + uriEncode(value: first.key, slash: EscapeSlash)
+          + "=" + uriEncode(value: first.value, slash: EscapeSlash),
       )
     },
   }

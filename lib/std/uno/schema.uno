@@ -199,6 +199,37 @@ export let float: Schema<Float> = Schema(decoder: decodeFloat, encoder: encodeFl
 export let string: Schema<String> = Schema(decoder: decodeString, encoder: encodeString, writer: writeString)
 export let bool: Schema<Bool> = Schema(decoder: decodeBool, encoder: encodeBool, writer: writeBool)
 
+/// JSON `true` and `false` as the two domain values they stand for:
+/// `schema.flag(whenTrue: EmailVerified, whenFalse: EmailUnverified)`. A value
+/// that is neither of them does not encode.
+export function flag<T>(whenTrue: T, whenFalse: T): Schema<T> {
+  // The checker admits only comparable types here. Comparing their complete
+  // structural text, not `==` on `T`, lets compilers built before that rule
+  // still bootstrap from this tree.
+  let trueText = inspect(whenTrue)
+  let falseText = inspect(whenFalse)
+  return Schema(
+    decoder: (value: Value, depth: Int) => match decodeBool(value: value, depth: depth) {
+      Ok(decoded) => Ok(decoded ? whenTrue : whenFalse),
+      Err(error) => Err(error),
+    },
+    encoder: (value: T, depth: Int) => if (inspect(value) == trueText) {
+      produce encodeBool(value: true, depth: depth)
+    } else if (inspect(value) == falseText) {
+      produce encodeBool(value: false, depth: depth)
+    } else {
+      produce Err(EncodeError(path: "", message: "expected one of the two flag values"))
+    },
+    writer: (value: T, depth: Int, room: Int) => if (inspect(value) == trueText) {
+      produce writeBool(value: true, depth: depth, room: room)
+    } else if (inspect(value) == falseText) {
+      produce writeBool(value: false, depth: depth, room: room)
+    } else {
+      produce failText(message: "expected one of the two flag values")
+    },
+  )
+}
+
 export function decodeError(path: String, message: String): DecodeError {
   return core.makeDecodeError(path: path, message: message)
 }

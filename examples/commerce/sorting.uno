@@ -5,18 +5,19 @@ import "uno:list" as list
 import { Keep, Drop } from "uno:core"
 
 export type SortKey = | Relevance | BestSelling | CreatedAt | Price
+export type SortDirection = | Forward | Reversed
 
 /// One sort option. Relevance has no slug (it is the absence of `sort`).
-export type Sorting = Sorting(title: String, slug: Option<String>, key: SortKey, reverse: Bool)
+export type Sorting = Sorting(title: String, slug: Option<String>, key: SortKey, direction: SortDirection)
 
-export let relevance: Sorting = Sorting(title: "Relevance", slug: None, key: Relevance, reverse: false)
+export let relevance: Sorting = Sorting(title: "Relevance", slug: None, key: Relevance, direction: Forward)
 
 export let sortings: List<Sorting> = [
   relevance,
-  Sorting(title: "Trending", slug: Some("trending-desc"), key: BestSelling, reverse: false),
-  Sorting(title: "Latest arrivals", slug: Some("latest-desc"), key: CreatedAt, reverse: true),
-  Sorting(title: "Price: Low to high", slug: Some("price-asc"), key: Price, reverse: false),
-  Sorting(title: "Price: High to low", slug: Some("price-desc"), key: Price, reverse: true),
+  Sorting(title: "Trending", slug: Some("trending-desc"), key: BestSelling, direction: Forward),
+  Sorting(title: "Latest arrivals", slug: Some("latest-desc"), key: CreatedAt, direction: Reversed),
+  Sorting(title: "Price: Low to high", slug: Some("price-asc"), key: Price, direction: Forward),
+  Sorting(title: "Price: High to low", slug: Some("price-desc"), key: Price, direction: Reversed),
 ]
 
 /// `sorting.find((item) => item.slug === sort) || defaultSort`. A `sort`

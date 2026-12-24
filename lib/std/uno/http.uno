@@ -687,7 +687,7 @@ export function formatSseEvent(event: SseEvent): Result<Bytes, HttpError> {
 }
 
 function validateSseField(field: String, value: String): Result<void, HttpError> {
-  return match firstLineBreak(value: bytes.fromUtf8(of: value), at: 0, rejectNul: true) {
+  return match firstLineBreak(value: bytes.fromUtf8(of: value), at: 0, nul: RejectNul) {
     Some(_) => Err(HttpError(message: "SSE " + field + " contains CR, LF, or NUL")),
     None => Ok(void),
   }
@@ -851,7 +851,7 @@ export function multipartFinish(parser: MultipartParser): Result<List<MultipartE
           buffer: parser.buffer,
           from: bytes.length(of: parser.delimiter),
           maximumPadding: parser.maximumHeaderBytes,
-          atEnd: true,
+          input: EndOfInput,
         )
         produce match line {
           CloseDelimiter(_) => Ok(list.append(
@@ -936,7 +936,7 @@ function scanForDelimiter(parser: MultipartParser, from: Int): Result<MultipartS
     Some(at) => {
       let lineAt = try checkedAdd(left: at, right: bytes.length(of: parser.delimiter))
       let line = try classifyDelimiterLine(
-        buffer: buffer, from: lineAt, maximumPadding: parser.maximumHeaderBytes, atEnd: false,
+        buffer: buffer, from: lineAt, maximumPadding: parser.maximumHeaderBytes, input: MoreInput,
       )
       let next = try checkedAdd(left: at, right: 1)
       produce match line {
@@ -996,18 +996,22 @@ function partEnding(phase: MultipartPhase, buffer: Bytes, at: Int): List<Multipa
   }
 }
 
+type InputEnd =
+  | EndOfInput
+  | MoreInput
+
 /// After `CRLF--boundary`: `*(SP / HTAB) CRLF` opens the next part and
 /// `"--" *(SP / HTAB) CRLF` closes the body (or ends the input, when
-/// `atEnd`). Transport padding longer than `maximumPadding` is rejected even
+/// `input`). Transport padding longer than `maximumPadding` is rejected even
 /// when its line is complete.
 function classifyDelimiterLine(
   buffer: Bytes,
   from: Int,
   maximumPadding: Int,
-  atEnd: Bool,
+  input: InputEnd,
 ): Result<DelimiterLine, HttpError> {
   let length = bytes.length(of: buffer)
-  let incomplete = if (atEnd) { produce NotDelimiter } else { produce DelimiterUndecided }
+  let incomplete = if (input == EndOfInput) { produce NotDelimiter } else { produce DelimiterUndecided }
   let closing = from < length && byteOrZero(of: buffer, at: from) == 45
   let afterDash = try checkedAdd(left: from, right: 1)
   if (closing && afterDash >= length) {
@@ -1023,7 +1027,7 @@ function classifyDelimiterLine(
     return Err(HttpError(message: "multipart delimiter transport padding exceeds " + int.toString(of: maximumPadding) + " bytes"))
   }
   if (paddingEnd == length) {
-    return Ok(if (atEnd && closing) { produce CloseDelimiter(end: length) } else { produce incomplete })
+    return Ok(if (input == EndOfInput && closing) { produce CloseDelimiter(end: length) } else { produce incomplete })
   }
   if (byteOrZero(of: buffer, at: paddingEnd) != 13) {
     return Ok(NotDelimiter)
@@ -1197,7 +1201,7 @@ type QuotedString = QuotedString(value: String, next: Int)
 function parseParameterized(text: String): Result<Parameterized, HttpError> {
   // Quoted strings and tokens admit HTAB but no other control character.
   let encoded = bytes.fromUtf8(of: text)
-  let control = match firstLineBreak(value: encoded, at: 0, rejectNul: true) {
+  let control = match firstLineBreak(value: encoded, at: 0, nul: RejectNul) {
     Some(found) => Some(found),
     None => firstOctet(value: encoded, needles: forbiddenHeaderOctets),
   }
@@ -1693,27 +1697,31 @@ function tokenByte(byte: Int): Option<Int> {
 }
 
 function validateHeaderValue(value: String): Result<void, HttpError> {
-  return match firstLineBreak(value: bytes.fromUtf8(of: value), at: 0, rejectNul: true) {
+  return match firstLineBreak(value: bytes.fromUtf8(of: value), at: 0, nul: RejectNul) {
     Some(_) => Err(HttpError(message: "HTTP header value contains CR, LF, or NUL")),
     None => Ok(void),
   }
 }
 
 function validateReason(reason: String): Result<void, HttpError> {
-  return match firstLineBreak(value: bytes.fromUtf8(of: reason), at: 0, rejectNul: false) {
+  return match firstLineBreak(value: bytes.fromUtf8(of: reason), at: 0, nul: AllowNul) {
     Some(_) => Err(HttpError(message: "HTTP reason phrase contains CR or LF")),
     None => Ok(void),
   }
 }
 
-function firstLineBreak(value: Bytes, at: Int, rejectNul: Bool): Option<Int> {
+type NulPolicy =
+  | RejectNul
+  | AllowNul
+
+function firstLineBreak(value: Bytes, at: Int, nul: NulPolicy): Option<Int> {
   return match bytes.readU8(of: value, at: at) {
     Err(_) => None,
-    Ok(byte) => if (byte == 13 || byte == 10 || (rejectNul && byte == 0)) {
+    Ok(byte) => if (byte == 13 || byte == 10 || (nul == RejectNul && byte == 0)) {
       produce Some(at)
     } else {
       produce match at + 1 {
-        Ok(next) => firstLineBreak(value: value, at: next, rejectNul: rejectNul),
+        Ok(next) => firstLineBreak(value: value, at: next, nul: nul),
         Err(_) => None,
       }
     },

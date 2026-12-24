@@ -1,11 +1,15 @@
 import { Keep, Drop } from "uno:core"
 import "uno:list" as list
 
+type Membership =
+  | Active
+  | Lapsed
+
 type User =
-  | User(name: String, active: Bool)
+  | User(name: String, membership: Membership)
 
 function activeNames(over: List<User>): List<String> {
-  return over |> list.filter(where: (user) => user.active ? Keep : Drop) |> list.map(transform: (user) => user.name)
+  return over |> list.filter(where: (user) => user.membership == Active ? Keep : Drop) |> list.map(transform: (user) => user.name)
 }
 
 function main(): Int {

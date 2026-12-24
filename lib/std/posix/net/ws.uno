@@ -50,6 +50,9 @@ import {
   InvalidPayload,
   Masked,
   MessageFrame,
+  Plain,
+  Deflated,
+  FinalFrame,
   MessageTooBig,
   NoCompression,
   PerMessageDeflate,
@@ -514,7 +517,7 @@ function encodeMessage(link: Link, message: Message): Result<Bytes, WsError> {
     Text(text) => bytes.fromUtf8(of: text),
     Binary(value) => value,
   }
-  let plain = MessageFrame(kind: kind, compressed: false, final: true, payload: payload)
+  let plain = MessageFrame(kind: kind, coding: Plain, final: FinalFrame, payload: payload)
   let length = bytes.length(of: payload)
   let chosen = match deflateLevel(link: link, length: length) {
     None => plain,
@@ -522,7 +525,7 @@ function encodeMessage(link: Link, message: Message): Result<Bytes, WsError> {
       let deflated = try deflatePayload(payload: payload, level: level)
       // Incompressible data would grow; any message may be sent uncompressed.
       produce if (bytes.length(of: deflated) < length) {
-        produce MessageFrame(kind: kind, compressed: true, final: true, payload: deflated)
+        produce MessageFrame(kind: kind, coding: Deflated, final: FinalFrame, payload: deflated)
       } else {
         produce plain
       }

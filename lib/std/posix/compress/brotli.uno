@@ -203,6 +203,12 @@ export type =BrotliCompressStep =
   | BrotliCompressedChunk(compressor: =BrotliCompressor, output: Bytes)
   | BrotliCompressFailed(error: BrotliError)
 
+/// How much of the compressed stream has been read.
+type StreamPhase =
+  | StreamEmpty
+  | StreamStarted
+  | StreamFinished
+
 export type =BrotliDecompressor = BrotliDecompressor(
   private library: Library,
   private state: DecoderState,
@@ -218,8 +224,7 @@ export type =BrotliDecompressor = BrotliDecompressor(
   private scratch: =Buffer,
   private maximumOutputBytes: Int,
   private totalOutputBytes: Int,
-  private finished: Bool,
-  private sawInput: Bool,
+  private phase: StreamPhase,
 )
 
 export type =BrotliDecompressStep =
@@ -458,7 +463,6 @@ function destroyDecompressor(decompressor: =BrotliDecompressor): Result<Int, Bro
     =availOut,
     =nextOut,
     =scratch,
-    _,
     _,
     _,
     _,
@@ -1106,8 +1110,7 @@ export function startDecompress(maximumOutputBytes: Int): Result<=BrotliDecompre
                 scratch: scratch,
                 maximumOutputBytes: maximumOutputBytes,
                 totalOutputBytes: 0,
-                finished: false,
-                sawInput: false,
+                phase: StreamEmpty,
               ))
             },
           }
@@ -1117,9 +1120,14 @@ export function startDecompress(maximumOutputBytes: Int): Result<=BrotliDecompre
   }
 }
 
+/// Whether the caller holds input beyond the current slice.
+type RemainingInput =
+  | MoreSlices
+  | LastSlice
+
 function drainDecompressPush(
   decompressor: =BrotliDecompressor,
-  hasMoreSlices: Bool,
+  remaining: RemainingInput,
   chunks: List<Bytes>,
 ): =DrainDecompressResult {
   let BrotliDecompressor(
@@ -1137,8 +1145,7 @@ function drainDecompressPush(
     =scratch,
     maximumOutputBytes,
     totalOutputBytes,
-    finished,
-    sawInput,
+    phase,
   ) = decompressor
   let Buffer(=scratchStorage, =scratchReservation, scratchCapacity) = scratch
   let availBefore = getSizeSlot(of: *availIn).value
@@ -1185,8 +1192,7 @@ function drainDecompressPush(
       scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
       maximumOutputBytes: maximumOutputBytes,
       totalOutputBytes: totalOutputBytes,
-      finished: finished,
-      sawInput: sawInput,
+      phase: phase,
     )
     return DrainDecompressFailed(error: failDecompressor(
       decompressor: failed,
@@ -1212,8 +1218,7 @@ function drainDecompressPush(
       scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
       maximumOutputBytes: maximumOutputBytes,
       totalOutputBytes: totalOutputBytes,
-      finished: finished,
-      sawInput: sawInput,
+      phase: phase,
     )
     return DrainDecompressFailed(error: failDecompressor(
       decompressor: failed,
@@ -1221,7 +1226,7 @@ function drainDecompressPush(
     ))
   }
   let isComplete = result == brotliDecodeSuccess
-  if (isComplete && (availAfter > 0 || hasMoreSlices)) {
+  if (isComplete && (availAfter > 0 || remaining == MoreSlices)) {
     let =failed = BrotliDecompressor(
       library: library,
       state: state,
@@ -1237,8 +1242,7 @@ function drainDecompressPush(
       scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
       maximumOutputBytes: maximumOutputBytes,
       totalOutputBytes: totalOutputBytes,
-      finished: true,
-      sawInput: sawInput,
+      phase: StreamFinished,
     )
     return DrainDecompressFailed(error: failDecompressor(
       decompressor: failed,
@@ -1276,8 +1280,7 @@ function drainDecompressPush(
         scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
         maximumOutputBytes: maximumOutputBytes,
         totalOutputBytes: nextTotal,
-        finished: isComplete,
-        sawInput: sawInput,
+        phase: isComplete ? StreamFinished : phase,
       )
       produce DrainDecompressFailed(error: failDecompressor(decompressor: failed, primary: error))
     },
@@ -1302,15 +1305,14 @@ function drainDecompressPush(
         scratch: Buffer(storage: scratchStorage, reservation: scratchReservation, capacity: scratchCapacity),
         maximumOutputBytes: maximumOutputBytes,
         totalOutputBytes: nextTotal,
-        finished: isComplete,
-        sawInput: sawInput,
+        phase: isComplete ? StreamFinished : phase,
       )
       if (isComplete) {
         produce DrainDecompressOk(decompressor: nextDecompressor, chunks: nextChunks)
       } else if (result == brotliDecodeNeedsMoreOutput) {
         produce drainDecompressPush(
           decompressor: nextDecompressor,
-          hasMoreSlices: hasMoreSlices,
+          remaining: remaining,
           chunks: nextChunks,
         )
       } else if (result == brotliDecodeNeedsMoreInput) {
@@ -1323,7 +1325,7 @@ function drainDecompressPush(
           } else {
             produce drainDecompressPush(
               decompressor: nextDecompressor,
-              hasMoreSlices: hasMoreSlices,
+              remaining: remaining,
               chunks: nextChunks,
             )
           }
@@ -1356,8 +1358,7 @@ function clearDecompressorInput(decompressor: =BrotliDecompressor): =BrotliDecom
     =scratch,
     maximumOutputBytes,
     totalOutputBytes,
-    finished,
-    sawInput,
+    phase,
   ) = decompressor
   setSizeSlot(of: *availIn, to: HostSize(value: 0))
   setConstBytePtr(of: *nextIn, to: noConstByteView)
@@ -1376,8 +1377,7 @@ function clearDecompressorInput(decompressor: =BrotliDecompressor): =BrotliDecom
     scratch: scratch,
     maximumOutputBytes: maximumOutputBytes,
     totalOutputBytes: totalOutputBytes,
-    finished: finished,
-    sawInput: sawInput,
+    phase: phase,
   )
 }
 
@@ -1409,10 +1409,9 @@ function pushDecompressSlices(
     =scratch,
     maximumOutputBytes,
     totalOutputBytes,
-    finished,
-    _,
+    phase,
   ) = decompressor
-  if (finished) {
+  if (phase == StreamFinished) {
     let =failed = BrotliDecompressor(
       library: library,
       state: state,
@@ -1428,8 +1427,7 @@ function pushDecompressSlices(
       scratch: scratch,
       maximumOutputBytes: maximumOutputBytes,
       totalOutputBytes: totalOutputBytes,
-      finished: true,
-      sawInput: true,
+      phase: StreamFinished,
     )
     return BrotliDecompressFailed(error: failDecompressor(
       decompressor: failed,
@@ -1439,7 +1437,7 @@ function pushDecompressSlices(
   let remaining = exactSub(left: totalLength, right: offset, message: "brotli decompress slice remaining underflow")
   let pieceLength = if (remaining > inputSliceBytes) { produce inputSliceBytes } else { produce remaining }
   let nextOffset = exactAdd(left: offset, right: pieceLength, message: "brotli decompress slice end overflow")
-  let hasMoreSlices = nextOffset < totalLength
+  let following = nextOffset < totalLength ? MoreSlices : LastSlice
   let piece = if (offset == 0 && pieceLength == totalLength) {
     produce chunk
   } else {
@@ -1462,8 +1460,7 @@ function pushDecompressSlices(
         scratch: scratch,
         maximumOutputBytes: maximumOutputBytes,
         totalOutputBytes: totalOutputBytes,
-        finished: false,
-        sawInput: true,
+        phase: StreamStarted,
       )
       produce BrotliDecompressFailed(error: failDecompressor(decompressor: failed, primary: error))
     },
@@ -1487,12 +1484,11 @@ function pushDecompressSlices(
         scratch: scratch,
         maximumOutputBytes: maximumOutputBytes,
         totalOutputBytes: totalOutputBytes,
-        finished: false,
-        sawInput: true,
+        phase: StreamStarted,
       )
       produce match drainDecompressPush(
         decompressor: armed,
-        hasMoreSlices: hasMoreSlices,
+        remaining: following,
         chunks: chunks,
       ) {
         DrainDecompressFailed(error) => {
@@ -1548,8 +1544,7 @@ export function finishDecompress(decompressor: =BrotliDecompressor): Result<Byte
     =scratch,
     maximumOutputBytes,
     totalOutputBytes,
-    finished,
-    sawInput,
+    phase,
   ) = decompressor
   let decoderDone = callDecoderQuery(fn: *isFinishedFn, state: state).value != 0
   let =rebuilt = BrotliDecompressor(
@@ -1567,16 +1562,15 @@ export function finishDecompress(decompressor: =BrotliDecompressor): Result<Byte
     scratch: scratch,
     maximumOutputBytes: maximumOutputBytes,
     totalOutputBytes: totalOutputBytes,
-    finished: finished,
-    sawInput: sawInput,
+    phase: phase,
   )
-  if (!sawInput) {
+  if (phase == StreamEmpty) {
     return Err(failDecompressor(
       decompressor: rebuilt,
       primary: BrotliError(message: "brotli.decompress: truncated or empty brotli stream"),
     ))
   }
-  if (!finished || !decoderDone) {
+  if (phase != StreamFinished || !decoderDone) {
     return Err(failDecompressor(
       decompressor: rebuilt,
       primary: BrotliError(message: "brotli.decompress: truncated or incomplete brotli stream"),

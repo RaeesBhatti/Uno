@@ -65,21 +65,25 @@ function withBoth(
     Ok(=intruder) => closeBoth(first: first, second: second, code: closeOne(server: intruder, code: 9)),
     Err(_) => distribute(
       first: first, second: second, port: port, timeout: timeout,
-      firstSeen: false, secondSeen: false, remaining: 64,
+      onFirst: NotSeen, onSecond: NotSeen, remaining: 64,
     ),
   }
 }
+
+type Sighting =
+  | Seen
+  | NotSeen
 
 function distribute(
   first: =Server,
   second: =Server,
   port: Int,
   timeout: WaitTimeout,
-  firstSeen: Bool,
-  secondSeen: Bool,
+  onFirst: Sighting,
+  onSecond: Sighting,
   remaining: Int,
 ): Int {
-  if (firstSeen && secondSeen) {
+  if (onFirst == Seen && onSecond == Seen) {
     return closeBoth(first: first, second: second, code: 0)
   }
   if (remaining == 0) {
@@ -96,12 +100,12 @@ function distribute(
     ServerFailed(=afterFirst, _) => closeBoth(first: afterFirst, second: second, code: 12),
     ServerWaitTimedOut(=afterFirst) => pollSecond(
       first: afterFirst, second: second, port: port, timeout: timeout,
-      firstSeen: firstSeen, secondSeen: secondSeen, remaining: remaining,
+      onFirst: onFirst, onSecond: onSecond, remaining: remaining,
     ),
     EventReady(=afterFirst, event) => pollSecond(
       first: afterFirst, second: second, port: port, timeout: timeout,
-      firstSeen: firstSeen || match event | ClientConnected(_) => true | _ => false,
-      secondSeen: secondSeen, remaining: remaining,
+      onFirst: match event | ClientConnected(_) => Seen | _ => onFirst,
+      onSecond: onSecond, remaining: remaining,
     ),
   }
 }
@@ -111,8 +115,8 @@ function pollSecond(
   second: =Server,
   port: Int,
   timeout: WaitTimeout,
-  firstSeen: Bool,
-  secondSeen: Bool,
+  onFirst: Sighting,
+  onSecond: Sighting,
   remaining: Int,
 ): Int {
   let next = match remaining - 1 | Ok(value) => value | Err(_) => 0
@@ -120,12 +124,12 @@ function pollSecond(
     ServerFailed(=afterSecond, _) => closeBoth(first: first, second: afterSecond, code: 13),
     ServerWaitTimedOut(=afterSecond) => distribute(
       first: first, second: afterSecond, port: port, timeout: timeout,
-      firstSeen: firstSeen, secondSeen: secondSeen, remaining: next,
+      onFirst: onFirst, onSecond: onSecond, remaining: next,
     ),
     EventReady(=afterSecond, event) => distribute(
       first: first, second: afterSecond, port: port, timeout: timeout,
-      firstSeen: firstSeen,
-      secondSeen: secondSeen || match event | ClientConnected(_) => true | _ => false,
+      onFirst: onFirst,
+      onSecond: match event | ClientConnected(_) => Seen | _ => onSecond,
       remaining: next,
     ),
   }

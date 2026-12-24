@@ -329,7 +329,7 @@ that no longer exists. A thread observes its token in one of two ways:
   Test it between units of work.
 - `cancelWakeupStream(token:)` returns a `=ReadStream` for
   `posix:net.adoptRead`. Cancelling makes it report
-  `ReadChannelReady(closed: true)`. Open one stream per reactor: one `cancel`
+  `ReadChannelReady(closed: HungUp)`. Open one stream per reactor: one `cancel`
   wakes them all.
 
 `createSnapshot(initial:)` returns a `=SnapshotWriter<T>` and a

@@ -1133,14 +1133,6 @@ function finishAesSuccess(
   return Ok(value)
 }
 
-function finishVerifySuccess(
-  provider: =VerifyProvider,
-  value: Bool,
-): Result<Bool, ProviderError> {
-  releaseVerifyProvider(provider: provider)
-  return Ok(value)
-}
-
 export function aes256GcmSeal(
   key: Bytes,
   nonce: Bytes,
@@ -1964,10 +1956,8 @@ function verifyWithProvider(
       detail: "crypto provider rejected the input",
     )
   } else {
-    produce finishVerifySuccess(
-      provider: afterProvider,
-      value: verified.value == 1,
-    )
+    releaseVerifyProvider(provider: afterProvider)
+    produce Ok(verified.value == 1)
   }
 }
 
@@ -2528,12 +2518,16 @@ type =GcmFunctions = GcmFunctions(
   control: =CipherControlFunction,
 )
 
-/// A live AES-256-GCM encryption (`decrypting == false`) or decryption.
+export type GcmDirection =
+  | Decrypting
+  | Encrypting
+
+/// A live AES-256-GCM encryption or decryption.
 export type =GcmStream = GcmStream(
   private library: DynamicLibrary,
   private functions: =GcmFunctions,
   private context: CipherContextPointer,
-  private decrypting: Bool,
+  private direction: GcmDirection,
   private processed: Int,
 )
 
@@ -2545,8 +2539,8 @@ export type =GcmStreamStep =
 let gcmMaximumStreamBytes: Int = 68719476704
 let gcmMaximumChunkBytes: Int = 67108864
 
-function gcmOperation(decrypting: Bool, step: String): String {
-  return if (decrypting) {
+function gcmOperation(direction: GcmDirection, step: String): String {
+  return if (direction == Decrypting) {
     produce "aes256GcmOpen" + step
   } else {
     produce "aes256GcmSeal" + step
@@ -2555,15 +2549,15 @@ function gcmOperation(decrypting: Bool, step: String): String {
 
 function loadGcmSymbols(
   library: DynamicLibrary,
-  decrypting: Bool,
+  direction: GcmDirection,
 ): Result<GcmSymbols, ProviderError> {
-  let direction = if (decrypting) { produce "Decrypt" } else { produce "Encrypt" }
+  let operation = match direction { Decrypting => "Decrypt", Encrypting => "Encrypt" }
   let contextNew = try symbol(library: library, name: "EVP_CIPHER_CTX_new")
   let contextFree = try symbol(library: library, name: "EVP_CIPHER_CTX_free")
   let cipher = try symbol(library: library, name: "EVP_aes_256_gcm")
-  let init = try symbol(library: library, name: "EVP_" + direction + "Init_ex")
-  let update = try symbol(library: library, name: "EVP_" + direction + "Update")
-  let final = try symbol(library: library, name: "EVP_" + direction + "Final_ex")
+  let init = try symbol(library: library, name: "EVP_" + operation + "Init_ex")
+  let update = try symbol(library: library, name: "EVP_" + operation + "Update")
+  let final = try symbol(library: library, name: "EVP_" + operation + "Final_ex")
   let control = try symbol(library: library, name: "EVP_CIPHER_CTX_ctrl")
   return Ok(GcmSymbols(
     contextNew: contextNew,
@@ -2579,12 +2573,12 @@ function loadGcmSymbols(
 /// Start an AES-256-GCM stream with a 32-byte key, a 12-byte nonce, and all
 /// associated data (at most 64 MiB) supplied up front.
 export function startGcmStream(
-  decrypting: Bool,
+  direction: GcmDirection,
   key: Bytes,
   nonce: Bytes,
   associatedData: Bytes,
 ): Result<=GcmStream, ProviderError> {
-  let operation = gcmOperation(decrypting: decrypting, step: "Start")
+  let operation = gcmOperation(direction: direction, step: "Start")
   if (bytes.length(of: key) != 32 || bytes.length(of: nonce) != 12) {
     return Err(providerFailure(
       operation: operation,
@@ -2599,7 +2593,7 @@ export function startGcmStream(
   }
   return match openLibrary(candidates: cryptoCandidates) {
     Err(error) => Err(providerFailure(operation: operation, detail: error.message)),
-    Ok(library) => match loadGcmSymbols(library: library, decrypting: decrypting) {
+    Ok(library) => match loadGcmSymbols(library: library, direction: direction) {
       Err(error) => {
         closeProviderLibrary(
           library: library,
@@ -2610,7 +2604,7 @@ export function startGcmStream(
       Ok(symbols) => primeGcmStream(
         library: library,
         symbols: symbols,
-        decrypting: decrypting,
+        direction: direction,
         key: key,
         nonce: nonce,
         associatedData: associatedData,
@@ -2623,7 +2617,7 @@ export function startGcmStream(
 function primeGcmStream(
   library: DynamicLibrary,
   symbols: GcmSymbols,
-  decrypting: Bool,
+  direction: GcmDirection,
   key: Bytes,
   nonce: Bytes,
   associatedData: Bytes,
@@ -2701,7 +2695,7 @@ function primeGcmStream(
       control: control,
     ),
     context: context,
-    decrypting: decrypting,
+    direction: direction,
     processed: 0,
   )
   if (aadStatus.value != 1 || (associatedDataLength != 0 && aadAccepted != associatedDataLength)) {
@@ -2739,15 +2733,15 @@ function failGcmStream(stream: =GcmStream, operation: String, detail: String): =
 /// Encrypt or decrypt one chunk of at most 64 MiB. GCM is a stream mode, so
 /// the output has exactly the chunk's length. Failure frees the stream.
 export function updateGcmStream(stream: =GcmStream, chunk: Bytes): =GcmStreamStep {
-  let GcmStream(library, =functions, context, decrypting, processed) = stream
-  let operation = gcmOperation(decrypting: decrypting, step: "Update")
+  let GcmStream(library, =functions, context, direction, processed) = stream
+  let operation = gcmOperation(direction: direction, step: "Update")
   let length = bytes.length(of: chunk)
   let total = exactAdd(left: processed, right: length, message: "AES-GCM stream length overflow")
   let =current = GcmStream(
     library: library,
     functions: functions,
     context: context,
-    decrypting: decrypting,
+    direction: direction,
     processed: total,
   )
   if (length > gcmMaximumChunkBytes) {
@@ -2793,7 +2787,7 @@ export function updateGcmStream(stream: =GcmStream, chunk: Bytes): =GcmStreamSte
           control: control,
         ),
         context: sameContext,
-        decrypting: decrypting,
+        direction: direction,
         processed: total,
       )
       if (status.value == 1 && produced == length) {
@@ -2811,7 +2805,7 @@ export function updateGcmStream(stream: =GcmStream, chunk: Bytes): =GcmStreamSte
         produce failGcmStream(
           stream: next,
           operation: operation,
-          detail: if (decrypting) { produce "decryption failed" } else { produce "encryption failed" },
+          detail: if (direction == Decrypting) { produce "decryption failed" } else { produce "encryption failed" },
         )
       }
     },
@@ -2821,15 +2815,15 @@ export function updateGcmStream(stream: =GcmStream, chunk: Bytes): =GcmStreamSte
 /// Complete an encryption stream and return its 16-byte authentication tag.
 export function sealFinishGcmStream(stream: =GcmStream): Result<Bytes, ProviderError> {
   let operation = "aes256GcmSealFinish"
-  let GcmStream(library, =functions, context, decrypting, processed) = stream
+  let GcmStream(library, =functions, context, direction, processed) = stream
   let =current = GcmStream(
     library: library,
     functions: functions,
     context: context,
-    decrypting: decrypting,
+    direction: direction,
     processed: processed,
   )
-  if (decrypting) {
+  if (direction == Decrypting) {
     releaseGcmStream(stream: current)
     return Err(providerFailure(operation: operation, detail: "stream is decrypting"))
   }
@@ -2871,7 +2865,7 @@ export function sealFinishGcmStream(stream: =GcmStream): Result<Bytes, ProviderE
           control: control,
         ),
         context: sameContext,
-        decrypting: decrypting,
+        direction: direction,
         processed: processed,
       ))
       if (tagStatus.value == 1) {
@@ -2896,15 +2890,15 @@ export function openFinishGcmStream(
   tag: Bytes,
 ): Result<Bytes, ProviderError> {
   let operation = "aes256GcmOpenFinish"
-  let GcmStream(library, =functions, context, decrypting, processed) = stream
+  let GcmStream(library, =functions, context, direction, processed) = stream
   let =current = GcmStream(
     library: library,
     functions: functions,
     context: context,
-    decrypting: decrypting,
+    direction: direction,
     processed: processed,
   )
-  if (!decrypting) {
+  if (direction == Encrypting) {
     releaseGcmStream(stream: current)
     return Err(providerFailure(operation: operation, detail: "stream is encrypting"))
   }
@@ -2954,7 +2948,7 @@ export function openFinishGcmStream(
           control: control,
         ),
         context: sameContext,
-        decrypting: decrypting,
+        direction: direction,
         processed: processed,
       ))
       releaseBuffer(buffer: OwnedBuffer(storage: storage, reservation: reservation, allocated: allocated))

@@ -404,7 +404,7 @@ function parseMilliseconds(of: String): Result<Int, ParseError> {
     return Ok(utcMsComponents(
       year: year, month: checkedSub(left: month, right: 1), day: day,
       hour: 0, minute: 0, second: 0, millisecond: 0,
-      adjustShortYear: false,
+      yearRule: LiteralYear,
     ))
   }
   let separator = string.slice(of: of, from: 10, to: 11)
@@ -468,7 +468,7 @@ function parseMilliseconds(of: String): Result<Int, ParseError> {
   let utcValue = utcMsComponents(
     year: year, month: checkedSub(left: month, right: 1), day: day,
     hour: hour, minute: minute, second: seconds, millisecond: millisecond,
-    adjustShortYear: false,
+    yearRule: LiteralYear,
   )
   if (zone == "Z" && checkedAdd(left: fraction.next, right: 1) == length) {
     return Ok(utcValue)
@@ -536,9 +536,14 @@ function utcMilliseconds(parts: Components): Int {
   return utcMsComponents(
     year: parts.year, month: parts.month, day: parts.day,
     hour: parts.hour, minute: parts.minute, second: parts.second,
-    millisecond: parts.millisecond, adjustShortYear: true,
+    millisecond: parts.millisecond, yearRule: OffsetShortYear,
   )
 }
+
+/// Whether years 0..99 count from 1900, as `Date.UTC` counts them.
+type YearRule =
+  | OffsetShortYear
+  | LiteralYear
 
 function utcMsComponents(
   year: Int,
@@ -548,9 +553,9 @@ function utcMsComponents(
   minute: Int,
   second: Int,
   millisecond: Int,
-  adjustShortYear: Bool,
+  yearRule: YearRule,
 ): Int {
-  let baseYear = if (adjustShortYear && year >= 0 && year <= 99) {
+  let baseYear = if (yearRule == OffsetShortYear && year >= 0 && year <= 99) {
     produce checkedAdd(left: year, right: 1900)
   } else {
     produce year
@@ -696,7 +701,7 @@ function timezoneOffsetFor(ms: Int): Int {
   let localAsUtc = utcMsComponents(
     year: local.year, month: local.month, day: local.day,
     hour: local.hour, minute: local.minute, second: local.second,
-    millisecond: local.millisecond, adjustShortYear: false,
+    millisecond: local.millisecond, yearRule: LiteralYear,
   )
   return divide(value: checkedSub(left: ms, right: localAsUtc), divisor: 60000)
 }

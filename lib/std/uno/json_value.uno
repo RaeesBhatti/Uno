@@ -447,7 +447,7 @@ function parseValue(source: JsonSource, at: Int, depth: Int): Result<Parsed<Valu
         at: next(at: start),
         depth: next(at: depth),
         members: dict.from(entries: []),
-        allowEmpty: true,
+        opening: EmptyAllowed,
       )
     }
   } else if (first == 45 || (first >= 48 && first <= 57)) {
@@ -543,15 +543,20 @@ function parseArray(
   }
 }
 
+/// Whether `}` may close the object here: not after a comma.
+type ObjectStart =
+  | EmptyAllowed
+  | MemberRequired
+
 function parseObject(
   source: JsonSource,
   at: Int,
   depth: Int,
   members: Dict<String, Value>,
-  allowEmpty: Bool,
+  opening: ObjectStart,
 ): Result<Parsed<Value>, Failure> {
   let start = skipWhitespace(source: source, at: at)
-  if (allowEmpty && byteAt(input: source.bytes, at: start) == 125) {
+  if (opening == EmptyAllowed && byteAt(input: source.bytes, at: start) == 125) {
     return Ok(Parsed(value: JsonObject(members), at: next(at: start)))
   }
   let key = try parseStringAt(source: source, at: start)
@@ -577,7 +582,7 @@ function parseObject(
           at: next(at: delimiterAt),
           depth: depth,
           members: extended,
-          allowEmpty: false,
+          opening: MemberRequired,
         )
       } else {
         produce failed(message: "expected ',' or '}'")

@@ -17,6 +17,7 @@ import {
   TransferPost,
   TransferStarted,
   TransferStartRejected,
+  NoExpectation,
 } from "posix:net/http"
 import "posix:net" as net
 import { type Connection, type WaitTimeout } from "posix:net"
@@ -110,7 +111,7 @@ function startRelay(
     ],
     initialBody: request.body,
     framing: ChunkedBody,
-    expectContinue: false,
+    expectation: NoExpectation,
     timeoutMilliseconds: 10000,
     maximumRequestBytes: 1048576,
     maximumResponseBytes: 1048576,

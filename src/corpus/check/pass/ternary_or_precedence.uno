@@ -1,3 +1,3 @@
-export function choose(left: Bool, right: Bool): Option<String> {
-  return left || right ? Some("yes") : None
+export function choose(left: Int, right: Int): Option<String> {
+  return left > 0 || right > 0 ? Some("yes") : None
 }

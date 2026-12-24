@@ -1,9 +1,13 @@
-function makeId<T>(flag: Bool): (x: T) => T {
-  return flag ? (x: T) => x : ((x: T) => x)
+type Switch =
+  | On
+  | Off
+
+function makeId<T>(flag: Switch): (x: T) => T {
+  return flag == On ? (x: T) => x : ((x: T) => x)
 }
 
 function maybe(): Option<(x: Int) => Int> {
-  return Some(makeId(flag: true))
+  return Some(makeId(flag: On))
 }
 
 export function main(): Int {

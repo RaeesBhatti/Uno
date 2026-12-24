@@ -23,6 +23,7 @@ import {
   RegistrationClosed,
   RegistrationCloseFailed,
   ReactorClosed,
+  WatchActive,
 } from "posix:net"
 import "posix:path" as path
 import "posix:process" as process
@@ -324,7 +325,7 @@ function runProcess(
   return match net.watchWriteChannel(
     reactor: reactor,
     channel: stdin,
-    active: true,
+    watch: WatchActive,
   ) {
     Watching(=next) => writeInput(
       reactor: next,

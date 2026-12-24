@@ -1,5 +1,5 @@
-function choose(condition: Bool): Int {
-  let answer = if (condition) {
+function choose(condition: Int): Int {
+  let answer = if (condition > 0) {
     let selected = 0
     produce selected
   } else {
@@ -7,4 +7,4 @@ function choose(condition: Bool): Int {
   }
   return answer
 }
-export function main(): Int { return choose(condition: true) }
+export function main(): Int { return choose(condition: 1) }

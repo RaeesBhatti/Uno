@@ -8,7 +8,7 @@ import "posix:net/http" as httpServer
 import { type =Server, HttpRequest } from "posix:net/http"
 import "posix:io" as io
 import "posix:net" as net
-import { type =Reactor, type ReadChannel, ReadChannelReady } from "posix:net"
+import { type =Reactor, type ReadChannel, ReadChannelReady, HungUp } from "posix:net"
 import "posix:parallel" as parallel
 import { type =ThreadPool } from "posix:parallel"
 import "posix:net/tcp" as socket
@@ -91,7 +91,7 @@ function waitForCancel(token: CancelToken, ready: SendTicket<Int>): Check {
         Ready(reactor: =next, event: event) => {
           stopReactor(reactor: next, input: input)
           produce match event {
-            ReadChannelReady(channel: _, closed: true) => Passed,
+            ReadChannelReady(channel: _, closed: HungUp) => Passed,
             _ => Failed,
           }
         },

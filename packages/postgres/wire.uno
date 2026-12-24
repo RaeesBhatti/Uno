@@ -29,7 +29,11 @@ export type BatchStatement = BatchStatement(
   parameters: List<Parameter>,
 )
 
-export type Field = Field(name: String, typeOid: Int, textFormat: Bool)
+export type ColumnFormat =
+  | TextFormat
+  | BinaryFormat
+
+export type Field = Field(name: String, typeOid: Int, format: ColumnFormat)
 
 export type ErrorField = ErrorField(code: Int, value: String)
 
@@ -1131,7 +1135,7 @@ function decodeFieldItemsRange(
     end: end,
     remaining: left,
     acc: list.prepend(
-      item: Field(name: name.value, typeOid: typeOid, textFormat: format == 0),
+      item: Field(name: name.value, typeOid: typeOid, format: format == 0 ? TextFormat : BinaryFormat),
       onto: acc,
     ),
   )

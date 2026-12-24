@@ -973,7 +973,7 @@ extern "<string.h>" for posix {
 
 type CaseMapping = | Lower | Upper
 
-type CaseChunk = CaseChunk(encoded: Bytes, next: Int, precededByCased: Bool)
+type CaseChunk = CaseChunk(encoded: Bytes, next: Int, precededByCased: PropertyMembership)
 
 function rawToLowerCase(of: String): String {
   return caseMap(of: of, mapping: Lower)
@@ -989,10 +989,10 @@ function caseMap(of: String, mapping: CaseMapping): String {
   let encoded = bytes.fromUtf8(of: of)
   // Code-point length is cached by the runtime. Equality with byte length
   // identifies all-ASCII text without consulting any Unicode tables.
-  let ascii = rawLength(of: of) == length
+  let encoding = rawLength(of: of) == length ? AsciiOnly : AnyUnicode
   let chunks = caseChunks(
-    encoded: encoded, at: 0, length: length, ascii: ascii, mapping: mapping,
-    precededByCased: false, reversed: [],
+    encoded: encoded, at: 0, length: length, encoding: encoding, mapping: mapping,
+    precededByCased: PropertyAbsent, reversed: [],
   )
   return match bytes.toUtf8(of: bytes.concatAll(chunks: list.reverse(of: chunks))) {
     Some(value) => value,
@@ -1000,9 +1000,13 @@ function caseMap(of: String, mapping: CaseMapping): String {
   }
 }
 
+type TextEncoding =
+  | AsciiOnly
+  | AnyUnicode
+
 function caseChunks(
-  encoded: Bytes, at: Int, length: Int, ascii: Bool, mapping: CaseMapping,
-  precededByCased: Bool, reversed: List<Bytes>,
+  encoded: Bytes, at: Int, length: Int, encoding: TextEncoding, mapping: CaseMapping,
+  precededByCased: PropertyMembership, reversed: List<Bytes>,
 ): List<Bytes> {
   if (at >= length) { return reversed }
   let end = if (minus(left: length, right: at) > 1024) {
@@ -1011,7 +1015,7 @@ function caseChunks(
   // Each input scalar expands to at most three times its UTF-8 length.
   // A final scalar can cross the nominal chunk boundary by three bytes.
   let span = minus(left: end, right: at)
-  let capacity = if (ascii) {
+  let capacity = if (encoding == AsciiOnly) {
     produce plus(left: span, right: 1)
   } else {
     let expanded = match span * 3 { Ok(value) => value, Err(_) => panic("Case mapping chunk size overflow") }
@@ -1029,10 +1033,10 @@ function caseChunks(
       storage: storage, reservation: reservation, at: 0, capacity: capacity,
     ),
   }
-  let chunk = if (ascii) {
+  let chunk = if (encoding == AsciiOnly) {
     produce CaseChunk(
       encoded: caseAscii(encoded: encoded, at: at, end: end, mapping: mapping, builder: builder),
-      next: end, precededByCased: false,
+      next: end, precededByCased: PropertyAbsent,
     )
   } else {
     produce match mapping {
@@ -1044,7 +1048,7 @@ function caseChunks(
     }
   }
   return caseChunks(
-    encoded: encoded, at: chunk.next, length: length, ascii: ascii, mapping: mapping,
+    encoded: encoded, at: chunk.next, length: length, encoding: encoding, mapping: mapping,
     precededByCased: chunk.precededByCased,
     reversed: list.prepend(item: chunk.encoded, onto: reversed),
   )
@@ -1065,14 +1069,14 @@ function asciiCase(of: Int, mapping: CaseMapping): Int {
 
 function lowercaseUnicode(
   encoded: Bytes, at: Int, end: Int, length: Int,
-  precededByCased: Bool, builder: =CaseBuffer,
+  precededByCased: PropertyMembership, builder: =CaseBuffer,
 ): CaseChunk {
   if (at >= end) {
     return CaseChunk(encoded: caseFinish(builder: builder), next: at, precededByCased: precededByCased)
   }
   let scalar = scalarAt(encoded: encoded, at: at)
   let next = plus(left: at, right: utf8Width(lead: byteAt(encoded: encoded, at: at)))
-  let lowered = if (scalar == 931 && precededByCased && lowercaseFollowedByCased(encoded: encoded, at: next, length: length) == PropertyAbsent) {
+  let lowered = if (scalar == 931 && precededByCased == PropertyPresent && lowercaseFollowedByCased(encoded: encoded, at: next, length: length) == PropertyAbsent) {
     produce 962
   } else if (scalar < 128) {
     produce asciiCase(of: scalar, mapping: Lower)
@@ -1087,7 +1091,7 @@ function lowercaseUnicode(
   // Case_Ignorable wins when a scalar has both properties (e.g. U+0345).
   let cased = if (caseTables.isCaseIgnorable(of: scalar) == PropertyPresent) {
     produce precededByCased
-  } else { produce caseTables.isCased(of: scalar) == PropertyPresent }
+  } else { produce caseTables.isCased(of: scalar) }
   return lowercaseUnicode(
     encoded: encoded, at: next, end: end, length: length,
     precededByCased: cased, builder: written,
@@ -1097,7 +1101,7 @@ function lowercaseUnicode(
 // Uppercasing is context-free: no locale rules and no Final_Sigma analogue.
 function uppercaseUnicode(encoded: Bytes, at: Int, end: Int, builder: =CaseBuffer): CaseChunk {
   if (at >= end) {
-    return CaseChunk(encoded: caseFinish(builder: builder), next: at, precededByCased: false)
+    return CaseChunk(encoded: caseFinish(builder: builder), next: at, precededByCased: PropertyAbsent)
   }
   let scalar = scalarAt(encoded: encoded, at: at)
   let next = plus(left: at, right: utf8Width(lead: byteAt(encoded: encoded, at: at)))

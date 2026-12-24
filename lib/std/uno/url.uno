@@ -113,7 +113,7 @@ export function serialize(url: Url, fragment: FragmentPolicy): Result<String, Ar
   let out = url.scheme + ":"
   return match url.host {
     None => {
-      let withPath = try appendPathSerial(out, url, hostNull: true)
+      let withPath = try appendPathSerial(out, url, presence: HostAbsent)
       let withQuery = appendQuery(out: withPath, query: url.query)
 
       produce match fragment {
@@ -124,7 +124,7 @@ export function serialize(url: Url, fragment: FragmentPolicy): Result<String, Ar
     Some(h) => {
       let authority = try serializeAuthority(url, hostValue: h)
       let withAuth = out + "//" + authority
-      let withPath = try appendPathSerial(out: withAuth, url, hostNull: false)
+      let withPath = try appendPathSerial(out: withAuth, url, presence: HostPresent)
       let withQuery = appendQuery(out: withPath, query: url.query)
 
       produce match fragment {
@@ -247,15 +247,23 @@ type State =
   | Finished
   | Fail(UrlError)
 
+type Sighting =
+  | Seen
+  | NotSeen
+
+type HostBrackets =
+  | InsideBrackets
+  | OutsideBrackets
+
 type Parser =
   | Parser(
     input: String,
     pointer: Int,
     state: State,
     buffer: String,
-    atSignSeen: Bool,
-    passwordTokenSeen: Bool,
-    insideBrackets: Bool,
+    atSign: Sighting,
+    passwordToken: Sighting,
+    brackets: HostBrackets,
     url: Url,
     base: Option<Url>,
   )
@@ -268,9 +276,9 @@ function basicParse(input: String, base: Option<Url>): Result<Url, UrlError> {
     pointer: 0,
     state: SchemeStart,
     buffer: "",
-    atSignSeen: false,
-    passwordTokenSeen: false,
-    insideBrackets: false,
+    atSign: NotSeen,
+    passwordToken: NotSeen,
+    brackets: OutsideBrackets,
     url: emptyUrl,
     base,
   )
@@ -324,9 +332,9 @@ function advance(p: Parser): Parser {
       pointer: next,
       state: p.state,
       buffer: p.buffer,
-      atSignSeen: p.atSignSeen,
-      passwordTokenSeen: p.passwordTokenSeen,
-      insideBrackets: p.insideBrackets,
+      atSign: p.atSign,
+      passwordToken: p.passwordToken,
+      brackets: p.brackets,
       url: p.url,
       base: p.base,
     ),
@@ -339,9 +347,9 @@ function withState(p: Parser, state: State): Parser {
     pointer: p.pointer,
     state,
     buffer: p.buffer,
-    atSignSeen: p.atSignSeen,
-    passwordTokenSeen: p.passwordTokenSeen,
-    insideBrackets: p.insideBrackets,
+    atSign: p.atSign,
+    passwordToken: p.passwordToken,
+    brackets: p.brackets,
     url: p.url,
     base: p.base,
   )
@@ -353,9 +361,9 @@ function withBuffer(p: Parser, buffer: String): Parser {
     pointer: p.pointer,
     state: p.state,
     buffer,
-    atSignSeen: p.atSignSeen,
-    passwordTokenSeen: p.passwordTokenSeen,
-    insideBrackets: p.insideBrackets,
+    atSign: p.atSign,
+    passwordToken: p.passwordToken,
+    brackets: p.brackets,
     url: p.url,
     base: p.base,
   )
@@ -367,9 +375,9 @@ function withUrl(p: Parser, url: Url): Parser {
     pointer: p.pointer,
     state: p.state,
     buffer: p.buffer,
-    atSignSeen: p.atSignSeen,
-    passwordTokenSeen: p.passwordTokenSeen,
-    insideBrackets: p.insideBrackets,
+    atSign: p.atSign,
+    passwordToken: p.passwordToken,
+    brackets: p.brackets,
     url,
     base: p.base,
   )
@@ -377,18 +385,18 @@ function withUrl(p: Parser, url: Url): Parser {
 
 function setFlags(
   p: Parser,
-  atSignSeen: Bool,
-  passwordTokenSeen: Bool,
-  insideBrackets: Bool,
+  atSign: Sighting,
+  passwordToken: Sighting,
+  brackets: HostBrackets,
 ): Parser {
   return Parser(
     input: p.input,
     pointer: p.pointer,
     state: p.state,
     buffer: p.buffer,
-    atSignSeen,
-    passwordTokenSeen,
-    insideBrackets,
+    atSign,
+    passwordToken,
+    brackets,
     url: p.url,
     base: p.base,
   )
@@ -493,9 +501,9 @@ function stepScheme(p: Parser, c: String): Parser {
         pointer: 0,
         state: NoScheme,
         buffer: "",
-        atSignSeen: false,
-        passwordTokenSeen: false,
-        insideBrackets: false,
+        atSign: NotSeen,
+        passwordToken: NotSeen,
+        brackets: OutsideBrackets,
         url: emptyUrl,
         base: p2.base,
       )
@@ -688,16 +696,16 @@ function stepSpecialAuthorityIgnoreSlashes(p: Parser, c: String): Parser {
 
 function stepAuthority(p: Parser, c: String): Parser {
   if (c == "@") {
-    let p1 = if (p.atSignSeen) {
+    let p1 = if (p.atSign == Seen) {
       produce withBuffer(p, buffer: "%40" + p.buffer)
     } else {
       produce p
     }
     let p2 = setFlags(
       p: p1,
-      atSignSeen: true,
-      passwordTokenSeen: p1.passwordTokenSeen,
-      insideBrackets: p1.insideBrackets,
+      atSign: Seen,
+      passwordToken: p1.passwordToken,
+      brackets: p1.brackets,
     )
     let applied = applyUserinfoBuffer(p: p2)
 
@@ -716,7 +724,7 @@ function stepAuthority(p: Parser, c: String): Parser {
 }
 
 function authorityDelimiter(p: Parser): Parser {
-  if (p.atSignSeen && string.length(of: p.buffer) == 0) {
+  if (p.atSign == Seen && string.length(of: p.buffer) == 0) {
     return withState(p, state: Fail(UrlHostMissing))
   }
 
@@ -751,12 +759,12 @@ function applyUserinfoFrom(p: Parser, from: Int, username: String, password: Str
     Err(hit) => failArith(p, error: hit),
     Ok(nextFrom) => {
       let ch = string.slice(of: p.buffer, from, to: nextFrom)
-      if (ch == ":" && !p.passwordTokenSeen) {
+      if (ch == ":" && p.passwordToken == NotSeen) {
         let p1 = setFlags(
           p,
-          atSignSeen: p.atSignSeen,
-          passwordTokenSeen: true,
-          insideBrackets: p.insideBrackets,
+          atSign: p.atSign,
+          passwordToken: Seen,
+          brackets: p.brackets,
         )
         produce applyUserinfoFrom(p: p1, from: nextFrom, username, password)
       }
@@ -764,7 +772,7 @@ function applyUserinfoFrom(p: Parser, from: Int, username: String, password: Str
       produce match percent.percentEncode(input: ch, set: EncodeUserinfo) {
         Err(noted) => failArith(p, error: noted),
         Ok(encoded) => {
-          if (p.passwordTokenSeen) {
+          if (p.passwordToken == Seen) {
             produce applyUserinfoFrom(p, from: nextFrom, username, password: password + encoded)
           }
 
@@ -782,16 +790,16 @@ function rewindBy(p: Parser, n: Int): Parser {
       pointer: ptr,
       state: p.state,
       buffer: p.buffer,
-      atSignSeen: p.atSignSeen,
-      passwordTokenSeen: p.passwordTokenSeen,
-      insideBrackets: p.insideBrackets,
+      atSign: p.atSign,
+      passwordToken: p.passwordToken,
+      brackets: p.brackets,
       url: p.url,
       base: p.base,
     ),
   }
 }
 function stepHost(p: Parser, c: String): Parser {
-  if (c == ":" && !p.insideBrackets) {
+  if (c == ":" && p.brackets == OutsideBrackets) {
     if (string.length(of: p.buffer) == 0) {
       return withState(p, state: Fail(UrlHostMissing))
     }
@@ -818,19 +826,19 @@ function stepHost(p: Parser, c: String): Parser {
   }
 
   let inside = if (c == "[") {
-    produce true
+    produce InsideBrackets
   } else {
     if (c == "]") {
-      produce false
+      produce OutsideBrackets
     }
 
-    produce p.insideBrackets
+    produce p.brackets
   }
   let p1 = setFlags(
     p,
-    atSignSeen: p.atSignSeen,
-    passwordTokenSeen: p.passwordTokenSeen,
-    insideBrackets: inside,
+    atSign: p.atSign,
+    passwordToken: p.passwordToken,
+    brackets: inside,
   )
 
   return p1 |> withBuffer(buffer: p1.buffer + c) |> advance
@@ -1295,7 +1303,11 @@ function serializeAuthority(url: Url, hostValue: Host): Result<String, ArithErro
 
   return Ok(cred + h + port)
 }
-function appendPathSerial(out: String, url: Url, hostNull: Bool): Result<String, ArithError> {
+type HostPresence =
+  | HostAbsent
+  | HostPresent
+
+function appendPathSerial(out: String, url: Url, presence: HostPresence): Result<String, ArithError> {
   return match url.path {
     PathOpaque(s) => Ok(out + s),
     PathList(segs) => {
@@ -1305,7 +1317,7 @@ function appendPathSerial(out: String, url: Url, hostNull: Bool): Result<String,
       }
 
       let n = try list.length(of: segs)
-      if (hostNull && n > 1) {
+      if (presence == HostAbsent && n > 1) {
         produce match list.head(of: segs) {
           Some("") => {
             // prevent accidental authority

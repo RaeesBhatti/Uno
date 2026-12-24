@@ -118,6 +118,10 @@ import {
   Readable,
   Writable,
   ReadableAndWritable,
+  IsReady,
+  NotReady,
+  HungUp,
+  StillOpen,
 } from "posix:net"
 import { type SystemError, SystemError, TimedOut } from "posix:system"
 
@@ -932,7 +936,7 @@ function channelName(channel: String): Result<String, PostgresError> {
   }
   return if (validChannelCharacters(
     characters: string.codePoints(of: channel),
-    first: true,
+    first: FirstCharacter,
   ) == 1) {
     produce Ok(channel)
   } else {
@@ -940,16 +944,20 @@ function channelName(channel: String): Result<String, PostgresError> {
   }
 }
 
-function validChannelCharacters(characters: List<Int>, first: Bool): Int {
+type CharacterPosition =
+  | FirstCharacter
+  | LaterCharacter
+
+function validChannelCharacters(characters: List<Int>, first: CharacterPosition): Int {
   return match characters {
     [] => 1,
     [character, ...rest] => if (
       (character >= 65 && character <= 90)
       || (character >= 97 && character <= 122)
       || character == 95
-      || (!first && character >= 48 && character <= 57)
+      || (first == LaterCharacter && character >= 48 && character <= 57)
     ) {
-      produce validChannelCharacters(characters: rest, first: false)
+      produce validChannelCharacters(characters: rest, first: LaterCharacter)
     } else {
       produce 0
     },
@@ -1102,7 +1110,7 @@ function eventFor(connection: Connection, event: Event): Result<Event, PostgresE
   return match clock.sleepMilliseconds(milliseconds: 1) {
     Err(error) => Err(Transport(error: error)),
     Ok(_) => Ok(ConnectionReady(
-      connection: connection, readable: true, writable: true, closed: false,
+      connection: connection, readable: IsReady, writable: IsReady, closed: StillOpen,
     )),
   }
 }
@@ -1166,7 +1174,7 @@ export function pollListener(
       let waiting = receivedInto(session: session, buffer: buffer, pending: noNotifications)
       let ready = match event {
         ConnectionReady(connection, readable, _, closed) => (
-          connection == tcp.connection(handle: session.socket) && (readable || closed)
+          connection == tcp.connection(handle: session.socket) && (readable == IsReady || closed == HungUp)
         ),
         _ => false,
       }
@@ -1248,7 +1256,7 @@ function readListener(
           ),
           event: ConnectionReady(
             connection: tcp.connection(handle: session.socket),
-            readable: true, writable: false, closed: false,
+            readable: IsReady, writable: NotReady, closed: StillOpen,
           ),
         )
       }
@@ -1939,7 +1947,7 @@ export function queryBatch(
               pool: pool,
               contents: contents,
               writeOffset: 0,
-              watchingWrite: false,
+              interest: AwaitingRead,
               buffer: buffer,
               readOffset: 0,
               state: initialState,
@@ -2085,13 +2093,17 @@ function runCommand(
           pending: pending,
           pool: pool,
           command: command,
-          acknowledged: false,
+          acknowledgement: Unacknowledged,
           rejected: None,
         ),
       }
     },
   }
 }
+
+type Acknowledgement =
+  | Acknowledged
+  | Unacknowledged
 
 /// Read through ReadyForQuery, so the next request starts synchronized after
 /// both success and an SQL error.
@@ -2102,7 +2114,7 @@ function collectCommand(
   pending: NotificationQueue,
   pool: Option<Identity>,
   command: StatementCommand,
-  acknowledged: Bool,
+  acknowledgement: Acknowledgement,
   rejected: Option<List<ErrorField>>,
 ): =CommandStep {
   return match receiveAt(link: link, buffer: buffer, offset: offset) {
@@ -2115,7 +2127,7 @@ function collectCommand(
         pending: pending,
         pool: pool,
         command: command,
-        acknowledged: acknowledged,
+        acknowledgement: acknowledgement,
         rejected: rejected,
       ),
       ErrorResponse(fields) => collectCommand(
@@ -2125,7 +2137,7 @@ function collectCommand(
         pending: pending,
         pool: pool,
         command: command,
-        acknowledged: acknowledged,
+        acknowledgement: acknowledgement,
         rejected: Some(fields),
       ),
       ReadyForQuery(status) => {
@@ -2138,7 +2150,7 @@ function collectCommand(
             ),
             fields: fields,
           ),
-          None => if (acknowledged) {
+          None => if (acknowledgement == Acknowledged) {
             produce CommandSucceeded(
               client: Client(
                 link: next, buffer: rest, transactionStatus: status,
@@ -2161,7 +2173,7 @@ function collectCommand(
           pending: pending,
           pool: pool,
           command: command,
-          acknowledged: true,
+          acknowledgement: Acknowledged,
           rejected: rejected,
         )
       } else {
@@ -2177,7 +2189,7 @@ function collectCommand(
             pending: queued,
             pool: pool,
             command: command,
-            acknowledged: acknowledged,
+            acknowledgement: acknowledgement,
             rejected: rejected,
           ),
           Err(error) => {
@@ -2425,13 +2437,13 @@ function pollSharedOperation(
       )
     } else {
       produce match phase {
-        Sending(_, _) => if (writable) {
+        Sending(_, _) => if (writable == IsReady) {
           produce startToPoll(step: driveSharedSend(
             reactor: reactor,
             idle: idle,
             operation: operation,
           ))
-        } else if (closed) {
+        } else if (closed == HungUp) {
           produce closeSharedPoll(
             reactor: reactor,
             idle: idle,
@@ -2444,7 +2456,7 @@ function pollSharedOperation(
             pool: SharedPool(idle: idle, active: Some(operation)),
           )
         },
-        Receiving => if (readable || closed) {
+        Receiving => if (readable == IsReady || closed == HungUp) {
           produce readSharedAvailable(
             reactor: reactor,
             idle: idle,
@@ -3447,17 +3459,21 @@ function completeBatchStatement(
   }
 }
 
+type SendState =
+  | SendComplete
+  | SendOutstanding
+
 function stepBatchMessage(
   state: BatchState,
   message: BackendMessage,
-  writeComplete: Bool,
+  sendState: SendState,
 ): BatchStepOutcome {
   return match message {
     NoticeResponse(_) | ParameterStatus(_, _) => BatchContinue(state: state),
     PortalSuspended => BatchProtocolError(error: Protocol(
       message: "unexpected PortalSuspended for unbounded execute",
     )),
-    ReadyForQuery(status) => if (!writeComplete) {
+    ReadyForQuery(status) => if (sendState == SendOutstanding) {
       produce BatchProtocolError(error: Protocol(
         message: "unexpected PostgreSQL ReadyForQuery before batch write completed",
       ))
@@ -3668,6 +3684,11 @@ function stepBatchMessage(
   }
 }
 
+/// Whether the reactor also watches the connection for writability.
+type WriteInterest =
+  | AwaitingWrite
+  | AwaitingRead
+
 function drivePlainBatch(
   reactor: =Reactor,
   handle: SocketHandle,
@@ -3675,13 +3696,13 @@ function drivePlainBatch(
   pool: Option<Identity>,
   contents: Bytes,
   writeOffset: Int,
-  watchingWrite: Bool,
+  interest: WriteInterest,
   buffer: Bytes,
   readOffset: Int,
   state: BatchState,
 ): =BatchQueryStep {
   let totalWrite = bytes.length(of: contents)
-  let writeComplete = writeOffset >= totalWrite
+  let sendState = writeOffset >= totalWrite ? SendComplete : SendOutstanding
   return match wire.decodeAt(buffer: buffer, offset: readOffset) {
     DecodeFailedAt(error) => {
       abandonReactor(reactor: reactor)
@@ -3690,7 +3711,7 @@ function drivePlainBatch(
     DecodedAt(message, nextReadOffset) => match stepBatchMessage(
       state: state,
       message: message,
-      writeComplete: writeComplete,
+      sendState: sendState,
     ) {
       BatchContinue(nextState) => drivePlainBatch(
         reactor: reactor,
@@ -3699,7 +3720,7 @@ function drivePlainBatch(
         pool: pool,
         contents: contents,
         writeOffset: writeOffset,
-        watchingWrite: watchingWrite,
+        interest: interest,
         buffer: buffer,
         readOffset: nextReadOffset,
         state: nextState,
@@ -3733,7 +3754,7 @@ function drivePlainBatch(
     NeedMoreAt => {
       let remaining = compactBuffer(buffer: buffer, offset: readOffset)
       let connection = tcp.connection(handle: handle)
-      produce if (!writeComplete) {
+      produce if (sendState == SendOutstanding) {
         produce match net.writeFrom(
           reactor: reactor,
           connection: connection,
@@ -3747,7 +3768,7 @@ function drivePlainBatch(
                 message: "PostgreSQL batch write offset overflow",
               ))
             },
-            Ok(nextWriteOffset) => if (nextWriteOffset >= totalWrite && watchingWrite) {
+            Ok(nextWriteOffset) => if (nextWriteOffset >= totalWrite && interest == AwaitingWrite) {
               produce match net.watch(
                 reactor: afterWrite,
                 connection: connection,
@@ -3764,7 +3785,7 @@ function drivePlainBatch(
                   pool: pool,
                   contents: contents,
                   writeOffset: nextWriteOffset,
-                  watchingWrite: false,
+                  interest: AwaitingRead,
                   buffer: remaining,
                   readOffset: 0,
                   state: state,
@@ -3778,7 +3799,7 @@ function drivePlainBatch(
                 pool: pool,
                 contents: contents,
                 writeOffset: nextWriteOffset,
-                watchingWrite: watchingWrite,
+                interest: interest,
                 buffer: remaining,
                 readOffset: 0,
                 state: state,
@@ -3809,7 +3830,7 @@ function drivePlainBatch(
                 pool: pool,
                 contents: contents,
                 writeOffset: writeOffset,
-                watchingWrite: watchingWrite,
+                interest: interest,
                 buffer: nextBuffer,
                 readOffset: 0,
                 state: state,
@@ -3823,7 +3844,7 @@ function drivePlainBatch(
               abandonReactor(reactor: afterRead)
               produce BatchConnectionLost(error: Transport(error: error))
             },
-            ReadWouldBlock(=afterRead) => if (watchingWrite) {
+            ReadWouldBlock(=afterRead) => if (interest == AwaitingWrite) {
               produce waitPlainBatch(
                 reactor: afterRead,
                 handle: handle,
@@ -3885,7 +3906,7 @@ function drivePlainBatch(
                 pool: pool,
                 contents: contents,
                 writeOffset: writeOffset,
-                watchingWrite: false,
+                interest: AwaitingRead,
                 buffer: nextBuffer,
                 readOffset: 0,
                 state: state,
@@ -3922,7 +3943,7 @@ function waitPlainBatch(
       pool: pool,
       contents: contents,
       writeOffset: writeOffset,
-      watchingWrite: true,
+      interest: AwaitingWrite,
       buffer: buffer,
       readOffset: 0,
       state: state,
@@ -3956,7 +3977,7 @@ function driveTlsBatchExchange(
     DecodedAt(message, nextReadOffset) => match stepBatchMessage(
       state: state,
       message: message,
-      writeComplete: false,
+      sendState: SendOutstanding,
     ) {
       BatchContinue(nextState) => driveTlsBatchExchange(
         exchange: exchange,
@@ -4034,7 +4055,7 @@ function collectTlsBatchAfterWrite(
     DecodedAt(message, nextReadOffset) => match stepBatchMessage(
       state: state,
       message: message,
-      writeComplete: true,
+      sendState: SendComplete,
     ) {
       BatchContinue(nextState) => collectTlsBatchAfterWrite(
         stream: stream,

@@ -12,6 +12,7 @@ import "file:./util.uno" as util
 import { type Pred, Yes, No } from "file:./util.uno"
 import "file:./ast.uno" as ast
 import {
+  type BoolLiteral,
   type Module,
   type Import,
   type Decl,
@@ -95,6 +96,10 @@ import {
   PCtor,
   PResolvedCtor,
   PList,
+  Linear,
+  Unrestricted,
+  Exported,
+  LitTrue,
 } from "file:./ast.uno"
 
 export type ProofReport = ProofReport(
@@ -157,7 +162,7 @@ type ProofStepFailure = ProofStepFailure(prior: List<ProofFeedback>, failure: Pr
 type Term =
   | TermVar(name: String)
   | TermInt(value: Int)
-  | TermBool(value: Bool)
+  | TermBool(value: BoolLiteral)
   | TermString(value: String)
   | TermListNil
   | TermListCons(head: Term, tail: Term)
@@ -1031,12 +1036,12 @@ function inferEqualityOperandTypes(
       Err(message) => Err(message),
       Ok(rightTy) => if (isBuiltinNone(e: left) == Yes) {
         produce match rightTy {
-          TENamed(name: "Option", args: [inner], linear: false) => Ok(OperandTypes(left: TENamed(name: "Option", args: [inner], linear: false), right: rightTy)),
+          TENamed(name: "Option", args: [inner], linear: Unrestricted) => Ok(OperandTypes(left: TENamed(name: "Option", args: [inner], linear: Unrestricted), right: rightTy)),
           _ => Err(VerifyError(message: "None requires an Option equality peer with a resolved payload type")),
         }
       } else if (isBuiltinNone(e: right) == Yes) {
         produce match leftTy {
-          TENamed(name: "Option", args: [inner], linear: false) => Ok(OperandTypes(left: leftTy, right: TENamed(name: "Option", args: [inner], linear: false))),
+          TENamed(name: "Option", args: [inner], linear: Unrestricted) => Ok(OperandTypes(left: leftTy, right: TENamed(name: "Option", args: [inner], linear: Unrestricted))),
           _ => Err(VerifyError(message: "None requires an Option equality peer with a resolved payload type")),
         }
       } else {
@@ -1070,12 +1075,12 @@ function typeEligibilityWithGenerics(
   entryModules: List<LoadedModule>,
 ): String {
   return match ty {
-    TENamed(name: name, args: [], linear: false) => if (containsString(values: generics, expected: name) == Yes) {
+    TENamed(name: name, args: [], linear: Unrestricted) => if (containsString(values: generics, expected: name) == Yes) {
       produce ""
     } else {
       produce typeEligibility(ty: ty, path: path, entryModules: entryModules, seen: [])
     },
-    TENamed(name: name, args: [item], linear: false) => if (name == "List" || name == "Option") {
+    TENamed(name: name, args: [item], linear: Unrestricted) => if (name == "List" || name == "Option") {
       produce typeEligibilityWithGenerics(ty: item, generics: generics, path: path, entryModules: entryModules)
     } else {
       produce typeEligibility(ty: ty, path: path, entryModules: entryModules, seen: [])
@@ -1126,7 +1131,7 @@ function compareParams(
 function typeKey(ty: TypeExpr, path: String, entryModules: List<LoadedModule>): Result<String, VerifyError> {
   return match ty {
     TENamed(name: "Float", args: _, linear: _) => Err(VerifyError(message: floatEqualityMessage())),
-    TENamed(name: name, args: [], linear: false) => if (
+    TENamed(name: name, args: [], linear: Unrestricted) => if (
       name == "Int" || name == "Bool" || name == "String"
     ) {
       produce Ok("primitive:" + name)
@@ -1134,9 +1139,9 @@ function typeKey(ty: TypeExpr, path: String, entryModules: List<LoadedModule>): 
       produce match resolveTypeRef(name: name, path: path, entryModules: entryModules) {
         Err(message) => Err(message),
         Ok(reference) => match reference.decl {
-          DType(name: _, linear: false, generics: [], ctors: _, exported: _, span: _) =>
+          DType(name: _, linear: Unrestricted, generics: [], ctors: _, exported: _, span: _) =>
             Ok(reference.path + "#" + reference.name),
-          DType(name: _, linear: true, generics: _, ctors: _, exported: _, span: _) =>
+          DType(name: _, linear: Linear, generics: _, ctors: _, exported: _, span: _) =>
             Err(VerifyError(message: "linear type `" + name + "` is outside the proof fragment")),
           DType(name: _, linear: _, generics: _, ctors: _, exported: _, span: _) =>
             Err(VerifyError(message: "generic ADT `" + name + "` is outside the proof fragment")),
@@ -1148,11 +1153,11 @@ function typeKey(ty: TypeExpr, path: String, entryModules: List<LoadedModule>): 
         },
       }
     },
-    TENamed(name: "Option", args: [item], linear: false) => match typeKey(ty: item, path: path, entryModules: entryModules) {
+    TENamed(name: "Option", args: [item], linear: Unrestricted) => match typeKey(ty: item, path: path, entryModules: entryModules) {
       Err(message) => Err(message),
       Ok(inner) => Ok("builtin:Option<" + inner + ">"),
     },
-    TENamed(name: "List", args: [item], linear: false) => match typeKey(ty: item, path: path, entryModules: entryModules) {
+    TENamed(name: "List", args: [item], linear: Unrestricted) => match typeKey(ty: item, path: path, entryModules: entryModules) {
       Err(message) => Err(message),
       Ok(inner) => Ok("builtin:List<" + inner + ">"),
     },
@@ -1220,13 +1225,13 @@ function typeGraphError(
   seen: List<String>,
 ): String {
   return match ty {
-    TENamed(name: "Int", args: [], linear: false) => "",
-    TENamed(name: "Bool", args: [], linear: false) => "",
-    TENamed(name: "String", args: [], linear: false) => "",
+    TENamed(name: "Int", args: [], linear: Unrestricted) => "",
+    TENamed(name: "Bool", args: [], linear: Unrestricted) => "",
+    TENamed(name: "String", args: [], linear: Unrestricted) => "",
     TENamed(name: "Float", args: _, linear: _) => "Float equality is not proof-reflecting",
-    TENamed(name: "Option", args: [item], linear: false) => typeGraphError(ty: item, path: path, typeModules: typeModules, entryModules: entryModules, seen: seen),
-    TENamed(name: "List", args: [item], linear: false) => typeGraphError(ty: item, path: path, typeModules: typeModules, entryModules: entryModules, seen: seen),
-    TENamed(name: name, args: [], linear: false) => match resolveTypeRef(name: name, path: path, entryModules: typeModules) {
+    TENamed(name: "Option", args: [item], linear: Unrestricted) => typeGraphError(ty: item, path: path, typeModules: typeModules, entryModules: entryModules, seen: seen),
+    TENamed(name: "List", args: [item], linear: Unrestricted) => typeGraphError(ty: item, path: path, typeModules: typeModules, entryModules: entryModules, seen: seen),
+    TENamed(name: name, args: [], linear: Unrestricted) => match resolveTypeRef(name: name, path: path, entryModules: typeModules) {
       Err(message) => message.message,
       Ok(reference) => {
         let key = reference.path + "#" + reference.name
@@ -1236,9 +1241,9 @@ function typeGraphError(
           produce ""
         } else {
           produce match reference.decl {
-            DType(name: _, linear: false, generics: [], ctors: ctors, exported: _, span: _) =>
+            DType(name: _, linear: Unrestricted, generics: [], ctors: ctors, exported: _, span: _) =>
               typeCtorsInEntryGraph(ctors: ctors, path: reference.path, typeModules: typeModules, entryModules: entryModules, seen: list.prepend(item: key, onto: seen)),
-            DType(name: _, linear: true, generics: _, ctors: _, exported: _, span: _) => "linear type `" + name + "` is outside the proof fragment",
+            DType(name: _, linear: Linear, generics: _, ctors: _, exported: _, span: _) => "linear type `" + name + "` is outside the proof fragment",
             DType(name: _, linear: _, generics: _, ctors: _, exported: _, span: _) => "generic ADT `" + name + "` is outside the proof fragment",
             DTypeEquation(name: _, linear: _, generics: _, rhs: _, exported: _, span: _) => "abstract representation of `" + name + "` is not inspectable",
             DTypeSubset(name: _, linear: _, generics: _, constructors: _, parent: _, exported: _, span: _) => "ADT subset `" + name + "` is outside the proof fragment",
@@ -1299,7 +1304,7 @@ function typeEligibility(
 ): String {
   return match ty {
     TENamed(name: "Float", args: _, linear: _) => floatEqualityMessage(),
-    TENamed(name: name, args: [], linear: false) => if (
+    TENamed(name: name, args: [], linear: Unrestricted) => if (
       name == "Int" || name == "Bool" || name == "String"
     ) {
       produce ""
@@ -1312,11 +1317,11 @@ function typeEligibility(
             produce ""
           } else {
             produce match reference.decl {
-              DType(name: _, linear: false, generics: [], ctors: ctors, exported: _, span: _) => match ambientConstructorIn(ctors: ctors) {
+              DType(name: _, linear: Unrestricted, generics: [], ctors: ctors, exported: _, span: _) => match ambientConstructorIn(ctors: ctors) {
                 Some(ambient) => ambientConstructorMessage(name: ambient, typeName: reference.name),
                 None => typeCtorsEligibility(ctors: ctors, path: reference.path, entryModules: entryModules, seen: list.prepend(item: key, onto: seen)),
               },
-              DType(name: _, linear: true, generics: _, ctors: _, exported: _, span: _) => "linear ADT `" + name + "` is outside the proof fragment",
+              DType(name: _, linear: Linear, generics: _, ctors: _, exported: _, span: _) => "linear ADT `" + name + "` is outside the proof fragment",
               DType(name: _, linear: _, generics: _, ctors: _, exported: _, span: _) => "generic ADT `" + name + "` is outside the proof fragment",
               DTypeEquation(name: _, linear: _, generics: _, rhs: _, exported: _, span: _) => "abstract representation of `" + name + "` is not inspectable",
               DTypeSubset(name: _, linear: _, generics: _, constructors: _, parent: _, exported: _, span: _) => "ADT subset `" + name + "` is outside the proof fragment",
@@ -1326,8 +1331,8 @@ function typeEligibility(
         },
       }
     },
-    TENamed(name: "Option", args: [item], linear: false) => typeEligibility(ty: item, path: path, entryModules: entryModules, seen: seen),
-    TENamed(name: "List", args: [item], linear: false) => typeEligibility(ty: item, path: path, entryModules: entryModules, seen: seen),
+    TENamed(name: "Option", args: [item], linear: Unrestricted) => typeEligibility(ty: item, path: path, entryModules: entryModules, seen: seen),
+    TENamed(name: "List", args: [item], linear: Unrestricted) => typeEligibility(ty: item, path: path, entryModules: entryModules, seen: seen),
     TENamed(name: name, args: _, linear: _) => "type `" + name + "` has arguments or a linear marker and is outside the proof fragment",
     TERecord(fields: _) => "anonymous record equality is outside the proof fragment",
     TEVoid => "Void is outside the proof fragment",
@@ -1592,9 +1597,9 @@ function builtinPath(): String {
 /// The proof type of a value built by `reference`'s constructor.
 function constructedType(reference: ConstructorRef): TypeExpr {
   return if (reference.path == builtinPath()) {
-    produce TENamed(name: reference.typeName, args: [TEHole], linear: false)
+    produce TENamed(name: reference.typeName, args: [TEHole], linear: Unrestricted)
   } else {
-    produce TENamed(name: qualifiedTypeName(path: reference.path, name: reference.typeName), args: [], linear: false)
+    produce TENamed(name: qualifiedTypeName(path: reference.path, name: reference.typeName), args: [], linear: Unrestricted)
   }
 }
 
@@ -1665,7 +1670,7 @@ function resolveImportedTypeGo(
 function namedTypeImported(name: String, items: List<ImportItem>): Pred {
   return match items {
     [] => No,
-    [item, ...rest] => if (item.isType && item.name == name) { produce Yes } else { produce namedTypeImported(name: name, items: rest) },
+    [item, ...rest] => if (item.isType == Yes && item.name == name) { produce Yes } else { produce namedTypeImported(name: name, items: rest) },
   }
 }
 
@@ -1675,26 +1680,26 @@ function constructorsOfType(
   entryModules: List<LoadedModule>,
 ): Result<List<ConstructorRef>, VerifyError> {
   return match ty {
-    TENamed(name: "Option", args: [item], linear: false) => Ok([
+    TENamed(name: "Option", args: [item], linear: Unrestricted) => Ok([
       builtinOptionConstructor(name: "None", item: item),
       builtinOptionConstructor(name: "Some", item: item),
     ]),
-    TENamed(name: "List", args: [item], linear: false) => Ok([
+    TENamed(name: "List", args: [item], linear: Unrestricted) => Ok([
       ConstructorRef(path: "__uno_builtin", typeName: "List", name: "Nil", decl: CtorNullary(name: "Nil")),
       ConstructorRef(
         path: "__uno_builtin",
         typeName: "List",
         name: "Cons",
         decl: CtorShape(name: "Cons", fields: [
-          CtorField(name: "head", ty: item, isPrivate: false),
-          CtorField(name: "tail", ty: TENamed(name: "List", args: [item], linear: false), isPrivate: false),
+          CtorField(name: "head", ty: item, isPrivate: No),
+          CtorField(name: "tail", ty: TENamed(name: "List", args: [item], linear: Unrestricted), isPrivate: No),
         ]),
       ),
     ]),
-    TENamed(name: name, args: [], linear: false) => match resolveTypeRef(name: name, path: path, entryModules: entryModules) {
+    TENamed(name: name, args: [], linear: Unrestricted) => match resolveTypeRef(name: name, path: path, entryModules: entryModules) {
       Err(message) => Err(message),
       Ok(reference) => match reference.decl {
-        DType(name: _, linear: false, generics: [], ctors: ctors, exported: _, span: _) => match ambientConstructorIn(ctors: ctors) {
+        DType(name: _, linear: Unrestricted, generics: [], ctors: ctors, exported: _, span: _) => match ambientConstructorIn(ctors: ctors) {
           Some(ambient) => Err(VerifyError(message: ambientConstructorMessage(name: ambient, typeName: reference.name))),
           None => Ok(list.map(
             over: constructorRefs(path: reference.path, typeName: reference.name, ctors: ctors),
@@ -1910,7 +1915,7 @@ function resolveImportedConstructorGo(
 function namedConstructorImported(name: String, items: List<ImportItem>): Pred {
   return match items {
     [] => No,
-    [item, ...rest] => if (!item.isType && item.name == name) { produce Yes } else { produce namedConstructorImported(name: name, items: rest) },
+    [item, ...rest] => if (item.isType == No && item.name == name) { produce Yes } else { produce namedConstructorImported(name: name, items: rest) },
   }
 }
 
@@ -1922,7 +1927,7 @@ function exportedConstructorDecls(name: String, path: String, decls: List<Decl>)
   return match decls {
     [] => None,
     [decl, ...rest] => match decl {
-      DType(name: typeName, linear: _, generics: _, ctors: ctors, exported: true, span: _) => match findCtor(name: name, ctors: ctors) {
+      DType(name: typeName, linear: _, generics: _, ctors: ctors, exported: Exported, span: _) => match findCtor(name: name, ctors: ctors) {
         Some(ctor) => Some(ConstructorRef(path: path, typeName: typeName, name: name, decl: ctor)),
         None => exportedConstructorDecls(name: name, path: path, decls: rest),
       },
@@ -1988,7 +1993,7 @@ function feedbackBindingsGo(
 function feedbackTypeText(ty: TypeExpr): String {
   return match ty {
     TENamed(name: name, args: args, linear: linear) => {
-      let sigil = if (linear) { produce "=" } else { produce "" }
+      let sigil = if (linear == Linear) { produce "=" } else { produce "" }
       let arguments = feedbackTypeList(args: args, acc: "", first: Yes)
       produce sigil + displayTypeName(name: name) + if (arguments == "") { produce "" } else { produce "<" + arguments + ">" }
     },
@@ -2028,7 +2033,7 @@ function feedbackTermText(term: Term): String {
   return match term {
     TermVar(name: name) => name,
     TermInt(value: value) => util.intToString(n: value),
-    TermBool(value: value) => if (value) { produce "true" } else { produce "false" },
+    TermBool(value: value) => if (value == LitTrue) { produce "true" } else { produce "false" },
     TermString(value: value) => "\"" + util.escapeLiteral(s: value) + "\"",
     TermListNil => "[]",
     TermListCons(head: head, tail: tail) => "[" + feedbackTermText(term: head) + ", ..." + feedbackTermText(term: tail) + "]",
@@ -2192,9 +2197,9 @@ function equalitiesEqual(actual: DerivedEquality, left: Term, right: Term): Pred
 
 function exprType(e: Expr, loaded: LoadedModule, context: ProofContext, entryModules: List<LoadedModule>): Result<TypeExpr, VerifyError> {
   return match e {
-    EInt(value: _, span: _) => Ok(TENamed(name: "Int", args: [], linear: false)),
-    EBool(value: _, span: _) => Ok(TENamed(name: "Bool", args: [], linear: false)),
-    EStr(value: _, span: _) => Ok(TENamed(name: "String", args: [], linear: false)),
+    EInt(value: _, span: _) => Ok(TENamed(name: "Int", args: [], linear: Unrestricted)),
+    EBool(value: _, span: _) => Ok(TENamed(name: "Bool", args: [], linear: Unrestricted)),
+    EStr(value: _, span: _) => Ok(TENamed(name: "String", args: [], linear: Unrestricted)),
     EFloat(value: _, span: _) => Err(VerifyError(message: "Float operands are outside the proof fragment")),
     EVar(name: name, span: _) => match lookupBinding(name: name, context: context) {
       Some(binding) => Ok(binding.ty),
@@ -2205,11 +2210,11 @@ function exprType(e: Expr, loaded: LoadedModule, context: ProofContext, entryMod
     },
     EList(items: items, span: _) => match exprTypeList(items: items, loaded: loaded, context: context, entryModules: entryModules) {
       Err(message) => Err(message),
-      Ok(item) => Ok(TENamed(name: "List", args: [item], linear: false)),
+      Ok(item) => Ok(TENamed(name: "List", args: [item], linear: Unrestricted)),
     },
     ECall(callee: callee, args: args, span: _) => match resolveFunction(callee: callee, loaded: loaded, entryModules: entryModules) {
       Ok(reference) => match reference.decl {
-        DFunction(name: _, generics: generics, params: params, ret: ret, body: _, exported: _, isAsync: false, span: _) => match callArguments(params: params, args: args,) {
+        DFunction(name: _, generics: generics, params: params, ret: ret, body: _, exported: _, isAsync: No, span: _) => match callArguments(params: params, args: args,) {
           Err(message) => Err(message),
           // Every argument is checked against its (module-qualified) source
           // parameter type, generic or not.
@@ -2225,7 +2230,7 @@ function exprType(e: Expr, loaded: LoadedModule, context: ProofContext, entryMod
             Ok(substitution) => Ok(substituteType(ty: ret, substitution: substitution)),
           },
         },
-        DFunction(name: name, generics: _, params: _, ret: _, body: _, exported: _, isAsync: true, span: _) => Err(VerifyError(message: "async function `" + name + "` is not proof eligible")),
+        DFunction(name: name, generics: _, params: _, ret: _, body: _, exported: _, isAsync: Yes, span: _) => Err(VerifyError(message: "async function `" + name + "` is not proof eligible")),
         _ => Err(VerifyError(message: "resolved call is not an ordinary source function")),
       },
       Err(_) => match resolveConstructorCall(callee: callee, loaded: loaded, entryModules: entryModules) {
@@ -2236,7 +2241,7 @@ function exprType(e: Expr, loaded: LoadedModule, context: ProofContext, entryMod
             produce match arguments {
               [value] => match exprType(e: value, loaded: loaded, context: context, entryModules: entryModules) {
                 Err(message) => Err(message),
-                Ok(item) => Ok(TENamed(name: "Option", args: [item], linear: false)),
+                Ok(item) => Ok(TENamed(name: "Option", args: [item], linear: Unrestricted)),
               },
               _ => Err(VerifyError(message: "Some takes exactly one payload")),
             }
@@ -2414,7 +2419,7 @@ function inferTypePattern(
   entryModules: List<LoadedModule>,
 ): Result<List<TypeSubstitution>, VerifyError> {
   return match expected {
-    TENamed(name: name, args: [], linear: false) => if (containsString(values: generics, expected: name) == Yes) {
+    TENamed(name: name, args: [], linear: Unrestricted) => if (containsString(values: generics, expected: name) == Yes) {
       produce match actual {
         TEHole => Ok(substitution),
         _ => match findTypeSubstitution(name: name, substitution: substitution) {
@@ -2563,7 +2568,7 @@ function typeExprListShapeEqual(left: List<TypeExpr>, right: List<TypeExpr>): Pr
 
 function substituteType(ty: TypeExpr, substitution: List<TypeSubstitution>): TypeExpr {
   return match ty {
-    TENamed(name: name, args: [], linear: false) => match findTypeSubstitution(name: name, substitution: substitution) {
+    TENamed(name: name, args: [], linear: Unrestricted) => match findTypeSubstitution(name: name, substitution: substitution) {
       Some(entry) => entry.ty,
       None => ty,
     },
@@ -2600,10 +2605,10 @@ function substituteParams(params: List<Param>, substitution: List<TypeSubstituti
 
 function fieldType(baseType: TypeExpr, field: String, path: String, typeModules: List<LoadedModule>): Result<TypeExpr, VerifyError> {
   return match baseType {
-    TENamed(name: name, args: [], linear: false) => match resolveTypeRef(name: name, path: path, entryModules: typeModules) {
+    TENamed(name: name, args: [], linear: Unrestricted) => match resolveTypeRef(name: name, path: path, entryModules: typeModules) {
       Err(message) => Err(message),
       Ok(reference) => match reference.decl {
-        DType(name: _, linear: false, generics: [], ctors: [CtorShape(name: _, fields: fields)], exported: _, span: _) => match fieldTypeInFields(name: field, fields: fields) {
+        DType(name: _, linear: Unrestricted, generics: [], ctors: [CtorShape(name: _, fields: fields)], exported: _, span: _) => match fieldTypeInFields(name: field, fields: fields) {
           None => Err(VerifyError(message: "field `" + field + "` is not in the single-constructor type `" + name + "`")),
           Some(ty) => Ok(qualifyType(ty: ty, path: reference.path, modules: typeModules, generics: [])),
         },
@@ -2626,7 +2631,7 @@ function fieldIndex(path: String, typeName: String, constructorName: String, fie
     None => None,
     Some(loaded) => match localTypeDecl(name: typeName, loaded: loaded) {
       None => None,
-      Some(DType(name: _, linear: false, generics: [], ctors: ctors, exported: _, span: _)) => fieldIndexInCtors(constructorName: constructorName, field: field, ctors: ctors),
+      Some(DType(name: _, linear: Unrestricted, generics: [], ctors: ctors, exported: _, span: _)) => fieldIndexInCtors(constructorName: constructorName, field: field, ctors: ctors),
       Some(_) => None,
     },
   }
@@ -2793,7 +2798,7 @@ function specifiedListPrimitive(
       produce match params {
         [only] => if (
           only.name == "of" && listOfTypeVariable(ty: only.ty, expected: generic) == Yes
-            && typeExprShapeEqual(left: ret, right: TENamed(name: "Int", args: [], linear: false)) == Yes
+            && typeExprShapeEqual(left: ret, right: TENamed(name: "Int", args: [], linear: Unrestricted)) == Yes
         ) { produce Yes } else { produce No },
         _ => No,
       }
@@ -2806,27 +2811,27 @@ function specifiedListPrimitive(
 
 function bareTypeVariable(ty: TypeExpr, expected: String): Pred {
   return match ty {
-    TENamed(name: name, args: [], linear: false) => if (name == expected) { produce Yes } else { produce No },
+    TENamed(name: name, args: [], linear: Unrestricted) => if (name == expected) { produce Yes } else { produce No },
     _ => No,
   }
 }
 
 function listOfTypeVariable(ty: TypeExpr, expected: String): Pred {
   return match ty {
-    TENamed(name: "List", args: [item], linear: false) => bareTypeVariable(ty: item, expected: expected),
+    TENamed(name: "List", args: [item], linear: Unrestricted) => bareTypeVariable(ty: item, expected: expected),
     _ => No,
   }
 }
 
 function localFunction(name: String, loaded: LoadedModule): Option<FunctionRef> {
-  return localFunctionDecls(name: name, loaded: loaded, decls: loaded.module.decls, exportedOnly: false)
+  return localFunctionDecls(name: name, loaded: loaded, decls: loaded.module.decls, exportedOnly: No)
 }
 
-function localFunctionDecls(name: String, loaded: LoadedModule, decls: List<Decl>, exportedOnly: Bool): Option<FunctionRef> {
+function localFunctionDecls(name: String, loaded: LoadedModule, decls: List<Decl>, exportedOnly: Pred): Option<FunctionRef> {
   return match decls {
     [] => None,
     [decl, ...rest] => match decl {
-      DFunction(name: found, generics: _, params: _, ret: _, body: _, exported: exported, isAsync: _, span: _) => if (found == name && (!exportedOnly || exported)) {
+      DFunction(name: found, generics: _, params: _, ret: _, body: _, exported: exported, isAsync: _, span: _) => if (found == name && (exportedOnly == No || exported == Exported)) {
         produce Some(FunctionRef(path: loaded.path, loaded: loaded, name: name, decl: decl))
       } else { produce localFunctionDecls(name: name, loaded: loaded, decls: rest, exportedOnly: exportedOnly) },
       _ => localFunctionDecls(name: name, loaded: loaded, decls: rest, exportedOnly: exportedOnly),
@@ -2849,7 +2854,7 @@ function resolveImportedFunction(
       let targetPath = importSourcePath(imp: imp, fromPath: fromPath)
       produce match findLoaded(path: targetPath, modules: entryModules) {
         None => Err(VerifyError(message: "imported module `" + targetPath + "` for alias `" + alias + "` is outside the verified entry graph")),
-        Some(target) => match localFunctionDecls(name: name, loaded: target, decls: target.module.decls, exportedOnly: true) {
+        Some(target) => match localFunctionDecls(name: name, loaded: target, decls: target.module.decls, exportedOnly: Yes) {
           Some(reference) => match reference.loaded.webImplementation {
             CanonicalRuntime(path: _) => Err(VerifyError(message: "function `" + reference.path + "#" + name + "` uses a non-source target implementation")),
             SourceImplementation | OptimizedWebRuntime(path: _) => Ok(qualifyFunctionRef(reference: reference, modules: entryModules)),
@@ -2993,7 +2998,7 @@ function eligibleMatchBodies(arms: List<MatchArm>, loaded: LoadedModule, context
 
 function eligiblePattern(pat: Pattern, loaded: LoadedModule, entryModules: List<LoadedModule>): Option<VerifyError> {
   return match pat {
-    PBind(name: _, linear: false) => None,
+    PBind(name: _, linear: Unrestricted) => None,
     PAlias(pattern: _, name: _) => Some(VerifyError(message: "aliased patterns are outside the proof fragment")),
     PResolvedCtor(resolved: _) => Some(VerifyError(message: "source proof verification cannot consume resolved codegen constructor patterns")),
     PWild => None,
@@ -3008,7 +3013,7 @@ function eligiblePattern(pat: Pattern, loaded: LoadedModule, entryModules: List<
       },
     },
     PList(items: [], rest: None) => None,
-    PList(items: [PBind(name: _, linear: false)], rest: Some(_)) => None,
+    PList(items: [PBind(name: _, linear: Unrestricted)], rest: Some(_)) => None,
     PList(items: [PWild], rest: Some(_)) => None,
     _ => Some(VerifyError(message: "literal, list, and nested patterns are outside the proof fragment")),
   }
@@ -3020,7 +3025,7 @@ function patternArityError(patterns: List<Pattern>, fields: List<TypeExpr>): Opt
     [pat, ...rest] => match fields {
       [] => Some("constructor pattern has too many fields"),
       [_, ...restTypes] => match pat {
-        PBind(name: _, linear: false) => patternArityError(patterns: rest, fields: restTypes),
+        PBind(name: _, linear: Unrestricted) => patternArityError(patterns: rest, fields: restTypes),
         PWild => patternArityError(patterns: rest, fields: restTypes),
         _ => Some("nested constructor patterns are outside the proof fragment"),
       },
@@ -3087,7 +3092,7 @@ function eligibleFunction(
       return Err(VerifyError(message: targetOverride))
     }
     return match reference.decl {
-      DFunction(name: _, generics: generics, params: params, ret: ret, body: body, exported: _, isAsync: false, span: _) => {
+      DFunction(name: _, generics: generics, params: params, ret: ret, body: body, exported: _, isAsync: No, span: _) => {
         let signature = safeFunctionSignature(params: params, ret: ret, generics: generics, path: reference.path, entryModules: entryModules)
         produce if (signature != "") {
           produce Err(VerifyError(message: "function `" + key + "`: " + signature))
@@ -3121,7 +3126,7 @@ function eligibleFunction(
           }
         }
       },
-      DFunction(name: _, generics: _, params: _, ret: _, body: _, exported: _, isAsync: true, span: _) =>
+      DFunction(name: _, generics: _, params: _, ret: _, body: _, exported: _, isAsync: Yes, span: _) =>
         Err(VerifyError(message: "async function `" + key + "` is not proof eligible")),
       _ => Err(VerifyError(message: "`" + key + "` is not an ordinary source function")),
     }
@@ -3421,7 +3426,7 @@ function branchChild(
     PList(items: [_], rest: Some(restName)) => match argument {
       EVar(name: argumentName, span: _) => if (
         argumentName == restName
-          && match parameterTy { TENamed(name: "List", args: [_], linear: false) => true, _ => false }
+          && match parameterTy { TENamed(name: "List", args: [_], linear: Unrestricted) => true, _ => false }
       ) { produce Ok(true) } else { produce Err(VerifyError(message: "recursive argument is not the structural List tail")) },
       _ => Err(VerifyError(message: "recursive List argument must be its bound tail")),
     },
@@ -3437,7 +3442,7 @@ function childBinderTypes(patterns: List<Pattern>, types: List<TypeExpr>): Resul
     [pat, ...restPats] => match types {
       [] => Err(VerifyError(message: "constructor pattern has too many fields")),
       [ty, ...restTypes] => match pat {
-        PBind(name: name, linear: false) => match childBinderTypes(patterns: restPats, types: restTypes) {
+        PBind(name: name, linear: Unrestricted) => match childBinderTypes(patterns: restPats, types: restTypes) {
           Err(message) => Err(message),
           Ok(rest) => Ok(list.prepend(item: ChildType(name: name, ty: ty), onto: rest)),
         },
@@ -3702,7 +3707,7 @@ function evalFunctionCall(
     produce Err(VerifyError(message: "definition reduction resource limit reached; not proved"))
   } else {
       produce match reference.decl {
-      DFunction(name: name, generics: _, params: params, ret: _, body: body, exported: _, isAsync: false, span: _) => match contextForValues(params: substituteParams(params: params, substitution: substitution), values: values) {
+      DFunction(name: name, generics: _, params: params, ret: _, body: body, exported: _, isAsync: No, span: _) => match contextForValues(params: substituteParams(params: params, substitution: substitution), values: values) {
         None => Err(VerifyError(message: "call argument count does not match source definition `" + name + "`")),
         Some(context) => match functionBodyExpression(body: body) {
           None => Err(VerifyError(message: "function `" + reference.path + "#" + name + "` has unsupported body shape")),
@@ -3806,13 +3811,13 @@ function matchTermPattern(
 ): Result<Option<ProofContext>, VerifyError> {
   return match pat {
     PWild => Ok(Some(context)),
-    PBind(name: name, linear: false) => Ok(Some(bindValue(context: context, name: name, term: term, ty: TEHole, descendantOf: None))),
+    PBind(name: name, linear: Unrestricted) => Ok(Some(bindValue(context: context, name: name, term: term, ty: TEHole, descendantOf: None))),
     PCtor(name: ctorName, args: args) => {
       let reference = try resolvePatternConstructor(name: ctorName, loaded: loaded, entryModules: entryModules)
       let patterns = try proofPatternArguments(args: args, ctor: reference.decl)
       // A prelude `Some` payload has the scrutinee's instantiated item type.
       let fieldTypes = match scrutineeType {
-        TENamed(name: "Option", args: [item], linear: false) => if (isBuiltinOptionConstructor(reference: reference, name: "Some") == Yes) {
+        TENamed(name: "Option", args: [item], linear: Unrestricted) => if (isBuiltinOptionConstructor(reference: reference, name: "Some") == Yes) {
           produce [item]
         } else {
           produce constructorFields(ctor: reference.decl)
@@ -3840,7 +3845,7 @@ function matchTermPattern(
     },
     PList(items: [headPattern], rest: restName) => match term {
       TermListCons(head: head, tail: tail) => match scrutineeType {
-        TENamed(name: "List", args: [itemType], linear: false) => match bindListPattern(
+        TENamed(name: "List", args: [itemType], linear: Unrestricted) => match bindListPattern(
           headPattern: headPattern,
           head: head,
           restName: restName,
@@ -3859,7 +3864,7 @@ function matchTermPattern(
         _ => Err(VerifyError(message: "List pattern scrutinee has a non-List proof type")),
       },
       TermListSnoc(item: item, base: base) => match scrutineeType {
-        TENamed(name: "List", args: [itemType], linear: false) => match base {
+        TENamed(name: "List", args: [itemType], linear: Unrestricted) => match base {
           TermListNil => match bindListPattern(
             headPattern: headPattern,
             head: item,
@@ -3905,7 +3910,7 @@ function bindListPattern(
 ): Result<ProofContext, VerifyError> {
   let withHead = match headPattern {
     PWild => Ok(context),
-    PBind(name: name, linear: false) => if (name == "_") {
+    PBind(name: name, linear: Unrestricted) => if (name == "_") {
       produce Ok(context)
     } else if (lookupBinding(name: name, context: context) != None) {
       produce Err(VerifyError(message: "source list pattern binder shadows an existing value"))
@@ -3942,7 +3947,7 @@ function bindPatternFields(
         [] => Err(VerifyError(message: "constructor field type arity mismatch")),
         [ty, ...restTypes] => match pat {
           PWild => bindPatternFields(patterns: restPatterns, fields: restFields, types: restTypes, context: context),
-          PBind(name: name, linear: false) => bindPatternFields(
+          PBind(name: name, linear: Unrestricted) => bindPatternFields(
             patterns: restPatterns,
             fields: restFields,
             types: restTypes,
@@ -4076,7 +4081,7 @@ function exprTypeForExpected(
 ): Result<TypeExpr, VerifyError> {
   return match e {
     EList(items: [], span: _) => match expected {
-      TENamed(name: "List", args: [_], linear: false) => Ok(expected),
+      TENamed(name: "List", args: [_], linear: Unrestricted) => Ok(expected),
       _ => Err(VerifyError(message: "empty List literal has no matching List parameter type")),
     },
     _ => exprType(e: e, loaded: loaded, context: context, entryModules: entryModules),
@@ -4690,7 +4695,7 @@ function proofArmCase(pattern: Pattern): Option<ProofArmCase> {
     PList(items: [], rest: None) => Some(ProofArmCase(name: "Nil", fields: [])),
     PList(items: [head], rest: Some(tailName)) => Some(ProofArmCase(
       name: "Cons",
-      fields: [LabeledValue(label: None, value: head), LabeledValue(label: None, value: if (tailName == "_") { produce PWild } else { produce PBind(name: tailName, linear: false) })],
+      fields: [LabeledValue(label: None, value: head), LabeledValue(label: None, value: if (tailName == "_") { produce PWild } else { produce PBind(name: tailName, linear: Unrestricted) })],
     )),
     _ => None,
   }
@@ -5027,7 +5032,7 @@ function buildProofFields(
       [] => Err(VerifyError(message: "constructor pattern has too many fields")),
       [ty, ...restTypes] => {
         let shadowed = match pat {
-          PBind(name: name, linear: false) => lookupBinding(name: name, context: context) != None,
+          PBind(name: name, linear: Unrestricted) => lookupBinding(name: name, context: context) != None,
           _ => false,
         }
         produce if (shadowed) {
@@ -5042,7 +5047,7 @@ function buildProofFields(
             _ => No,
           }
           let nextContext = match pat {
-            PBind(name: name, linear: false) => bindValue(context: context, name: name, term: term, ty: ty, descendantOf: if (strict == Yes) { produce Some(parentRoot) } else { produce None }),
+            PBind(name: name, linear: Unrestricted) => bindValue(context: context, name: name, term: term, ty: ty, descendantOf: if (strict == Yes) { produce Some(parentRoot) } else { produce None }),
             _ => context,
           }
           produce match buildProofFields(

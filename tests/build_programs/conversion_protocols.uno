@@ -1,7 +1,11 @@
-export type Flag = Flag(on: Bool)
+export type Flag = Flag(state: Switch)
+
+type Switch =
+  | On
+  | Off
 
 export function toBool(of: Flag): Bool {
-  return of.on
+  return of.state == On
 }
 
 export type User = User(name: String)
@@ -11,8 +15,8 @@ export function toString(of: User): String {
 }
 
 export function main(): Int {
-  let yes = Flag(on: true)
-  let no = Flag(on: false)
+  let yes = Flag(state: On)
+  let no = Flag(state: Off)
   let greeting = `hello ${User(name: "Uno")}`
   if (yes && !no && greeting == "hello Uno") {
     return 0

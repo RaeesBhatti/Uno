@@ -75,7 +75,11 @@ type CartState = CartState(
   checkout: Pending,
 )
 
-type Overlays = Overlays(cartOpen: Bool, menuOpen: Bool, dropdown: Option<String>)
+type PanelState =
+  | PanelOpen
+  | PanelClosed
+
+type Overlays = Overlays(cart: PanelState, menu: PanelState, dropdown: Option<String>)
 
 type Model = Model(
   boot: PageState,
@@ -110,7 +114,7 @@ export function start(pageId: String, cartId: String): Result<void, BootError> {
       lineStatuses: [],
       checkout: Idle,
     ),
-    overlays: Overlays(cartOpen: false, menuOpen: false, dropdown: None),
+    overlays: Overlays(cart: PanelClosed, menu: PanelClosed, dropdown: None),
     navigation: 0,
   )
   install(initial, handle)
@@ -201,7 +205,7 @@ function handle(model: Model, kind: String, first: String, second: String, third
     "search" => submitSearch(model: model, query: first, place: second),
     "popstate" => navigate(model: closeDropdown(model: model), url: first, entry: RestoreEntry),
     "resize" => resized(model: model, width: text.parseInteger(of: first)),
-    "escape" => model.overlays.cartOpen ? closeCart(model: model) : model.overlays.menuOpen ? closeMenu(model: model) : model,
+    "escape" => model.overlays.cart == PanelOpen ? closeCart(model: model) : model.overlays.menu == PanelOpen ? closeMenu(model: model) : model,
     _ => model,
   }
 }
@@ -209,7 +213,7 @@ function handle(model: Model, kind: String, first: String, second: String, third
 /// The mobile menu closes when the window grows wider than 768px.
 function resized(model: Model, width: Option<Int>): Model {
   return match width {
-    Some(value) => value > 768 && model.overlays.menuOpen ? closeMenu(model: model) : model,
+    Some(value) => value > 768 && model.overlays.menu == PanelOpen ? closeMenu(model: model) : model,
     None => model,
   }
 }
@@ -222,7 +226,7 @@ function clicked(model: Model, action: String, value: String, name: String): Mod
   }
   return match action {
     "open-cart" => openCart(model: base),
-    "close-cart" | "backdrop" => base.overlays.cartOpen ? closeCart(model: base) : base.overlays.menuOpen ? closeMenu(model: base) : base,
+    "close-cart" | "backdrop" => base.overlays.cart == PanelOpen ? closeCart(model: base) : base.overlays.menu == PanelOpen ? closeMenu(model: base) : base,
     "open-menu" => openMenu(model: base),
     "close-menu" => closeMenu(model: base),
     "toggle-dropdown" => toggleDropdown(model: model, name: name),
@@ -253,12 +257,12 @@ function releaseFocus(place: String): void {
 
 function linkClicked(model: Model, href: String, control: String, dropdown: String): Model {
   // Links in the cart, the mobile menu and dropdown panels close them first.
-  let closed = control == "cart-link" && model.overlays.cartOpen ? closeCart(model: model) : closeOverlays(model: model)
+  let closed = control == "cart-link" && model.overlays.cart == PanelOpen ? closeCart(model: model) : closeOverlays(model: model)
   return navigate(model: dropdown == "" ? closed : closeDropdown(model: closed), url: href, entry: PushEntry)
 }
 
 function closeOverlays(model: Model): Model {
-  let withoutMenu = model.overlays.menuOpen ? closeMenu(model: model) : model
+  let withoutMenu = model.overlays.menu == PanelOpen ? closeMenu(model: model) : model
   return closeDropdown(model: withoutMenu)
 }
 
@@ -312,7 +316,9 @@ function navigate(model: Model, url: String, entry: Entry): Model {
   let sequence = increment(value: model.navigation)
   let target = locationOf(url: url, fallbackPath: "/")
   let here = currentLocation(fallbackPath: "/")
-  showLoading(model: model, target: target, entering: searchRoute(pathname: target.pathname) == InSearch && target.pathname != here.pathname)
+  if (searchRoute(pathname: target.pathname) == InSearch && target.pathname != here.pathname) {
+    showLoading(model: model, target: target)
+  }
   background(
     task: loadDocument(url: url, sequence: sequence, entry: entry),
     failed: (error: HttpClientError) => report(message: "navigation to " + url + " failed: " + error.message),
@@ -329,8 +335,8 @@ function searchRoute(pathname: String): SearchRoute {
   }
 }
 
-function showLoading(model: Model, target: Location, entering: Bool): void {
-  return entering ? setMain(html: ui.render(node: ui.frag(children: views.searchLayout(collections: model.boot.collections, location: target, content: views.searchLoading, footerNode: ui.frag(children: []))))) : void
+function showLoading(model: Model, target: Location): void {
+  return setMain(html: ui.render(node: ui.frag(children: views.searchLayout(collections: model.boot.collections, location: target, content: views.searchLoading, footerNode: ui.frag(children: [])))))
 }
 
 async function loadDocument(url: String, sequence: Int, entry: Entry): AsyncResult<void, HttpClientError> {
@@ -358,10 +364,10 @@ async function loadDocument(url: String, sequence: Int, entry: Entry): AsyncResu
     },
     Ok(state) => {
       let server = match readCart(id: "uno-cart") | Ok(value) => value | Err(_) => model.shop.server
-      produce withOverlays(model: withShop(model: withBoot(model: model, state: state), shop: shopWithStatuses(shop: shopWithServer(shop: model.shop, server: server), addStatus: "", lineStatuses: model.shop.lineStatuses)), overlays: Overlays(cartOpen: model.overlays.cartOpen, menuOpen: model.overlays.menuOpen, dropdown: None))
+      produce withOverlays(model: withShop(model: withBoot(model: model, state: state), shop: shopWithStatuses(shop: shopWithServer(shop: model.shop, server: server), addStatus: "", lineStatuses: model.shop.lineStatuses)), overlays: Overlays(cart: model.overlays.cart, menu: model.overlays.menu, dropdown: None))
     },
   }
-  let landedModel = next.overlays.menuOpen ? closeMenu(model: next) : next
+  let landedModel = next.overlays.menu == PanelOpen ? closeMenu(model: next) : next
   commit(next: landedModel)
   renderBadge(shop: landedModel.shop, currencyCode: landedModel.boot.currencyCode)
   return Ok(void)
@@ -381,37 +387,37 @@ function openMenu(model: Model): Model {
   let here = currentLocation(fallbackPath: "/")
   let query = match urlencoded.firstValue(pairs: here.params, name: "q") | Some(value) => value | None => ""
   openDialog(name: "menu", html: ui.render(node: views.dialog(name: "menu", panelClasses: views.menuPanelClasses, panel: views.mobileMenu(menu: model.boot.headerMenu, query: query))), backdrop: backdropEnter, panel: menuPanelEnter)
-  return withOverlays(model: model, overlays: Overlays(cartOpen: model.overlays.cartOpen, menuOpen: true, dropdown: model.overlays.dropdown))
+  return withOverlays(model: model, overlays: Overlays(cart: model.overlays.cart, menu: PanelOpen, dropdown: model.overlays.dropdown))
 }
 
 function closeMenu(model: Model): Model {
   closeDialog(name: "menu", backdrop: backdropLeave, panel: menuPanelLeave)
-  return withOverlays(model: model, overlays: Overlays(cartOpen: model.overlays.cartOpen, menuOpen: false, dropdown: model.overlays.dropdown))
+  return withOverlays(model: model, overlays: Overlays(cart: model.overlays.cart, menu: PanelClosed, dropdown: model.overlays.dropdown))
 }
 
 function toggleDropdown(model: Model, name: String): Model {
   let kind = match text.stripPrefix(of: name, prefix: "dropdown-") | HasPrefix(rest) => rest | NoPrefix => name
   return match model.overlays.dropdown {
-    Some(open) => open == kind ? closeDropdown(model: model) : renderDropdown(model: closeDropdown(model: model), kind: kind, open: true),
-    None => renderDropdown(model: model, kind: kind, open: true),
+    Some(open) => open == kind ? closeDropdown(model: model) : renderDropdown(model: closeDropdown(model: model), kind: kind, panelState: PanelOpen),
+    None => renderDropdown(model: model, kind: kind, panelState: PanelOpen),
   }
 }
 
 function closeDropdown(model: Model): Model {
   return match model.overlays.dropdown {
     None => model,
-    Some(kind) => renderDropdown(model: model, kind: kind, open: false),
+    Some(kind) => renderDropdown(model: model, kind: kind, panelState: PanelClosed),
   }
 }
 
-function renderDropdown(model: Model, kind: String, open: Bool): Model {
+function renderDropdown(model: Model, kind: String, panelState: PanelState): Model {
   let here = currentLocation(fallbackPath: "/")
   let isCollections = kind == "collections"
   let title = isCollections ? views.activeCollection(collections: model.boot.collections, location: here) : views.activeSort(location: here)
   let items = isCollections ? views.collectionItems(collections: model.boot.collections, location: here) : views.sortItems(location: here)
-  let panel = open ? views.dropdownPanel(items: items) : ui.frag(children: [])
+  let panel = panelState == PanelOpen ? views.dropdownPanel(items: items) : ui.frag(children: [])
   setOuter(selector: "[data-uno=dropdown-" + kind + "]", html: ui.render(node: views.dropdown(kind: kind, activeTitle: title, panel: panel)))
-  return withOverlays(model: model, overlays: Overlays(cartOpen: model.overlays.cartOpen, menuOpen: model.overlays.menuOpen, dropdown: open ? Some(kind) : None))
+  return withOverlays(model: model, overlays: Overlays(cart: model.overlays.cart, menu: model.overlays.menu, dropdown: panelState == PanelOpen ? Some(kind) : None))
 }
 
 // ---------------------------------------------------------------- toast
@@ -453,7 +459,7 @@ function refreshCart(model: Model): Model {
   let quantity = cart.totalQuantity(of: displayed(shop: model.shop, currencyCode: model.boot.currencyCode))
   let changed = quantity > 0 && quantity != model.shop.quantitySeen
   let next = changed ? withShop(model: model, shop: shopWithSeen(shop: model.shop, quantitySeen: quantity)) : model
-  if (changed && !next.overlays.cartOpen) {
+  if (changed && next.overlays.cart == PanelClosed) {
     return openCart(model: next)
   }
   renderCartPanel(model: next)
@@ -471,18 +477,18 @@ function cartPanelHtml(model: Model): String {
 }
 
 function renderCartPanel(model: Model): void {
-  return model.overlays.cartOpen ? updateDialog(name: "cart", html: cartPanelHtml(model: model)) : void
+  return model.overlays.cart == PanelOpen ? updateDialog(name: "cart", html: cartPanelHtml(model: model)) : void
 }
 
 function openCart(model: Model): Model {
-  let next = withOverlays(model: model, overlays: Overlays(cartOpen: true, menuOpen: model.overlays.menuOpen, dropdown: model.overlays.dropdown))
+  let next = withOverlays(model: model, overlays: Overlays(cart: PanelOpen, menu: model.overlays.menu, dropdown: model.overlays.dropdown))
   openDialog(name: "cart", html: ui.render(node: views.dialog(name: "cart", panelClasses: views.cartPanelClasses, panel: [ui.raw(trustedHtml: cartPanelHtml(model: next))])), backdrop: backdropEnter, panel: cartPanelEnter)
   return next
 }
 
 function closeCart(model: Model): Model {
   closeDialog(name: "cart", backdrop: backdropLeave, panel: cartPanelLeave)
-  return withOverlays(model: model, overlays: Overlays(cartOpen: false, menuOpen: model.overlays.menuOpen, dropdown: model.overlays.dropdown))
+  return withOverlays(model: model, overlays: Overlays(cart: PanelClosed, menu: model.overlays.menu, dropdown: model.overlays.dropdown))
 }
 
 /// Upstream's modal creates a cart (and its cookie) after hydration whenever

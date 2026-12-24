@@ -82,8 +82,12 @@ function exactDiv(left: Int, right: Int): Int {
   }
 }
 
-function assertTrue(condition: Bool, label: String): void {
-  if (!condition) {
+type Verdict =
+  | Holds
+  | Broken
+
+function assertTrue(condition: Verdict, label: String): void {
+  if (condition == Broken) {
     return panic("ASSERTION FAILED: " + label)
   }
   return void
@@ -503,21 +507,21 @@ function testGzipFormatSuite(
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "maximumOutputBytes"),
   }
-  assertTrue(condition: smallTooTight, label: name + " tight bound rejection")
+  assertTrue(condition: smallTooTight ? Holds : Broken, label: name + " tight bound rejection")
 
   // Bound 0 on non-empty MUST fail
   let zeroOnNonEmpty = match gzip.decompressWithFormat(bytes: cSmall, format: format, maximumOutputBytes: 0) {
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "maximumOutputBytes"),
   }
-  assertTrue(condition: zeroOnNonEmpty, label: name + " zero bound on non-empty")
+  assertTrue(condition: zeroOnNonEmpty ? Holds : Broken, label: name + " zero bound on non-empty")
 
   // Negative bound MUST fail
   let negBound = match gzip.decompressWithFormat(bytes: cSmall, format: format, maximumOutputBytes: -1) {
     Ok(_) => false,
     Err(_) => true,
   }
-  assertTrue(condition: negBound, label: name + " negative bound")
+  assertTrue(condition: negBound ? Holds : Broken, label: name + " negative bound")
 
   // 2. Streaming 1-byte chunks (both compress and decompress) + interleaved empty chunks
   let sSmallComp = match streamGzipCompress(data: smallData, level: level, format: format, pattern: [0, 1, 0, 1]) {
@@ -551,7 +555,7 @@ function testGzipFormatSuite(
     Ok(v) => v,
     Err(e) => panic(name + " stream compress 1 MiB HTML failed: " + e.message),
   }
-  assertTrue(condition: bytes.length(of: cHtml) < 20000, label: name + " 1 MiB HTML compressed well")
+  assertTrue(condition: bytes.length(of: cHtml) < 20000 ? Holds : Broken, label: name + " 1 MiB HTML compressed well")
   let dHtml = match streamGzipDecompress(
     data: cHtml,
     format: format,
@@ -572,40 +576,40 @@ function testGzipFormatSuite(
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "maximumOutputBytes"),
   }
-  assertTrue(condition: bombOneShot, label: name + " one-shot zip bomb blocked")
+  assertTrue(condition: bombOneShot ? Holds : Broken, label: name + " one-shot zip bomb blocked")
   let bombStream = match streamGzipDecompress(data: cBomb, format: format, maxBytes: 4096, pattern: [7, 13, 64]) {
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "maximumOutputBytes"),
   }
-  assertTrue(condition: bombStream, label: name + " streaming zip bomb blocked")
+  assertTrue(condition: bombStream ? Holds : Broken, label: name + " streaming zip bomb blocked")
 
   // 6. Truncated stream, empty stream, corrupted stream, trailing garbage
   let emptyCompressedRejected = match gzip.decompressWithFormat(bytes: bytes.empty, format: format, maximumOutputBytes: 1024) {
     Ok(_) => false,
     Err(_) => true,
   }
-  assertTrue(condition: emptyCompressedRejected, label: name + " empty input rejected")
+  assertTrue(condition: emptyCompressedRejected ? Holds : Broken, label: name + " empty input rejected")
 
   let truncated = bytes.slice(of: cSmall, from: 0, to: exactSub(left: bytes.length(of: cSmall), right: 1))
   let truncatedRejected = match gzip.decompressWithFormat(bytes: truncated, format: format, maximumOutputBytes: 1024) {
     Ok(_) => false,
     Err(_) => true,
   }
-  assertTrue(condition: truncatedRejected, label: name + " truncated rejected")
+  assertTrue(condition: truncatedRejected ? Holds : Broken, label: name + " truncated rejected")
 
   let corrupted = flipByte(data: cSmall, at: exactDiv(left: bytes.length(of: cSmall), right: 2))
   let corruptedRejected = match gzip.decompressWithFormat(bytes: corrupted, format: format, maximumOutputBytes: 1024) {
     Ok(_) => false,
     Err(_) => true,
   }
-  assertTrue(condition: corruptedRejected, label: name + " corrupted rejected")
+  assertTrue(condition: corruptedRejected ? Holds : Broken, label: name + " corrupted rejected")
 
   let withTrailing = bytes.concat(left: cSmall, right: bytes.fromUtf8(of: "JUNK"))
   let trailingOneShot = match gzip.decompressWithFormat(bytes: withTrailing, format: format, maximumOutputBytes: 1024) {
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "trailing"),
   }
-  assertTrue(condition: trailingOneShot, label: name + " trailing garbage same-chunk rejected")
+  assertTrue(condition: trailingOneShot ? Holds : Broken, label: name + " trailing garbage same-chunk rejected")
 
   // Trailing garbage arriving in a separate pushDecompress call after valid stream end
   let trailingNextChunk = match gzip.startDecompressFormat(format: format, maximumOutputBytes: 1024) {
@@ -624,7 +628,7 @@ function testGzipFormatSuite(
       },
     },
   }
-  assertTrue(condition: trailingNextChunk, label: name + " trailing garbage next-chunk rejected")
+  assertTrue(condition: trailingNextChunk ? Holds : Broken, label: name + " trailing garbage next-chunk rejected")
 
   // 7. Explicit abort paths (immediate and mid-stream)
   match gzip.startCompressFormat(level: level, format: format) {
@@ -666,7 +670,7 @@ function testZstdSuite(
     Err(_) => true,
   }
   let highLevel = match zstd.compress(bytes: smallData, level: 23) { Ok(_) => false, Err(_) => true }
-  assertTrue(condition: lowLevel && negLevel && highLevel, label: "zstd invalid levels rejected")
+  assertTrue(condition: lowLevel && negLevel && highLevel ? Holds : Broken, label: "zstd invalid levels rejected")
 
   // Empty input
   let cEmpty = match zstd.compress(bytes: emptyData, level: 3) {
@@ -695,19 +699,19 @@ function testZstdSuite(
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "maximumOutputBytes"),
   }
-  assertTrue(condition: tightRejected, label: "zstd tight bound rejected")
+  assertTrue(condition: tightRejected ? Holds : Broken, label: "zstd tight bound rejected")
 
   let zeroRejected = match zstd.decompress(bytes: cSmall, maximumOutputBytes: 0) {
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "maximumOutputBytes"),
   }
-  assertTrue(condition: zeroRejected, label: "zstd zero bound on non-empty rejected")
+  assertTrue(condition: zeroRejected ? Holds : Broken, label: "zstd zero bound on non-empty rejected")
 
   let negRejected = match zstd.decompress(bytes: cSmall, maximumOutputBytes: -1) {
     Ok(_) => false,
     Err(_) => true,
   }
-  assertTrue(condition: negRejected, label: "zstd negative bound rejected")
+  assertTrue(condition: negRejected ? Holds : Broken, label: "zstd negative bound rejected")
 
   // 1-byte streaming roundtrip
   let sSmallComp = match streamZstdCompress(data: smallData, level: 5, pattern: [0, 1, 0, 1]) {
@@ -736,7 +740,7 @@ function testZstdSuite(
     Ok(v) => v,
     Err(e) => panic("zstd stream compress 1 MiB HTML failed: " + e.message),
   }
-  assertTrue(condition: bytes.length(of: cHtml) < 20000, label: "zstd 1 MiB HTML compressed well")
+  assertTrue(condition: bytes.length(of: cHtml) < 20000 ? Holds : Broken, label: "zstd 1 MiB HTML compressed well")
   let dHtml = match streamZstdDecompress(data: cHtml, maxBytes: bytes.length(of: largeHtml), pattern: [5, 17, 129, 1024]) {
     Ok(v) => v,
     Err(e) => panic("zstd stream decompress 1 MiB HTML failed: " + e.message),
@@ -752,24 +756,24 @@ function testZstdSuite(
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "maximumOutputBytes"),
   }
-  assertTrue(condition: bombOneShot, label: "zstd one-shot zip bomb blocked")
+  assertTrue(condition: bombOneShot ? Holds : Broken, label: "zstd one-shot zip bomb blocked")
   let bombStream = match streamZstdDecompress(data: cBomb, maxBytes: 4096, pattern: [7, 13, 64]) {
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "maximumOutputBytes"),
   }
-  assertTrue(condition: bombStream, label: "zstd streaming zip bomb blocked")
+  assertTrue(condition: bombStream ? Holds : Broken, label: "zstd streaming zip bomb blocked")
 
   // Empty, truncated, corrupted, trailing garbage
   let emptyRejected = match zstd.decompress(bytes: bytes.empty, maximumOutputBytes: 1024) { Ok(_) => false, Err(_) => true }
-  assertTrue(condition: emptyRejected, label: "zstd empty stream rejected")
+  assertTrue(condition: emptyRejected ? Holds : Broken, label: "zstd empty stream rejected")
 
   let truncated = bytes.slice(of: cSmall, from: 0, to: exactSub(left: bytes.length(of: cSmall), right: 1))
   let truncatedRejected = match zstd.decompress(bytes: truncated, maximumOutputBytes: 1024) { Ok(_) => false, Err(_) => true }
-  assertTrue(condition: truncatedRejected, label: "zstd truncated rejected")
+  assertTrue(condition: truncatedRejected ? Holds : Broken, label: "zstd truncated rejected")
 
   let corrupted = flipByte(data: cSmall, at: 0)
   let corruptedRejected = match zstd.decompress(bytes: corrupted, maximumOutputBytes: 1024) { Ok(_) => false, Err(_) => true }
-  assertTrue(condition: corruptedRejected, label: "zstd corrupted rejected")
+  assertTrue(condition: corruptedRejected ? Holds : Broken, label: "zstd corrupted rejected")
 
   // Skippable frames (RFC 8878 §3.1.2: 0x184D2A50..0x184D2A5F) must be rejected
   // cleanly whether standalone or prepended before a real zstd frame, one-shot or streaming.
@@ -780,34 +784,34 @@ function testZstdSuite(
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "skippable"),
   }
-  assertTrue(condition: skippableOneShot, label: "zstd standalone skippable frame rejected (one-shot)")
+  assertTrue(condition: skippableOneShot ? Holds : Broken, label: "zstd standalone skippable frame rejected (one-shot)")
   let skippableStream = match streamZstdDecompress(data: skippableStandalone, maxBytes: 1024, pattern: [1]) {
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "skippable"),
   }
-  assertTrue(condition: skippableStream, label: "zstd standalone skippable frame rejected (1-byte stream)")
+  assertTrue(condition: skippableStream ? Holds : Broken, label: "zstd standalone skippable frame rejected (1-byte stream)")
   let skippableHighRejected = match zstd.decompress(bytes: skippableHighMagic, maximumOutputBytes: 1024) {
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "skippable"),
   }
-  assertTrue(condition: skippableHighRejected, label: "zstd 0x184D2A5F skippable frame rejected")
+  assertTrue(condition: skippableHighRejected ? Holds : Broken, label: "zstd 0x184D2A5F skippable frame rejected")
   let skippablePlusRealOneShot = match zstd.decompress(bytes: skippableWithReal, maximumOutputBytes: 1024) {
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "skippable"),
   }
-  assertTrue(condition: skippablePlusRealOneShot, label: "zstd skippable + real frame rejected (one-shot)")
+  assertTrue(condition: skippablePlusRealOneShot ? Holds : Broken, label: "zstd skippable + real frame rejected (one-shot)")
   let skippablePlusRealStream = match streamZstdDecompress(data: skippableWithReal, maxBytes: 1024, pattern: [1, 3]) {
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "skippable"),
   }
-  assertTrue(condition: skippablePlusRealStream, label: "zstd skippable + real frame rejected (streaming)")
+  assertTrue(condition: skippablePlusRealStream ? Holds : Broken, label: "zstd skippable + real frame rejected (streaming)")
 
   let trailing = bytes.concat(left: cSmall, right: bytes.fromUtf8(of: "JUNK"))
   let trailingRejected = match zstd.decompress(bytes: trailing, maximumOutputBytes: 1024) {
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "trailing"),
   }
-  assertTrue(condition: trailingRejected, label: "zstd trailing same-chunk rejected")
+  assertTrue(condition: trailingRejected ? Holds : Broken, label: "zstd trailing same-chunk rejected")
 
   let trailingNextChunk = match zstd.startDecompress(maximumOutputBytes: 1024) {
     Err(_) => false,
@@ -825,7 +829,7 @@ function testZstdSuite(
       },
     },
   }
-  assertTrue(condition: trailingNextChunk, label: "zstd trailing next-chunk rejected")
+  assertTrue(condition: trailingNextChunk ? Holds : Broken, label: "zstd trailing next-chunk rejected")
 
   // Explicit abort paths
   match zstd.startCompress(level: 3) {
@@ -866,7 +870,7 @@ function testBrotliSuite(
     Ok(=c) => { brotli.abortCompress(compressor: c) produce false },
     Err(_) => true,
   }
-  assertTrue(condition: negQuality && highQuality, label: "brotli invalid quality rejected")
+  assertTrue(condition: negQuality && highQuality ? Holds : Broken, label: "brotli invalid quality rejected")
 
   // Empty input (quality 0 and quality 6)
   let cEmpty = match brotli.compress(bytes: emptyData, quality: 6) {
@@ -895,19 +899,19 @@ function testBrotliSuite(
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "maximumOutputBytes"),
   }
-  assertTrue(condition: tightRejected, label: "brotli tight bound rejected")
+  assertTrue(condition: tightRejected ? Holds : Broken, label: "brotli tight bound rejected")
 
   let zeroRejected = match brotli.decompress(bytes: cSmall, maximumOutputBytes: 0) {
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "maximumOutputBytes"),
   }
-  assertTrue(condition: zeroRejected, label: "brotli zero bound on non-empty rejected")
+  assertTrue(condition: zeroRejected ? Holds : Broken, label: "brotli zero bound on non-empty rejected")
 
   let negRejected = match brotli.decompress(bytes: cSmall, maximumOutputBytes: -1) {
     Ok(_) => false,
     Err(_) => true,
   }
-  assertTrue(condition: negRejected, label: "brotli negative bound rejected")
+  assertTrue(condition: negRejected ? Holds : Broken, label: "brotli negative bound rejected")
 
   // 1-byte streaming roundtrip
   let sSmallComp = match streamBrotliCompress(data: smallData, quality: 4, pattern: [0, 1, 0, 1]) {
@@ -936,7 +940,7 @@ function testBrotliSuite(
     Ok(v) => v,
     Err(e) => panic("brotli stream compress 1 MiB HTML failed: " + e.message),
   }
-  assertTrue(condition: bytes.length(of: cHtml) < 20000, label: "brotli 1 MiB HTML compressed well")
+  assertTrue(condition: bytes.length(of: cHtml) < 20000 ? Holds : Broken, label: "brotli 1 MiB HTML compressed well")
   let dHtml = match streamBrotliDecompress(data: cHtml, maxBytes: bytes.length(of: largeHtml), pattern: [5, 17, 129, 1024]) {
     Ok(v) => v,
     Err(e) => panic("brotli stream decompress 1 MiB HTML failed: " + e.message),
@@ -952,31 +956,31 @@ function testBrotliSuite(
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "maximumOutputBytes"),
   }
-  assertTrue(condition: bombOneShot, label: "brotli one-shot zip bomb blocked")
+  assertTrue(condition: bombOneShot ? Holds : Broken, label: "brotli one-shot zip bomb blocked")
   let bombStream = match streamBrotliDecompress(data: cBomb, maxBytes: 4096, pattern: [7, 13, 64]) {
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "maximumOutputBytes"),
   }
-  assertTrue(condition: bombStream, label: "brotli streaming zip bomb blocked")
+  assertTrue(condition: bombStream ? Holds : Broken, label: "brotli streaming zip bomb blocked")
 
   // Empty, truncated, corrupted, trailing garbage
   let emptyRejected = match brotli.decompress(bytes: bytes.empty, maximumOutputBytes: 1024) { Ok(_) => false, Err(_) => true }
-  assertTrue(condition: emptyRejected, label: "brotli empty stream rejected")
+  assertTrue(condition: emptyRejected ? Holds : Broken, label: "brotli empty stream rejected")
 
   let truncated = bytes.slice(of: cSmall, from: 0, to: exactSub(left: bytes.length(of: cSmall), right: 1))
   let truncatedRejected = match brotli.decompress(bytes: truncated, maximumOutputBytes: 1024) { Ok(_) => false, Err(_) => true }
-  assertTrue(condition: truncatedRejected, label: "brotli truncated rejected")
+  assertTrue(condition: truncatedRejected ? Holds : Broken, label: "brotli truncated rejected")
 
   let corrupted = flipByte(data: cSmall, at: 0)
   let corruptedRejected = match brotli.decompress(bytes: corrupted, maximumOutputBytes: 1024) { Ok(_) => false, Err(_) => true }
-  assertTrue(condition: corruptedRejected, label: "brotli corrupted rejected")
+  assertTrue(condition: corruptedRejected ? Holds : Broken, label: "brotli corrupted rejected")
 
   let trailing = bytes.concat(left: cSmall, right: bytes.fromUtf8(of: "JUNK"))
   let trailingRejected = match brotli.decompress(bytes: trailing, maximumOutputBytes: 1024) {
     Ok(_) => false,
     Err(e) => string.contains(of: e.message, substring: "trailing"),
   }
-  assertTrue(condition: trailingRejected, label: "brotli trailing same-chunk rejected")
+  assertTrue(condition: trailingRejected ? Holds : Broken, label: "brotli trailing same-chunk rejected")
 
   let trailingNextChunk = match brotli.startDecompress(maximumOutputBytes: 1024) {
     Err(_) => false,
@@ -994,7 +998,7 @@ function testBrotliSuite(
       },
     },
   }
-  assertTrue(condition: trailingNextChunk, label: "brotli trailing next-chunk rejected")
+  assertTrue(condition: trailingNextChunk ? Holds : Broken, label: "brotli trailing next-chunk rejected")
 
   // Explicit abort paths
   match brotli.startCompress(quality: 4) {

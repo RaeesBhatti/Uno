@@ -11,8 +11,12 @@ import {
   Head,
 } from "web:net/http_client"
 
+export type Outcome =
+  | Succeeded
+  | Failed
+
 export type Report =
-  | Report(status: Int, success: Bool, body: String, header: Option<String>)
+  | Report(status: Int, outcome: Outcome, body: String, header: Option<String>)
 
 export async function send(url: String): AsyncResult<Response, HttpClientError> {
   let input = try http.request(
@@ -29,7 +33,7 @@ export function report(response: Response): Result<Report, HttpClientError> {
   return Ok(
     Report(
       status: http.status(response),
-      success: http.toBool(of: response),
+      outcome: http.toBool(of: response) ? Succeeded : Failed,
       body: http.text(response),
       header,
     ),

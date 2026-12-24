@@ -1319,13 +1319,13 @@ export function sendFromDescriptor(
       cell: cell,
       sent: 0,
       code: 0,
-      ended: false,
+      ended: InputRemains,
     ),
     output: descriptor,
     input: source,
-    positioned: match offset {
-      None => false,
-      Some(_) => true,
+    offsetMode: match offset {
+      None => DescriptorOffset,
+      Some(_) => ExplicitOffset,
     },
     remaining: count,
   )
@@ -1335,7 +1335,7 @@ export function sendFromDescriptor(
   let =owned = fromWriteDescriptor(descriptor: descriptor)
   return if (sent > 0) {
     produce StreamSendProgress(stream: owned, bytesSent: sent)
-  } else if (ended) {
+  } else if (ended == InputEnded) {
     produce StreamSendEnd(stream: owned)
   } else if (code == errnoAgain.value || code == errnoWouldBlock.value) {
     produce StreamSendWouldBlock(stream: owned)
@@ -1347,23 +1347,32 @@ export function sendFromDescriptor(
   }
 }
 
+type InputEnd =
+  | InputEnded
+  | InputRemains
+
 type =SendProgress = SendProgress(
   sender: =SendFileFunction,
   cell: =OffsetCell,
   sent: Int,
   code: Int,
-  ended: Bool,
+  ended: InputEnd,
 )
+
+/// Whether sendfile reads from the offset cell or the descriptor's own position.
+type SendOffset =
+  | ExplicitOffset
+  | DescriptorOffset
 
 function sendRepeatedly(
   progress: =SendProgress,
   output: RawDescriptor,
   input: RawDescriptor,
-  positioned: Bool,
+  offsetMode: SendOffset,
   remaining: Int,
 ): =SendProgress {
   let SendProgress(=sender, =cell, sent, _, _) = progress
-  let position = if (positioned) {
+  let position = if (offsetMode == ExplicitOffset) {
     produce offsetAddress(of: *cell)
   } else {
     produce noOffset
@@ -1379,18 +1388,18 @@ function sendRepeatedly(
   if (result < 0) {
     return if (code == errnoInterrupted.value) {
       produce sendRepeatedly(
-        progress: SendProgress(sender: sender, cell: cell, sent: sent, code: 0, ended: false),
+        progress: SendProgress(sender: sender, cell: cell, sent: sent, code: 0, ended: InputRemains),
         output: output,
         input: input,
-        positioned: positioned,
+        offsetMode: offsetMode,
         remaining: remaining,
       )
     } else {
-      produce SendProgress(sender: sender, cell: cell, sent: sent, code: code, ended: false)
+      produce SendProgress(sender: sender, cell: cell, sent: sent, code: code, ended: InputRemains)
     }
   }
   if (result == 0) {
-    return SendProgress(sender: sender, cell: cell, sent: sent, code: 0, ended: true)
+    return SendProgress(sender: sender, cell: cell, sent: sent, code: 0, ended: InputEnded)
   }
   if (result > remaining) {
     endSendFile(fn: sender)
@@ -1400,13 +1409,13 @@ function sendRepeatedly(
   let total = exactSum(left: sent, right: result)
   let left = exactDifference(left: remaining, right: result)
   return if (left == 0) {
-    produce SendProgress(sender: sender, cell: cell, sent: total, code: 0, ended: false)
+    produce SendProgress(sender: sender, cell: cell, sent: total, code: 0, ended: InputRemains)
   } else {
     produce sendRepeatedly(
-      progress: SendProgress(sender: sender, cell: cell, sent: total, code: 0, ended: false),
+      progress: SendProgress(sender: sender, cell: cell, sent: total, code: 0, ended: InputRemains),
       output: output,
       input: input,
-      positioned: positioned,
+      offsetMode: offsetMode,
       remaining: left,
     )
   }

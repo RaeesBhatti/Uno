@@ -45,10 +45,14 @@ let arrowRightPath: String = "M13.5 4.5 21 12m0 0-7.5 7.5M21 12H3"
 let plusPath: String = "M12 4.5v15m7.5-7.5h-15"
 let minusPath: String = "M5 12h14"
 
+type LogoSize =
+  | SmallLogo
+  | LargeLogo
+
 /// `LogoSquare`: the bordered two-triangle mark.
-function logoSquare(small: Bool): Node {
-  let box = small ? "h-[30px] w-[30px] rounded-lg" : "h-[40px] w-[40px] rounded-xl"
-  let mark = small ? "h-[10px] w-[10px]" : "h-[16px] w-[16px]"
+function logoSquare(size: LogoSize): Node {
+  let box = size == SmallLogo ? "h-[30px] w-[30px] rounded-lg" : "h-[40px] w-[40px] rounded-xl"
+  let mark = size == SmallLogo ? "h-[10px] w-[10px]" : "h-[16px] w-[16px]"
   return <div class={"flex flex-none items-center justify-center border border-neutral-200 bg-white dark:border-neutral-700 dark:bg-black " + box}><svg xmlns="http://www.w3.org/2000/svg" aria-label="Acme Store logo" viewBox="0 0 32 28" class={"h-4 w-4 fill-black dark:fill-white " + mark}><path d="M21.5758 9.75769L16 0L0 28H11.6255L21.5758 9.75769Z"></path><path d="M26.2381 17.9167L20.7382 28H32L26.2381 17.9167Z"></path></svg></div>
 }
 
@@ -106,13 +110,18 @@ function lastWidth(widths: List<Int>): Int {
 
 let fillStyle: String = "position:absolute;height:100%;width:100%;left:0;top:0;right:0;bottom:0;color:transparent"
 
+/// Whether the browser loads an image before it nears the viewport.
+export type ImagePriority =
+  | Eager
+  | Lazy
+
 /// A `fill` image with `sizes`. Priority images load eagerly (and are
 /// preloaded in the head); the others are `loading="lazy"`.
-export function fillImage(file: String, alt: String, classes: String, sizes: String, priority: Bool): Node {
+export function fillImage(file: String, alt: String, classes: String, sizes: String, priority: ImagePriority): Node {
   let widths = fillWidths(sizes: sizes)
   let set = srcSet(file: file, widths: widths, descriptor: ByWidth)
   let src = imageUrl(file: file, width: lastWidth(widths: widths))
-  return priority
+  return priority == Eager
     ? <img alt={alt} decoding="async" data-nimg="fill" class={classes} style={fillStyle} sizes={sizes} srcset={set} src={src}/>
     : <img alt={alt} loading="lazy" decoding="async" data-nimg="fill" class={classes} style={fillStyle} sizes={sizes} srcset={set} src={src}/>
 }
@@ -175,7 +184,7 @@ let tileClasses: String = "group flex h-full w-full items-center justify-center 
 let interactiveImage: String = "relative h-full w-full object-contain transition duration-300 ease-in-out group-hover:scale-105"
 
 /// `GridTileImage` with a label: a product tile.
-function productTile(item: Product, sizes: String, position: LabelPosition, priority: Bool): Node {
+function productTile(item: Product, sizes: String, position: LabelPosition, priority: ImagePriority): Node {
   return <div class={tileClasses + " relative border-neutral-200 dark:border-neutral-800"}>${fillImage(file: item.gallery.featured.file, alt: item.title, classes: interactiveImage, sizes: sizes, priority: priority)}${label(title: item.title, value: product.maxPrice(of: item), position: position)}</div>
 }
 
@@ -199,7 +208,7 @@ export function navbar(siteName: String, menu: List<Link>, query: String, cartQu
   return <nav class="relative flex items-center justify-between p-4 lg:px-6">
     <div class="block flex-none md:hidden"><button aria-label="Open mobile menu" class="flex h-11 w-11 items-center justify-center rounded-md border border-neutral-200 text-black transition-colors md:hidden dark:border-neutral-700 dark:text-white" data-uno="open-menu">${outlineIcon(classes: "h-4", path: barsPath)}</button></div>
     <div class="flex w-full items-center">
-      <div class="flex w-full md:w-1/3"><a class="mr-2 flex w-full items-center justify-center md:w-auto lg:mr-6" href="/">${logoSquare(small: false)}<div class="ml-2 flex-none text-sm font-medium uppercase md:hidden lg:block">${ui.text(of: siteName)}</div></a>${items == [] ? ui.frag(children: []) : <ul class="hidden gap-6 text-sm md:flex md:items-center">${ui.frag(children: items)}</ul>}</div>
+      <div class="flex w-full md:w-1/3"><a class="mr-2 flex w-full items-center justify-center md:w-auto lg:mr-6" href="/">${logoSquare(size: LargeLogo)}<div class="ml-2 flex-none text-sm font-medium uppercase md:hidden lg:block">${ui.text(of: siteName)}</div></a>${items == [] ? ui.frag(children: []) : <ul class="hidden gap-6 text-sm md:flex md:items-center">${ui.frag(children: items)}</ul>}</div>
       <div class="hidden justify-center md:flex md:w-1/3">${searchForm(query: query)}</div>
       <div class="flex justify-end md:w-1/3"><button aria-label="Open cart" data-uno="open-cart">${openCart(quantity: cartQuantity)}</button></div>
     </div>
@@ -215,7 +224,7 @@ export function footer(siteName: String, companyName: String, menu: List<Link>, 
   let items = list.map(over: menu, transform: (item: Link) => <li><a class={"block p-2 text-lg underline-offset-4 hover:text-black hover:underline md:inline-block md:text-sm dark:hover:text-neutral-300" + (item.path == pathname ? " text-black dark:text-neutral-300" : "")} href={item.path}>${ui.text(of: item.title)}</a></li>)
   return <footer class="text-sm text-neutral-500 dark:text-neutral-400">
     <div class="mx-auto flex w-full max-w-7xl flex-col gap-6 border-t border-neutral-200 px-6 py-12 text-sm md:flex-row md:gap-12 md:px-4 min-[1320px]:px-0 dark:border-neutral-700">
-      <div><a class="flex items-center gap-2 text-black md:pt-1 dark:text-white" href="/">${logoSquare(small: true)}<span class="uppercase">${ui.text(of: siteName)}</span></a></div>
+      <div><a class="flex items-center gap-2 text-black md:pt-1 dark:text-white" href="/">${logoSquare(size: SmallLogo)}<span class="uppercase">${ui.text(of: siteName)}</span></a></div>
       ${items == [] ? ui.frag(children: []) : <nav><ul>${ui.frag(children: items)}</ul></nav>}
       <div class="md:ml-auto"><a class="flex h-8 w-max flex-none items-center justify-center rounded-md border border-neutral-200 bg-white text-xs text-black dark:border-neutral-700 dark:bg-black dark:text-white" aria-label="Deploy on Vercel" href="https://vercel.com/templates/next.js/nextjs-commerce"><span class="px-3">▲</span><hr class="h-full border-r border-neutral-200 dark:border-neutral-700"/><span class="px-3">Deploy</span></a></div>
     </div>
@@ -247,18 +256,18 @@ export function homePreloads(featured: List<Product>): List<Node> {
 export function home(featured: List<Product>, carousel: List<Product>): List<Node> {
   let grid = match featured {
     [first, second, third, ..._] => <section class="mx-auto grid max-w-(--breakpoint-2xl) gap-4 px-4 pb-4 md:grid-cols-6 md:grid-rows-2 lg:max-h-[calc(100vh-200px)]">
-      ${featuredItem(item: first, wrapper: "md:col-span-4 md:row-span-2", sizes: featuredLargeSizes, priority: true, position: Center)}
-      ${featuredItem(item: second, wrapper: "md:col-span-2 md:row-span-1", sizes: featuredSmallSizes, priority: true, position: Bottom)}
-      ${featuredItem(item: third, wrapper: "md:col-span-2 md:row-span-1", sizes: featuredSmallSizes, priority: false, position: Bottom)}
+      ${featuredItem(item: first, wrapper: "md:col-span-4 md:row-span-2", sizes: featuredLargeSizes, priority: Eager, position: Center)}
+      ${featuredItem(item: second, wrapper: "md:col-span-2 md:row-span-1", sizes: featuredSmallSizes, priority: Eager, position: Bottom)}
+      ${featuredItem(item: third, wrapper: "md:col-span-2 md:row-span-1", sizes: featuredSmallSizes, priority: Lazy, position: Bottom)}
     </section>,
     _ => panic("the catalog guarantees three featured products"),
   }
   let repeated = list.fold(over: [carousel, carousel, carousel], from: [], with: (done: List<Product>, part: List<Product>) => list.fold(over: part, from: done, with: (inner: List<Product>, item: Product) => list.append(item: item, onto: inner)))
-  let slides = list.map(over: repeated, transform: (item: Product) => <li class="relative aspect-square h-[30vh] max-h-[275px] w-2/3 max-w-[475px] flex-none md:w-1/3"><a class="relative h-full w-full" href={"/product/" + item.handle}>${productTile(item: item, sizes: carouselSizes, position: Bottom, priority: false)}</a></li>)
+  let slides = list.map(over: repeated, transform: (item: Product) => <li class="relative aspect-square h-[30vh] max-h-[275px] w-2/3 max-w-[475px] flex-none md:w-1/3"><a class="relative h-full w-full" href={"/product/" + item.handle}>${productTile(item: item, sizes: carouselSizes, position: Bottom, priority: Lazy)}</a></li>)
   return [grid, <div class="w-full overflow-x-auto pb-6 pt-1"><ul class="flex animate-carousel gap-4">${ui.frag(children: slides)}</ul></div>]
 }
 
-function featuredItem(item: Product, wrapper: String, sizes: String, priority: Bool, position: LabelPosition): Node {
+function featuredItem(item: Product, wrapper: String, sizes: String, priority: ImagePriority, position: LabelPosition): Node {
   return <div class={wrapper}><a class="relative block aspect-square h-full w-full" href={"/product/" + item.handle}>${productTile(item: item, sizes: sizes, position: position, priority: priority)}</a></div>
 }
 
@@ -338,7 +347,7 @@ let resultSizes: String = "(min-width: 768px) 33vw, (min-width: 640px) 50vw, 100
 /// One result of the search grid (`ProductGridItems`). The catalog is
 /// immutable, so the server renders these once at startup.
 export function resultItem(item: Product): Node {
-  return <li class="aspect-square transition-opacity animate-fadeIn"><a class="relative inline-block h-full w-full" href={"/product/" + item.handle}>${productTile(item: item, sizes: resultSizes, position: Bottom, priority: false)}</a></li>
+  return <li class="aspect-square transition-opacity animate-fadeIn"><a class="relative inline-block h-full w-full" href={"/product/" + item.handle}>${productTile(item: item, sizes: resultSizes, position: Bottom, priority: Lazy)}</a></li>
 }
 
 function productGrid(items: List<Node>): Node {
@@ -396,7 +405,7 @@ export function gallery(item: Product, params: List<Pair>): Node {
   let current = product.imageIndex(params: params)
   let next = match current | ImageAt(index) => plus(left: index, right: 1) < count ? int.toString(of: plus(left: index, right: 1)) : "0" | NotANumber => "0"
   let previous = match current | ImageAt(index) => index == 0 ? int.toString(of: minus(left: count, right: 1)) : int.toString(of: minus(left: index, right: 1)) | NotANumber => "NaN"
-  let main = match mainImage(item: item, params: params) | Some(image) => fillImage(file: image.file, alt: image.altText, classes: "h-full w-full object-contain", sizes: gallerySizes, priority: true) | None => ui.frag(children: [])
+  let main = match mainImage(item: item, params: params) | Some(image) => fillImage(file: image.file, alt: image.altText, classes: "h-full w-full object-contain", sizes: gallerySizes, priority: Eager) | None => ui.frag(children: [])
   let buttonClasses = "h-full px-6 transition-all ease-in-out hover:scale-110 hover:text-black dark:hover:text-white flex items-center justify-center"
   let arrows = count > 1 ? <div class="absolute bottom-[15%] flex w-full justify-center"><div class="mx-auto flex h-11 items-center rounded-full border border-white bg-neutral-50/80 text-neutral-500 backdrop-blur-sm dark:border-black dark:bg-neutral-900/80"><button aria-label="Previous product image" class={buttonClasses} data-uno="image" value={previous}>${outlineIcon(classes: "h-5", path: arrowLeftPath)}</button><div class="mx-1 h-6 w-px bg-neutral-500"></div><button aria-label="Next product image" class={buttonClasses} data-uno="image" value={next}>${outlineIcon(classes: "h-5", path: arrowRightPath)}</button></div></div> : ui.frag(children: [])
   let thumbnails = count > 1 ? <ul class="my-12 flex items-center flex-wrap justify-center gap-2 overflow-auto py-1 lg:mb-0">${ui.frag(children: list.map(over: indexedImages(images: images), transform: (entry: IndexedImage) => <li class="h-20 w-20"><button aria-label="Select product image" class="h-full w-full" data-uno="image" value={int.toString(of: entry.index)}><div class={tileClasses + (current == ImageAt(index: entry.index) ? " border-2 border-blue-600" : " border-neutral-200 dark:border-neutral-800")}>${fixedImage(file: entry.image.file, alt: entry.image.altText, size: 80, classes: interactiveImage, source: ServerRendered)}</div></button></li>))}</ul> : ui.frag(children: [])
@@ -460,7 +469,7 @@ function addToCart(item: Product, params: List<Pair>, status: String): Node {
 /// `RelatedProducts` (nothing when empty). Static per product, so the
 /// server renders it once at startup.
 export function relatedProducts(related: List<Product>): Node {
-  return related == [] ? ui.frag(children: []) : <div class="py-8"><h2 class="mb-4 text-2xl font-bold">Related Products</h2><ul class="flex w-full gap-4 overflow-x-auto pt-1">${ui.frag(children: list.map(over: related, transform: (other: Product) => <li class="aspect-square w-full flex-none min-[475px]:w-1/2 sm:w-1/3 md:w-1/4 lg:w-1/5"><a class="relative h-full w-full" href={"/product/" + other.handle}>${productTile(item: other, sizes: relatedSizes, position: Bottom, priority: false)}</a></li>))}</ul></div>
+  return related == [] ? ui.frag(children: []) : <div class="py-8"><h2 class="mb-4 text-2xl font-bold">Related Products</h2><ul class="flex w-full gap-4 overflow-x-auto pt-1">${ui.frag(children: list.map(over: related, transform: (other: Product) => <li class="aspect-square w-full flex-none min-[475px]:w-1/2 sm:w-1/3 md:w-1/4 lg:w-1/5"><a class="relative h-full w-full" href={"/product/" + other.handle}>${productTile(item: other, sizes: relatedSizes, position: Bottom, priority: Lazy)}</a></li>))}</ul></div>
 }
 
 /// The product page body (`app/product/[handle]/page.tsx`), with the

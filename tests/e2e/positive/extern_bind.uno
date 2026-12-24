@@ -4,13 +4,17 @@ extern "./shim.js" {
   function identity(of: Int): Int
 }
 
+type Source =
+  | Foreign
+  | Native
+
 function doubleLocal(of: Int): Result<Int, ArithError> {
   return of * 2
 }
 
 // Keep identity in the module surface so emit includes the extern import.
-function maybe(useForeign: Bool, n: Int): Result<Int, ArithError> {
-  if (useForeign) {
+function maybe(useForeign: Source, n: Int): Result<Int, ArithError> {
+  if (useForeign == Foreign) {
     return Ok(identity(of: n))
   }
 
@@ -18,7 +22,7 @@ function maybe(useForeign: Bool, n: Int): Result<Int, ArithError> {
 }
 
 export function main(): Int {
-  if (!match maybe(useForeign: false, n: 21) {
+  if (!match maybe(useForeign: Native, n: 21) {
     Ok(v) => v == 42,
     Err(_) => {
       produce false

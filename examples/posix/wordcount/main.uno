@@ -60,13 +60,17 @@ function countFile(file: Path): Result<Int, ArithError> {
 }
 
 function countLines(of: String): Int {
-  return countLinesGo(rest: of, acc: 0, saw: false)
+  return countLinesGo(rest: of, acc: 0, line: LineEmpty)
 }
 
-function countLinesGo(rest: String, acc: Int, saw: Bool): Int {
+type LineProgress =
+  | LineStarted
+  | LineEmpty
+
+function countLinesGo(rest: String, acc: Int, line: LineProgress): Int {
   let n = string.length(of: rest)
   if (n == 0) {
-    return saw ? match acc + 1 {
+    return line == LineStarted ? match acc + 1 {
       Ok(v) => v,
       Err(_) => acc,
     } : acc
@@ -79,17 +83,21 @@ function countLinesGo(rest: String, acc: Int, saw: Bool): Int {
       Ok(v) => v,
       Err(_) => acc,
     }
-    return countLinesGo(rest: more, acc: next, saw: false)
+    return countLinesGo(rest: more, acc: next, line: LineEmpty)
   }
 
-  return countLinesGo(rest: more, acc: acc, saw: true)
+  return countLinesGo(rest: more, acc: acc, line: LineStarted)
 }
 
 function countWords(of: String): Int {
-  return countWordsGo(rest: of, acc: 0, inWord: false)
+  return countWordsGo(rest: of, acc: 0, position: BetweenWords)
 }
 
-function countWordsGo(rest: String, acc: Int, inWord: Bool): Int {
+type WordPosition =
+  | InsideWord
+  | BetweenWords
+
+function countWordsGo(rest: String, acc: Int, position: WordPosition): Int {
   let n = string.length(of: rest)
   if (n == 0) {
     return acc
@@ -99,16 +107,16 @@ function countWordsGo(rest: String, acc: Int, inWord: Bool): Int {
   let more = string.slice(of: rest, from: 1, to: n)
   let space = ch == " " || ch == "\n" || ch == "\t"
   if (space) {
-    return countWordsGo(rest: more, acc: acc, inWord: false)
+    return countWordsGo(rest: more, acc: acc, position: BetweenWords)
   }
 
-  if (inWord) {
-    return countWordsGo(rest: more, acc: acc, inWord: true)
+  if (position == InsideWord) {
+    return countWordsGo(rest: more, acc: acc, position: InsideWord)
   }
 
   let next = match acc + 1 {
     Ok(v) => v,
     Err(_) => acc,
   }
-  return countWordsGo(rest: more, acc: next, inWord: true)
+  return countWordsGo(rest: more, acc: next, position: InsideWord)
 }

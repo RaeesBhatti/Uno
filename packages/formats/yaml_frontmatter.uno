@@ -8,7 +8,8 @@ import "uno:string" as string
 
 export type YamlValue =
   | YamlNull
-  | YamlBool(Bool)
+  | YamlTrue
+  | YamlFalse
   | YamlInt(Int)
   | YamlString(String)
   | YamlList(List<YamlValue>)
@@ -26,8 +27,12 @@ type Parsed =
 type Block =
   | Block(value: String, rest: List<String>)
 
+type FrontmatterEnd =
+  | DelimiterFound
+  | DelimiterMissing
+
 type Lines =
-  | Lines(front: List<String>, body: List<String>, closed: Bool)
+  | Lines(front: List<String>, body: List<String>, closed: FrontmatterEnd)
 
 type Prefix =
   | Prefix(indent: Int, content: String)
@@ -86,17 +91,21 @@ function quotedEnd(source: Bytes, at: Int, quote: Int): Result<Int, YamlError> {
 
 type Field = MappingKey | InlineValue | FlowItem
 
+type ScalarPosition =
+  | ScalarStart
+  | ScalarInterior
+
 // Quotes are syntax only at the start of a scalar. Skip a whole quoted
 // scalar so escaped delimiters and doubled single quotes stay inside it.
-function fieldEnd(source: Bytes, at: Int, field: Field, nesting: Int, initial: Bool): Result<Int, YamlError> {
+function fieldEnd(source: Bytes, at: Int, field: Field, nesting: Int, initial: ScalarPosition): Result<Int, YamlError> {
   let character = byteAt(source, at)
   if (character < 0) {
     return Ok(at)
   }
   let next = add(a: at, b: 1)
-  if (initial && (character == 34 || character == 39)) {
+  if (initial == ScalarStart && (character == 34 || character == 39)) {
     let end = try quotedEnd(source, at: next, quote: character)
-    return fieldEnd(source, at: end, field, nesting, initial: false)
+    return fieldEnd(source, at: end, field, nesting, initial: ScalarInterior)
   }
   if (character == 35 && nesting == 0) {
     let previous = byteAt(source, at: sub(a: at, b: 1))
@@ -113,19 +122,19 @@ function fieldEnd(source: Bytes, at: Int, field: Field, nesting: Int, initial: B
   if (character == 44 && nesting == 0 && field == FlowItem) {
     return Ok(at)
   }
-  if (character == 91 && initial) {
-    return fieldEnd(source, at: next, field, nesting: add(a: nesting, b: 1), initial: true)
+  if (character == 91 && initial == ScalarStart) {
+    return fieldEnd(source, at: next, field, nesting: add(a: nesting, b: 1), initial: ScalarStart)
   }
   if (character == 93 && nesting > 0) {
-    return fieldEnd(source, at: next, field, nesting: sub(a: nesting, b: 1), initial: false)
+    return fieldEnd(source, at: next, field, nesting: sub(a: nesting, b: 1), initial: ScalarInterior)
   }
-  let start = initial && (character == 32 || character == 9) || nesting > 0 && character == 44
-  return fieldEnd(source, at: next, field, nesting, initial: start)
+  let start = initial == ScalarStart && (character == 32 || character == 9) || nesting > 0 && character == 44
+  return fieldEnd(source, at: next, field, nesting, initial: start ? ScalarStart : ScalarInterior)
 }
 
 function inlineValue(text: String): Result<String, YamlError> {
   let source = bytes.fromUtf8(of: text)
-  let end = try fieldEnd(source, at: 0, field: InlineValue, nesting: 0, initial: true)
+  let end = try fieldEnd(source, at: 0, field: InlineValue, nesting: 0, initial: ScalarStart)
   return Ok(span(source, start: 0, end))
 }
 
@@ -145,10 +154,10 @@ function meaningful(lines: List<String>): List<String> {
 
 function untilFence(lines: List<String>, front: List<String>): Lines {
   return match lines {
-    [] => Lines(front: list.reverse(of: front), body: [], closed: false),
+    [] => Lines(front: list.reverse(of: front), body: [], closed: DelimiterMissing),
     [line, ...rest] => {
       if (trimLine(line) == "---") {
-        produce Lines(front: list.reverse(of: front), body: rest, closed: true)
+        produce Lines(front: list.reverse(of: front), body: rest, closed: DelimiterFound)
       }
 
       produce untilFence(lines: rest, front: list.prepend(item: line, onto: front))
@@ -164,7 +173,7 @@ export function extractFrontmatter(document: String): Result<Frontmatter, YamlEr
   return match lines {
     ["---", ...rest] => {
       let extracted = untilFence(lines: rest, front: [])
-      if (!extracted.closed) {
+      if (extracted.closed == DelimiterMissing) {
         produce Err(YamlError(message: "frontmatter is missing a closing --- line"))
       }
 
@@ -235,7 +244,7 @@ function parseMapping(lines: List<String>, expected: Int, depth: Int, values: Di
       }
 
       let source = bytes.fromUtf8(of: current.content)
-      let colon = try fieldEnd(source, at: 0, field: MappingKey, nesting: 0, initial: true)
+      let colon = try fieldEnd(source, at: 0, field: MappingKey, nesting: 0, initial: ScalarStart)
       if (colon == bytes.length(of: source)) {
         produce Err(YamlError(message: "YAML mapping entry needs a colon"))
       }
@@ -245,7 +254,7 @@ function parseMapping(lines: List<String>, expected: Int, depth: Int, values: Di
       }
 
       let inline = try inlineValue(text: span(source, start: add(a: colon, b: 1), end: bytes.length(of: source)))
-      let entry = try parseEntry(value: inline, following: rest, parentIndent: expected, depth, indentless: true)
+      let entry = try parseEntry(value: inline, following: rest, parentIndent: expected, depth, indentless: IndentlessAllowed)
 
       produce parseMapping(
         lines: entry.rest,
@@ -277,7 +286,7 @@ function parseSequence(lines: List<String>, expected: Int, depth: Int, reversed:
 
       let text = string.trim(of: tail(text: current.content, count: 2))
       let source = bytes.fromUtf8(of: text)
-      let colon = try fieldEnd(source, at: 0, field: MappingKey, nesting: 0, initial: true)
+      let colon = try fieldEnd(source, at: 0, field: MappingKey, nesting: 0, initial: ScalarStart)
       let entry = if (colon < bytes.length(of: source)) {
         let nextIndent = add(a: expected, b: 2)
         produce try parseBlock(
@@ -287,7 +296,7 @@ function parseSequence(lines: List<String>, expected: Int, depth: Int, reversed:
         )
       } else {
         let inline = try inlineValue(text)
-        produce try parseEntry(value: inline, following: rest, parentIndent: expected, depth, indentless: false)
+        produce try parseEntry(value: inline, following: rest, parentIndent: expected, depth, indentless: IndentRequired)
       }
 
       produce parseSequence(
@@ -304,7 +313,12 @@ function spaces(count: Int, accumulated: String): String {
   return count == 0 ? accumulated : spaces(count: sub(a: count, b: 1), accumulated: accumulated + " ")
 }
 
-function parseEntry(value: String, following: List<String>, parentIndent: Int, depth: Int, indentless: Bool): Result<Parsed, YamlError> {
+/// Whether a mapping value's sequence may start at the mapping's own indentation.
+type SequenceIndent =
+  | IndentlessAllowed
+  | IndentRequired
+
+function parseEntry(value: String, following: List<String>, parentIndent: Int, depth: Int, indentless: SequenceIndent): Result<Parsed, YamlError> {
   if (value == "|" || value == ">" || value == "|-" || value == ">-") {
     let block = try collectBlock(lines: following, parentIndent, style: value, contentIndent: -1, accumulated: "", blanks: "")
     return Ok(Parsed(value: YamlString(block.value), rest: block.rest))
@@ -315,7 +329,7 @@ function parseEntry(value: String, following: List<String>, parentIndent: Int, d
       [] => Ok(Parsed(value: YamlNull, rest: following)),
       [line, ..._] => {
         let next = indent(line)
-        let sequence = indentless && next.indent == parentIndent && head(text: next.content, count: 2) == "- "
+        let sequence = indentless == IndentlessAllowed && next.indent == parentIndent && head(text: next.content, count: 2) == "- "
         if (next.indent <= parentIndent && !sequence) {
           produce Ok(Parsed(value: YamlNull, rest: following))
         }
@@ -382,11 +396,11 @@ function parseScalar(value: String, depth: Int): Result<YamlValue, YamlError> {
   }
 
   if (value == "true") {
-    return Ok(YamlBool(true))
+    return Ok(YamlTrue)
   }
 
   if (value == "false") {
-    return Ok(YamlBool(false))
+    return Ok(YamlFalse)
   }
 
   if (head(text: value, count: 1) == "\"" || head(text: value, count: 1) == "'") {
@@ -455,7 +469,7 @@ function parseFlowItems(source: Bytes, at: Int, depth: Int, reversed: List<YamlV
   if (at >= bytes.length(of: source)) {
     return Ok(list.reverse(of: reversed))
   }
-  let end = try fieldEnd(source, at, field: FlowItem, nesting: 0, initial: true)
+  let end = try fieldEnd(source, at, field: FlowItem, nesting: 0, initial: ScalarStart)
   let current = span(source, start: at, end)
   if (current == "") {
     return Err(YamlError(message: "empty YAML flow sequence item"))

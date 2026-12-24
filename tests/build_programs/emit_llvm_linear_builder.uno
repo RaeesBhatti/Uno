@@ -8,7 +8,9 @@ import {
   DFunction,
   EInt,
   TEHole,
+  Exported,
 } from "file:../../src/ast.uno"
+import { No } from "file:../../src/util.uno"
 import { Span } from "file:../../src/diag.uno"
 
 let nowhere: Span = Span(start: 0, end: 0)
@@ -23,8 +25,8 @@ function fixtureModule(): Module {
         params: [],
         ret: TEHole,
         body: [EInt(value: 42, span: nowhere)],
-        exported: true,
-        isAsync: false,
+        exported: Exported,
+        isAsync: No,
         span: nowhere,
       ),
     ],

@@ -161,6 +161,9 @@ import {
   EAwait,
   EPanic,
   EInspect,
+  Exported,
+  Linear,
+  Internal,
 } from "file:./ast.uno"
 
 type LlvmUnit = LlvmUnit(directory: String, index: Int)
@@ -6733,7 +6736,7 @@ function lspSubsetShapeFields(decls: List<Decl>, parent: String, constructor: St
 }
 
 function lspFieldItems(fields: List<CtorField>, sameModule: Pred, acc: String): String {
-  return list.fold(over: fields, from: acc, with: (items: String, field: CtorField) => if (field.isPrivate && sameModule == No) {
+  return list.fold(over: fields, from: acc, with: (items: String, field: CtorField) => if (field.isPrivate == Yes && sameModule == No) {
     produce items
   } else {
     produce lspAppendCompletion(acc: items, name: field.name, kind: 5, detail: fmt.formatType(ty: field.ty))
@@ -6756,7 +6759,7 @@ function lspNamedTypeImportPath(imports: List<Import>, typeName: String): Option
   return list.fold(over: imports, from: None, with: (found: Option<String>, imp: Import) => match found {
     Some(value) => Some(value),
     None => match imp {
-      ImpNamed(path: path, items: items, span: _) => if (list.fold(over: items, from: false, with: (named: Bool, item: ImportItem) => named || (item.isType && item.name == typeName))) {
+      ImpNamed(path: path, items: items, span: _) => if (list.fold(over: items, from: No, with: (named: Pred, item: ImportItem) => named == Yes || (item.isType == Yes && item.name == typeName) ? Yes : No) == Yes) {
         produce Some(path)
       } else {
         produce None
@@ -6801,7 +6804,7 @@ function lspCompletionImportItems(items: List<ImportItem>, acc: String): String 
       acc: lspAppendCompletion(
         acc: acc,
         name: item.name,
-        kind: if (item.isType) { produce 7 } else { produce 20 },
+        kind: if (item.isType == Yes) { produce 7 } else { produce 20 },
         detail: "imported name",
       ),
     ),
@@ -6995,24 +6998,24 @@ function lspCompletionExportDecls(decls: List<Decl>, acc: String): String {
       let piece = match decl {
         DFunction(
           name: name, generics: _, params: params, ret: ret, body: _,
-          exported: true, isAsync: _, span: _,
+          exported: Exported, isAsync: _, span: _,
         ) => "{\"label\":" + jsonStringLiteral(s: name)
           + ",\"kind\":3,\"detail\":" + jsonStringLiteral(
             s: "(" + lspParams(params: params, acc: "", first: Yes)
               + "): " + fmt.formatType(ty: ret),
           ) + "}",
-        DLet(name: name, linear: _, ty: ty, value: _, exported: true, span: _) =>
+        DLet(name: name, linear: _, ty: ty, value: _, exported: Exported, span: _) =>
           "{\"label\":" + jsonStringLiteral(s: name) + ",\"kind\":6,\"detail\":"
             + jsonStringLiteral(s: match ty {
               None => "value",
               Some(annotation) => fmt.formatType(ty: annotation),
             }) + "}",
-        DType(name: name, linear: _, generics: _, ctors: _, exported: true, span: _) =>
+        DType(name: name, linear: _, generics: _, ctors: _, exported: Exported, span: _) =>
           "{\"label\":" + jsonStringLiteral(s: name) + ",\"kind\":7}",
         DTypeSubset(
-          name: name, linear: _, generics: _, constructors: _, parent: _, exported: true, span: _,
+          name: name, linear: _, generics: _, constructors: _, parent: _, exported: Exported, span: _,
         ) => "{\"label\":" + jsonStringLiteral(s: name) + ",\"kind\":7}",
-        DTypeEquation(name: name, linear: _, generics: _, rhs: _, exported: true, span: _) =>
+        DTypeEquation(name: name, linear: _, generics: _, rhs: _, exported: Exported, span: _) =>
           "{\"label\":" + jsonStringLiteral(s: name) + ",\"kind\":7}",
         _ => "",
       }
@@ -8610,8 +8613,8 @@ function lspFindDecl(name: String, decls: List<Decl>): Option<LspDecl> {
         ) => if (declName == name) {
           produce Some(LspDecl(
             name: declName,
-            detail: (if (exported) { produce "export " } else { produce "" })
-              + (if (isAsync) { produce "async function " } else { produce "function " })
+            detail: (if (exported == Exported) { produce "export " } else { produce "" })
+              + (if (isAsync == Yes) { produce "async function " } else { produce "function " })
               + declName + lspGenerics(generics: generics)
               + "(" + lspParams(params: params, acc: "", first: Yes)
               + "): " + fmt.formatType(ty: ret),
@@ -8654,7 +8657,7 @@ function lspFindDecl(name: String, decls: List<Decl>): Option<LspDecl> {
         ) => if (declName == name) {
           produce Some(LspDecl(
             name: declName,
-            detail: (linear ? "type =" : "type ") + declName + " = { "
+            detail: (linear == Linear ? "type =" : "type ") + declName + " = { "
               + util.join(parts: constructors, sep: ", ") + " } of " + parent,
             span: span,
           ))
@@ -8672,8 +8675,8 @@ function lspFindDecl(name: String, decls: List<Decl>): Option<LspDecl> {
           if (declName == name) {
             produce Some(LspDecl(
               name: declName,
-              detail: (if (exported) { produce "export " } else { produce "" })
-                + (linear ? "type =" : "type ") + declName + lspGenerics(generics: generics)
+              detail: (if (exported == Exported) { produce "export " } else { produce "" })
+                + (linear == Linear ? "type =" : "type ") + declName + lspGenerics(generics: generics)
                 + " = " + lspCtorOverview(ctors: ctors, acc: "", first: Yes),
               span: span,
             ))
@@ -8689,7 +8692,7 @@ function lspFindDecl(name: String, decls: List<Decl>): Option<LspDecl> {
           if (declName == name) {
             produce Some(LspDecl(
               name: declName,
-              detail: (if (exported) { produce "export " } else { produce "" })
+              detail: (if (exported == Exported) { produce "export " } else { produce "" })
                 + "law " + declName + "(" + lspParams(params: params, acc: "", first: Yes)
                 + "): Bool",
               span: span,
@@ -8774,13 +8777,13 @@ function lspFindExportDecl(
           span: _,
         ) => exported,
         DType(name: _, linear: _, generics: _, ctors: _, exported: exported, span: _) => exported,
-        DExtern(path: _, fns: _, span: _) => true,
-        DExternTarget(path: _, target: _, body: _, span: _) => false,
-        DTest(name: _, body: _, span: _) => false,
+        DExtern(path: _, fns: _, span: _) => Exported,
+        DExternTarget(path: _, target: _, body: _, span: _) => Internal,
+        DTest(name: _, body: _, span: _) => Internal,
         DLaw(name: _, params: _, claim: _, exported: exported, span: _) => exported,
-        DProof(target: _, params: _, body: _, span: _) => false,
+        DProof(target: _, params: _, body: _, span: _) => Internal,
       }
-      let found = if (exportedDecl) {
+      let found = if (exportedDecl == Exported) {
         produce match lspFindDecl(name: name, decls: [decl]) {
           Some(info) => Some(lspTightenDecl(info: info, source: source)),
           None => lspFindCtorDecl(name: name, decls: [decl], source: source),
@@ -8845,7 +8848,7 @@ function lspCtorFields(fields: List<CtorField>, acc: String, first: Pred): Strin
   return match fields {
     [] => acc,
     [field, ...rest] => {
-      let visibility = if (field.isPrivate) { produce "private " } else { produce "" }
+      let visibility = if (field.isPrivate == Yes) { produce "private " } else { produce "" }
       let piece = visibility + field.name + ": " + fmt.formatType(ty: field.ty)
       produce lspCtorFields(
         fields: rest,

@@ -62,11 +62,21 @@ export type Masking =
   | Unmasked
   | Masked(key: MaskKey)
 
+/// Whether a frame ends its message (the FIN bit).
+export type FrameFinality =
+  | FinalFrame
+  | MoreFrames
+
+/// Whether a message is sent in its RFC 7692 encoding (the RSV1 bit).
+export type PayloadCoding =
+  | Deflated
+  | Plain
+
 export type Frame =
-  /// The first (or only) frame of a message. `compressed` sets RSV1 and must
-  /// only be used after negotiating `PerMessageDeflate`.
-  | MessageFrame(kind: MessageKind, compressed: Bool, final: Bool, payload: Bytes)
-  | ContinuationFrame(final: Bool, payload: Bytes)
+  /// The first (or only) frame of a message. `Deflated` must only be
+  /// used after negotiating `PerMessageDeflate`.
+  | MessageFrame(kind: MessageKind, coding: PayloadCoding, final: FrameFinality, payload: Bytes)
+  | ContinuationFrame(final: FrameFinality, payload: Bytes)
   | PingFrame(payload: Bytes)
   | PongFrame(payload: Bytes)
   | CloseFrame(status: Option<CloseStatus>)
@@ -111,7 +121,7 @@ type =DecoderState =
   /// `masking` is rotated so its first key byte masks the next payload byte.
   | InsideFrame(
     message: =PartialMessage,
-    final: Bool,
+    final: FrameFinality,
     remaining: Int,
     masking: Masking,
   )
@@ -124,14 +134,14 @@ type =Assembly =
 /// `declaredBytes` sums the lengths of the message's frame headers so far.
 type =PartialMessage = PartialMessage(
   kind: MessageKind,
-  compressed: Bool,
+  coding: PayloadCoding,
   declaredBytes: Int,
   builder: =ByteBuilder,
 )
 
 type FrameHeader = FrameHeader(
   opcode: Opcode,
-  final: Bool,
+  final: FrameFinality,
   length: Int,
   masking: Masking,
   payloadAt: Int,
@@ -139,7 +149,7 @@ type FrameHeader = FrameHeader(
 
 type Opcode =
   | ContinuationOpcode
-  | MessageOpcode(kind: MessageKind, compressed: Bool)
+  | MessageOpcode(kind: MessageKind, coding: PayloadCoding)
   | PingOpcode
   | PongOpcode
   | CloseOpcode
@@ -218,11 +228,11 @@ export function maskKey(of: Bytes): Result<MaskKey, FrameError> {
 /// sequence may legitimately span fragments.
 export function encodeFrame(frame: Frame, masking: Masking): Result<Bytes, FrameError> {
   return match frame {
-    MessageFrame(kind, compressed, final, payload) => encodeParts(
+    MessageFrame(kind, coding, final, payload) => encodeParts(
       first: sum(
         left: finalBit(final: final),
         right: sum(
-          left: if (compressed) { produce 64 } else { produce 0 },
+          left: if (coding == Deflated) { produce 64 } else { produce 0 },
           right: match kind | TextKind => 1 | BinaryKind => 2,
         ),
       ),
@@ -263,8 +273,8 @@ export function encodeFrame(frame: Frame, masking: Masking): Result<Bytes, Frame
   }
 }
 
-function finalBit(final: Bool): Int {
-  return if (final) { produce 128 } else { produce 0 }
+function finalBit(final: FrameFinality): Int {
+  return if (final == FinalFrame) { produce 128 } else { produce 0 }
 }
 
 function encodeParts(
@@ -479,7 +489,7 @@ export function decode(decoder: =FrameDecoder): =DecodeStep {
             masking: advanceMasking(masking: masking, by: taken),
           ),
         ))
-      } else if (final) {
+      } else if (final == FinalFrame) {
         produce finishMessage(
           decoder: FrameDecoder(
             config: config,
@@ -528,7 +538,7 @@ export function decode(decoder: =FrameDecoder): =DecodeStep {
             )),
           },
         },
-        MessageOpcode(kind, compressed) => match assembly {
+        MessageOpcode(kind, coding) => match assembly {
           Fragmented(=message) => {
             discardMessage(message: message)
             produce DecodeFailed(error: violation(
@@ -542,9 +552,9 @@ export function decode(decoder: =FrameDecoder): =DecodeStep {
             state: InsideFrame(
               message: PartialMessage(
                 kind: kind,
-                compressed: compressed,
+                coding: coding,
                 declaredBytes: header.length,
-                builder: builderFor(maximumBytes: if (header.final) {
+                builder: builderFor(maximumBytes: if (header.final == FinalFrame) {
                   produce header.length
                 } else {
                   produce config.maxPayloadBytes
@@ -600,7 +610,7 @@ function continueMessage(
   header: FrameHeader,
   maxPayloadBytes: Int,
 ): Result<=DecoderState, FrameError> {
-  let PartialMessage(kind, compressed, declaredBytes, =builder) = message
+  let PartialMessage(kind, coding, declaredBytes, =builder) = message
   let total = sum(left: declaredBytes, right: header.length)
   if (total > maxPayloadBytes) {
     byteBuilder.discard(builder: builder)
@@ -609,7 +619,7 @@ function continueMessage(
   return Ok(InsideFrame(
     message: PartialMessage(
       kind: kind,
-      compressed: compressed,
+      coding: coding,
       declaredBytes: total,
       builder: builder,
     ),
@@ -626,7 +636,7 @@ function appendPayload(
   end: Int,
   masking: Masking,
 ): =PartialMessage {
-  let PartialMessage(kind, compressed, declaredBytes, =builder) = message
+  let PartialMessage(kind, coding, declaredBytes, =builder) = message
   let =grown = match masking {
     Masked(key) => appendMasked(
       builder: builder,
@@ -645,7 +655,7 @@ function appendPayload(
   }
   return PartialMessage(
     kind: kind,
-    compressed: compressed,
+    coding: coding,
     declaredBytes: declaredBytes,
     builder: grown,
   )
@@ -667,9 +677,9 @@ function advanceMasking(masking: Masking, by: Int): Masking {
 }
 
 function finishMessage(decoder: =FrameDecoder, message: =PartialMessage): =DecodeStep {
-  let PartialMessage(kind, compressed, _, =builder) = message
+  let PartialMessage(kind, coding, _, =builder) = message
   let payload = byteBuilder.finish(builder: builder)
-  if (compressed) {
+  if (coding == Deflated) {
     return FrameDecoded(
       decoder: decoder,
       event: CompressedMessage(kind: kind, payload: payload),
@@ -745,7 +755,7 @@ function readHeader(
   } else {
     produce second
   }
-  try checkMasking(peer: config.peer, masked: masked)
+  try checkMasking(peer: config.peer, masked: masked ? MaskPresent : MaskAbsent)
   let control = match opcode {
     ContinuationOpcode => false,
     MessageOpcode(_, _) => false,
@@ -786,7 +796,7 @@ function readHeader(
   }
   return Ok(Some(FrameHeader(
     opcode: opcode,
-    final: final,
+    final: final ? FinalFrame : MoreFrames,
     length: length,
     masking: if (masked) {
       produce Masked(key: MaskKey(word: wordAt(of: input, at: sum(left: at, right: keyOffset))))
@@ -804,10 +814,10 @@ function readOpcode(bits: Int, compression: Compression): Result<Opcode, FrameEr
   }
   return match bits {
     0 => Ok(ContinuationOpcode),
-    1 => Ok(MessageOpcode(kind: TextKind, compressed: false)),
-    2 => Ok(MessageOpcode(kind: BinaryKind, compressed: false)),
-    65 => Ok(MessageOpcode(kind: TextKind, compressed: true)),
-    66 => Ok(MessageOpcode(kind: BinaryKind, compressed: true)),
+    1 => Ok(MessageOpcode(kind: TextKind, coding: Plain)),
+    2 => Ok(MessageOpcode(kind: BinaryKind, coding: Plain)),
+    65 => Ok(MessageOpcode(kind: TextKind, coding: Deflated)),
+    66 => Ok(MessageOpcode(kind: BinaryKind, coding: Deflated)),
     8 => Ok(CloseOpcode),
     9 => Ok(PingOpcode),
     10 => Ok(PongOpcode),
@@ -815,14 +825,18 @@ function readOpcode(bits: Int, compression: Compression): Result<Opcode, FrameEr
   }
 }
 
-function checkMasking(peer: Peer, masked: Bool): Result<void, FrameError> {
+type MaskBit =
+  | MaskPresent
+  | MaskAbsent
+
+function checkMasking(peer: Peer, masked: MaskBit): Result<void, FrameError> {
   return match peer {
-    ClientPeer => if (masked) {
+    ClientPeer => if (masked == MaskPresent) {
       produce Ok(void)
     } else {
       produce Err(violation(message: "WebSocket client frame is not masked"))
     },
-    ServerPeer => if (masked) {
+    ServerPeer => if (masked == MaskPresent) {
       produce Err(violation(message: "WebSocket server frame is masked"))
     } else {
       produce Ok(void)
@@ -1021,9 +1035,13 @@ type WindowBits =
   | WindowUnvalued
   | Window(bits: Int)
 
+type ContextTakeover =
+  | TakeoverForbidden
+  | TakeoverAllowed
+
 type DeflateTerms = DeflateTerms(
-  serverNoContextTakeover: Bool,
-  clientNoContextTakeover: Bool,
+  serverTakeover: ContextTakeover,
+  clientTakeover: ContextTakeover,
   serverWindow: WindowBits,
   clientWindow: WindowBits,
 )
@@ -1075,8 +1093,8 @@ function parseDeflateTerms(extension: String): Option<DeflateTerms> {
       produce parseDeflateParameters(
         parameters: parameters,
         terms: DeflateTerms(
-          serverNoContextTakeover: false,
-          clientNoContextTakeover: false,
+          serverTakeover: TakeoverAllowed,
+          clientTakeover: TakeoverAllowed,
           serverWindow: WindowAbsent,
           clientWindow: WindowAbsent,
         ),
@@ -1105,37 +1123,37 @@ function parseDeflateParameters(
 
 function addDeflateParameter(parameter: String, terms: DeflateTerms): Option<DeflateTerms> {
   let DeflateTerms(
-    serverNoContextTakeover,
-    clientNoContextTakeover,
+    serverTakeover,
+    clientTakeover,
     serverWindow,
     clientWindow,
   ) = terms
   return match string.split(of: parameter, separator: "=") {
     [name] => match string.trim(of: name) {
-      "server_no_context_takeover" => if (serverNoContextTakeover) {
+      "server_no_context_takeover" => if (serverTakeover == TakeoverForbidden) {
         produce None
       } else {
         produce Some(DeflateTerms(
-serverNoContextTakeover: true,
-clientNoContextTakeover: clientNoContextTakeover,
+serverTakeover: TakeoverForbidden,
+clientTakeover: clientTakeover,
 serverWindow: serverWindow,
 clientWindow: clientWindow,
 ))
       },
-      "client_no_context_takeover" => if (clientNoContextTakeover) {
+      "client_no_context_takeover" => if (clientTakeover == TakeoverForbidden) {
         produce None
       } else {
         produce Some(DeflateTerms(
-serverNoContextTakeover: serverNoContextTakeover,
-clientNoContextTakeover: true,
+serverTakeover: serverTakeover,
+clientTakeover: TakeoverForbidden,
 serverWindow: serverWindow,
 clientWindow: clientWindow,
 ))
       },
       "client_max_window_bits" => if (clientWindow == WindowAbsent) {
         produce Some(DeflateTerms(
-serverNoContextTakeover: serverNoContextTakeover,
-clientNoContextTakeover: clientNoContextTakeover,
+serverTakeover: serverTakeover,
+clientTakeover: clientTakeover,
 serverWindow: serverWindow,
 clientWindow: WindowUnvalued,
 ))
@@ -1149,8 +1167,8 @@ clientWindow: WindowUnvalued,
       Some(bits) => match string.trim(of: name) {
         "server_max_window_bits" => if (serverWindow == WindowAbsent) {
           produce Some(DeflateTerms(
-serverNoContextTakeover: serverNoContextTakeover,
-clientNoContextTakeover: clientNoContextTakeover,
+serverTakeover: serverTakeover,
+clientTakeover: clientTakeover,
 serverWindow: Window(bits: bits),
 clientWindow: clientWindow,
 ))
@@ -1159,8 +1177,8 @@ clientWindow: clientWindow,
         },
         "client_max_window_bits" => if (clientWindow == WindowAbsent) {
           produce Some(DeflateTerms(
-serverNoContextTakeover: serverNoContextTakeover,
-clientNoContextTakeover: clientNoContextTakeover,
+serverTakeover: serverTakeover,
+clientTakeover: clientTakeover,
 serverWindow: serverWindow,
 clientWindow: Window(bits: bits),
 ))
@@ -1385,7 +1403,7 @@ function checkUpgradeHeaders(
   // The server must confirm that it drops its context between messages, and
   // may not limit a client window that was not offered.
   return match parseDeflateTerms(extension: extension) {
-    Some(terms) => if (handshake.offered == PerMessageDeflate && terms.serverNoContextTakeover
+    Some(terms) => if (handshake.offered == PerMessageDeflate && terms.serverTakeover == TakeoverForbidden
       && terms.clientWindow == WindowAbsent) {
       produce Ok(PerMessageDeflate)
     } else {

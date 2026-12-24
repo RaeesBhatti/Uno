@@ -68,6 +68,14 @@ import {
   Writable,
   ReadableAndWritable,
   Paused,
+  type Readiness,
+  IsReady,
+  NotReady,
+  type ClosedState,
+  HungUp,
+  StillOpen,
+  WatchActive,
+  WatchPaused,
 } from "posix:net"
 import "posix:io/fd" as stream
 import "posix:internal/cleanup" as failures
@@ -75,6 +83,7 @@ import "posix:internal/http_transfer_worker" as transferKernel
 import {
   type Config,
   Config,
+  RawResponse,
   type =TransferTask,
   KernelStarted,
   KernelStartFailed,
@@ -218,6 +227,10 @@ export type TransferMethod =
 
 export type TransferHeader = TransferHeader(private value: Header)
 
+type BodyCoding =
+  | ChunkedCoding
+  | LengthCoding
+
 /// An HTTPS transfer request owns only the bounded body prefix already read by
 /// the server. Ordinary Uno code decodes the remaining framing and pumps both
 /// socket directions; the native kernel sees only decoded body/event pipes.
@@ -227,7 +240,7 @@ export type TransferRequest = TransferRequest(
   private headerBlock: String,
   private initialBody: Bytes,
   private remainingBodyBytes: Int,
-  private chunkedBody: Bool,
+  private coding: BodyCoding,
   private continueResponse: Bytes,
   private failureResponse: Bytes,
   private timeoutMilliseconds: Int,
@@ -237,13 +250,18 @@ export type TransferRequest = TransferRequest(
 
 export type TransferError = TransferError(message: String)
 
+/// Whether any part of the client's response has been sent.
+type ResponseProgress =
+  | ResponseStarted
+  | ResponsePending
+
 type =TransferState = TransferState(
   task: =TransferTask,
   input: TransferInput,
   events: TransferEvents,
   output: TransferOutput,
   failureResponse: Bytes,
-  responseStarted: Bool,
+  progress: ResponseProgress,
 )
 
 type =Clients =
@@ -486,13 +504,19 @@ export function transferHeader(
   }
 }
 
+/// Whether the client sent `Expect: 100-continue`, so the relay must answer it
+/// before the body arrives.
+export type ContinueExpectation =
+  | ExpectsContinue
+  | NoExpectation
+
 export function transferRequest(
   method: TransferMethod,
   url: String,
   headers: List<TransferHeader>,
   initialBody: Bytes,
   framing: StreamingBody,
-  expectContinue: Bool,
+  expectation: ContinueExpectation,
   timeoutMilliseconds: Int,
   maximumRequestBytes: Int,
   maximumResponseBytes: Int,
@@ -547,8 +571,8 @@ export function transferRequest(
     headerBlock: headerBlock,
     initialBody: initialBody,
     remainingBodyBytes: remainingBodyBytes,
-    chunkedBody: match framing | ChunkedBody => true | ContentLengthBody(_) => false,
-    continueResponse: if (expectContinue) {
+    coding: match framing | ChunkedBody => ChunkedCoding | ContentLengthBody(_) => LengthCoding,
+    continueResponse: if (expectation == ExpectsContinue) {
       produce bytes.fromUtf8(of: "HTTP/1.1 100 Continue\u{D}\n\u{D}\n")
     } else {
       produce bytes.empty
@@ -608,11 +632,11 @@ function startTransfer(
   resumeRequest: AwaitedRequest,
 ): =TransferStep {
   let TransferRequest(
-    method, url, headerBlock, initialBody, remainingBodyBytes, chunkedBody,
+    method, url, headerBlock, initialBody, remainingBodyBytes, coding,
     continueResponse, failureResponse, timeoutMilliseconds,
     maximumRequestBytes, maximumResponseBytes,
   ) = request
-  let contentLength = if (chunkedBody) {
+  let contentLength = if (coding == ChunkedCoding) {
     produce -1
   } else {
     produce match bytes.length(of: initialBody) + remainingBodyBytes {
@@ -630,7 +654,7 @@ function startTransfer(
     maximumResponseBytes: maximumResponseBytes,
     maximumResponseHeaderBytes: 65536,
     maximumRedirects: 0,
-    decompressResponse: false,
+    decoding: RawResponse,
     proxyUrl: "",
     proxyHeaderBlock: "",
     userAgent: "Uno/1 native-http-transfer-kernel",
@@ -711,7 +735,7 @@ function startTransfer(
           }
         },
         ReadChannelAdopted(=afterEvents, eventChannel) => {
-          let input = if (chunkedBody) {
+          let input = if (coding == ChunkedCoding) {
             produce ChunkedTransferInput(
               channel: bodyChannel,
               decoder: startChunkDecoder(initial: initialBody, maximumPayloadBytes: maximumRequestBytes),
@@ -741,10 +765,10 @@ function startTransfer(
             events: TransferEvents(channel: eventChannel, buffer: bytes.empty),
             output: output,
             failureResponse: failureResponse,
-            responseStarted: false,
+            progress: ResponsePending,
           )
           produce match net.watchWriteChannel(
-            reactor: afterEvents, channel: bodyChannel, active: true,
+            reactor: afterEvents, channel: bodyChannel, watch: WatchActive,
           ) {
             WatchFailed(=afterBodyWatch, error) => rejectStartedTransfer(
               reactor: afterBodyWatch,
@@ -1881,7 +1905,7 @@ function transferMatchesRead(
   let TransferEvents(channel, _) = events
   let =rebuilt = TransferState(
     task: task, input: input, events: events, output: output,
-    failureResponse: failure, responseStarted: started,
+    failureResponse: failure, progress: started,
   )
   return if (channel == ready) {
     produce TransferMatches(transfer: rebuilt)
@@ -1901,7 +1925,7 @@ function transferMatchesWrite(
   }
   let =rebuilt = TransferState(
     task: task, input: input, events: events, output: output,
-    failureResponse: failure, responseStarted: started,
+    failureResponse: failure, progress: started,
   )
   return if (matched) {
     produce TransferMatches(transfer: rebuilt)
@@ -1937,14 +1961,14 @@ function readTransferEvents(
       reactor: next, listener: listener, clients: clients,
       connection: connection, transfer: TransferState(
         task: task, input: input, events: events, output: output,
-        failureResponse: failure, responseStarted: started,
+        failureResponse: failure, progress: started,
       ), timeout: timeout,
     ),
     ChannelReadFailed(=next, error) => failTransfer(
       reactor: next, listener: listener, clients: clients,
       connection: connection, transfer: TransferState(
         task: task, input: input, events: events, output: output,
-        failureResponse: failure, responseStarted: started,
+        failureResponse: failure, progress: started,
       ),
       error: TransferError(message: "cannot read native transfer events: " + inspect(error)),
     ),
@@ -1952,7 +1976,7 @@ function readTransferEvents(
       reactor: next, listener: listener, clients: clients,
       connection: connection, transfer: TransferState(
         task: task, input: input, events: events, output: output,
-        failureResponse: failure, responseStarted: started,
+        failureResponse: failure, progress: started,
       ),
       error: TransferError(message: "native transfer event stream ended without a terminal event"),
     ),
@@ -1970,7 +1994,7 @@ function readTransferEvents(
         ),
         output: output,
         failureResponse: failure,
-        responseStarted: started,
+        progress: started,
       ),
       timeout: timeout,
     ),
@@ -1992,7 +2016,7 @@ function consumeTransferEvent(
       reactor: reactor, listener: listener, clients: clients,
       connection: connection, transfer: TransferState(
         task: task, input: input, events: events, output: output,
-        failureResponse: failure, responseStarted: started,
+        failureResponse: failure, progress: started,
       ), timeout: timeout,
     )
   }
@@ -2009,7 +2033,7 @@ function consumeTransferEvent(
       reactor: reactor, listener: listener, clients: clients,
       connection: connection, transfer: TransferState(
         task: task, input: input, events: events, output: output,
-        failureResponse: failure, responseStarted: started,
+        failureResponse: failure, progress: started,
       ),
       error: TransferError(message: "invalid native transfer event length"),
     )
@@ -2023,7 +2047,7 @@ function consumeTransferEvent(
       reactor: reactor, listener: listener, clients: clients,
       connection: connection, transfer: TransferState(
         task: task, input: input, events: events, output: output,
-        failureResponse: failure, responseStarted: started,
+        failureResponse: failure, progress: started,
       ), timeout: timeout,
     )
   }
@@ -2035,7 +2059,7 @@ function consumeTransferEvent(
     events: TransferEvents(channel: channel, buffer: rest),
     output: output,
     failureResponse: failure,
-    responseStarted: started,
+    progress: started,
   )
   return if (kind == 1) {
     produce consumeTransferHead(
@@ -2044,7 +2068,7 @@ function consumeTransferEvent(
       timeout: timeout,
     )
   } else if (kind == 2) {
-    produce if (!started) {
+    produce if (started == ResponsePending) {
       produce failTransfer(
         reactor: reactor, listener: listener, clients: clients,
         connection: connection, transfer: nextTransfer,
@@ -2054,7 +2078,7 @@ function consumeTransferEvent(
       produce queueTransferOutput(
         reactor: reactor, listener: listener, clients: clients,
         connection: connection, transfer: nextTransfer,
-        contents: payload, responseStarted: true,
+        contents: payload, progress: ResponseStarted,
         after: ContinueTransferOutput, timeout: timeout,
       )
     }
@@ -2090,9 +2114,9 @@ function consumeTransferHead(
   let TransferState(=task, input, events, output, failure, started) = transfer
   let =rebuilt = TransferState(
     task: task, input: input, events: events, output: output,
-    failureResponse: failure, responseStarted: started,
+    failureResponse: failure, progress: started,
   )
-  if (started || bytes.length(of: payload) < 4) {
+  if (started == ResponseStarted || bytes.length(of: payload) < 4) {
     return failTransfer(
       reactor: reactor, listener: listener, clients: clients,
       connection: connection, transfer: rebuilt,
@@ -2115,7 +2139,7 @@ function consumeTransferHead(
       reactor: reactor, listener: listener, clients: clients,
       connection: connection, transfer: rebuilt,
       contents: transferResponseHead(status: status, headerBlock: headerBlock),
-      responseStarted: true,
+      progress: ResponseStarted,
       after: ContinueTransferOutput,
       timeout: timeout,
     ),
@@ -2131,12 +2155,12 @@ function consumeTransferDone(
   payload: Bytes,
 ): =NextStep {
   let TransferState(=task, input, events, output, failure, started) = transfer
-  if (bytes.length(of: payload) != 12 || !started) {
+  if (bytes.length(of: payload) != 12 || started == ResponsePending) {
     return failTransfer(
       reactor: reactor, listener: listener, clients: clients,
       connection: connection, transfer: TransferState(
         task: task, input: input, events: events, output: output,
-        failureResponse: failure, responseStarted: started,
+        failureResponse: failure, progress: started,
       ),
       error: TransferError(message: "invalid native transfer completion event"),
     )
@@ -2179,7 +2203,7 @@ function queueTransferOutput(
   connection: Connection,
   transfer: =TransferState,
   contents: Bytes,
-  responseStarted: Bool,
+  progress: ResponseProgress,
   after: TransferOutputAfter,
   timeout: WaitTimeout,
 ): =NextStep {
@@ -2191,10 +2215,10 @@ function queueTransferOutput(
     events: events,
     output: TransferOutputWriting(contents: contents, offset: 0, after: after),
     failureResponse: failure,
-    responseStarted: responseStarted,
+    progress: progress,
   )
   return match net.watchReadChannel(
-    reactor: reactor, channel: eventChannel, active: false,
+    reactor: reactor, channel: eventChannel, watch: WatchPaused,
   ) {
     WatchFailed(=next, error) => failTransferImmediately(
       reactor: next, listener: listener, clients: clients,
@@ -2204,7 +2228,7 @@ function queueTransferOutput(
     Watching(=afterEvents) => match net.watch(
       reactor: afterEvents,
       connection: connection,
-      interest: connectionInterest(input: input, writing: true),
+      interest: connectionInterest(input: input, writing: WritingOutput),
     ) {
       WatchFailed(=next, error) => failTransferImmediately(
         reactor: next, listener: listener, clients: clients,
@@ -2234,7 +2258,7 @@ function writeTransferOutput(
       connection: connection, transfer: TransferState(
         task: task, input: input, events: events,
         output: TransferOutputIdle, failureResponse: failure,
-        responseStarted: started,
+        progress: started,
       ), timeout: timeout,
     ),
     TransferOutputWriting(contents, offset, after) => match net.writeFrom(
@@ -2247,7 +2271,7 @@ function writeTransferOutput(
         reactor: next, listener: listener, clients: clients,
         connection: connection, transfer: TransferState(
           task: task, input: input, events: events, output: output,
-          failureResponse: failure, responseStarted: started,
+          failureResponse: failure, progress: started,
         ),
         error: TransferError(message: "cannot write transferred response: " + inspect(error)),
       ),
@@ -2255,7 +2279,7 @@ function writeTransferOutput(
         reactor: next, listener: listener, clients: clients,
         connection: connection, transfer: TransferState(
           task: task, input: input, events: events, output: output,
-          failureResponse: failure, responseStarted: started,
+          failureResponse: failure, progress: started,
         ), timeout: timeout,
       ),
       WriteProgress(=next, count) => match offset + count {
@@ -2263,7 +2287,7 @@ function writeTransferOutput(
           reactor: next, listener: listener, clients: clients,
           connection: connection, transfer: TransferState(
             task: task, input: input, events: events, output: output,
-            failureResponse: failure, responseStarted: started,
+            failureResponse: failure, progress: started,
           ),
           error: TransferError(message: "transferred response write offset overflow"),
         ),
@@ -2279,7 +2303,7 @@ function writeTransferOutput(
                 contents: contents, offset: nextOffset, after: after,
               ),
               failureResponse: failure,
-              responseStarted: started,
+              progress: started,
             ),
             timeout: timeout,
           )
@@ -2288,7 +2312,7 @@ function writeTransferOutput(
             reactor: next, listener: listener, clients: clients,
             connection: connection, transfer: TransferState(
               task: task, input: input, events: events, output: output,
-              failureResponse: failure, responseStarted: started,
+              failureResponse: failure, progress: started,
             ),
             after: after, timeout: timeout,
           )
@@ -2313,7 +2337,7 @@ function finishTransferOutput(
       reactor: reactor, listener: listener, clients: clients,
       connection: connection, transfer: TransferState(
         task: task, input: input, events: events, output: TransferOutputIdle,
-        failureResponse: failure, responseStarted: started,
+        failureResponse: failure, progress: started,
       ), error: error,
     ),
     ContinueTransferOutput => {
@@ -2324,10 +2348,10 @@ function finishTransferOutput(
         events: events,
         output: TransferOutputIdle,
         failureResponse: failure,
-        responseStarted: started,
+        progress: started,
       )
       produce match net.watchReadChannel(
-        reactor: reactor, channel: eventChannel, active: true,
+        reactor: reactor, channel: eventChannel, watch: WatchActive,
       ) {
         WatchFailed(=next, error) => failTransferImmediately(
           reactor: next, listener: listener, clients: clients,
@@ -2337,7 +2361,7 @@ function finishTransferOutput(
         Watching(=afterEvents) => match net.watch(
           reactor: afterEvents,
           connection: connection,
-          interest: connectionInterest(input: input, writing: false),
+          interest: connectionInterest(input: input, writing: OutputIdle),
         ) {
           WatchFailed(=next, error) => failTransferImmediately(
             reactor: next, listener: listener, clients: clients,
@@ -2361,16 +2385,20 @@ function finishTransferOutput(
   }
 }
 
-function connectionInterest(input: TransferInput, writing: Bool): Watch {
+type OutputActivity =
+  | WritingOutput
+  | OutputIdle
+
+function connectionInterest(input: TransferInput, writing: OutputActivity): Watch {
   let reading = match input {
     FixedTransferWaiting(_, _) | ChunkedTransferWaiting(_, _) => true,
     _ => false,
   }
-  return if (reading && writing) {
+  return if (reading && writing == WritingOutput) {
     produce ReadableAndWritable
   } else if (reading) {
     produce Readable
-  } else if (writing) {
+  } else if (writing == WritingOutput) {
     produce Writable
   } else {
     produce Paused
@@ -2409,7 +2437,7 @@ function writeTransferInput(
   let TransferState(=task, input, events, output, failure, started) = transfer
   let =rebuilt = TransferState(
     task: task, input: input, events: events, output: output,
-    failureResponse: failure, responseStarted: started,
+    failureResponse: failure, progress: started,
   )
   return match input {
     FixedTransferInput(channel, pending, offset, remaining) =>
@@ -2589,13 +2617,13 @@ function waitForTransferSocket(
   timeout: WaitTimeout,
 ): =NextStep {
   let TransferState(=task, input, events, output, failure, started) = transfer
-  let writing = match output | TransferOutputIdle => false | TransferOutputWriting(_, _, _) => true
+  let writing = match output | TransferOutputIdle => OutputIdle | TransferOutputWriting(_, _, _) => WritingOutput
   let =rebuilt = TransferState(
     task: task, input: input, events: events, output: output,
-    failureResponse: failure, responseStarted: started,
+    failureResponse: failure, progress: started,
   )
   return match net.watchWriteChannel(
-    reactor: reactor, channel: channel, active: false,
+    reactor: reactor, channel: channel, watch: WatchPaused,
   ) {
     WatchFailed(=next, error) => failTransfer(
       reactor: next, listener: listener, clients: clients,
@@ -2630,10 +2658,10 @@ function closeTransferInput(
   timeout: WaitTimeout,
 ): =NextStep {
   let TransferState(=task, input, events, output, failure, started) = transfer
-  let writing = match output | TransferOutputIdle => false | TransferOutputWriting(_, _, _) => true
+  let writing = match output | TransferOutputIdle => OutputIdle | TransferOutputWriting(_, _, _) => WritingOutput
   let =rebuilt = TransferState(
     task: task, input: input, events: events, output: output,
-    failureResponse: failure, responseStarted: started,
+    failureResponse: failure, progress: started,
   )
   return match net.closeWriteChannel(reactor: reactor, channel: channel) {
     RegistrationCloseFailed(=next, error) => failTransfer(
@@ -2677,7 +2705,7 @@ function withTransferInput(transfer: =TransferState, input: TransferInput): =Tra
     events: events,
     output: output,
     failureResponse: failure,
-    responseStarted: started,
+    progress: started,
   )
 }
 
@@ -2701,7 +2729,7 @@ function readTransferInput(
   }
   let =rebuilt = TransferState(
     task: task, input: input, events: events, output: output,
-    failureResponse: failure, responseStarted: started,
+    failureResponse: failure, progress: started,
   )
   if (maximum < 1) {
     return continueTransfer(
@@ -2746,7 +2774,7 @@ function acceptTransferInputChunk(
   let TransferState(=task, input, events, output, failure, started) = transfer
   let =rebuilt = TransferState(
     task: task, input: input, events: events, output: output,
-    failureResponse: failure, responseStarted: started,
+    failureResponse: failure, progress: started,
   )
   return match input {
     FixedTransferWaiting(channel, remaining) => {
@@ -2809,13 +2837,13 @@ function resumeTransferBodyPipe(
   timeout: WaitTimeout,
 ): =NextStep {
   let TransferState(=task, input, events, output, failure, started) = transfer
-  let writing = match output | TransferOutputIdle => false | TransferOutputWriting(_, _, _) => true
+  let writing = match output | TransferOutputIdle => OutputIdle | TransferOutputWriting(_, _, _) => WritingOutput
   let =rebuilt = TransferState(
     task: task, input: input, events: events, output: output,
-    failureResponse: failure, responseStarted: started,
+    failureResponse: failure, progress: started,
   )
   return match net.watchWriteChannel(
-    reactor: reactor, channel: channel, active: true,
+    reactor: reactor, channel: channel, watch: WatchActive,
   ) {
     WatchFailed(=next, error) => failTransfer(
       reactor: next, listener: listener, clients: clients,
@@ -3055,7 +3083,7 @@ function parseChunkSize(
     if (digits == 0) {
       return Err(TransferError(message: "missing chunk size"))
     }
-    if (fieldBytes(line: line, at: at, end: bytes.length(of: line), obsText: false) == 0) {
+    if (fieldBytes(line: line, at: at, end: bytes.length(of: line), obsText: AsciiText) == 0) {
       return Err(TransferError(message: "chunk extension contains a control or non-ASCII byte"))
     }
     return Ok(value)
@@ -3096,7 +3124,7 @@ function validTrailerLine(line: Bytes): Int {
     None | Some(0) => 0,
     Some(colon) => if (tokenBytes(line: line, at: 0, end: colon) == 1) {
       produce match colon + 1 {
-        Ok(valueAt) => fieldBytes(line: line, at: valueAt, end: bytes.length(of: line), obsText: true),
+        Ok(valueAt) => fieldBytes(line: line, at: valueAt, end: bytes.length(of: line), obsText: AllowObsText),
         Err(_) => 0,
       }
     } else {
@@ -3118,12 +3146,16 @@ function tokenBytes(line: Bytes, at: Int, end: Int): Int {
   return match at + 1 | Ok(next) => tokenBytes(line: line, at: next, end: end) | Err(_) => 0
 }
 
+type ObsText =
+  | AllowObsText
+  | AsciiText
+
 /// 1 when every byte in [at, end) is HTAB, SP or visible ASCII (and, with
 /// `obsText`, a byte of 0x80 or above), otherwise 0.
-function fieldBytes(line: Bytes, at: Int, end: Int, obsText: Bool): Int {
+function fieldBytes(line: Bytes, at: Int, end: Int, obsText: ObsText): Int {
   if (at >= end) { return 1 }
   let byte = byteAt(contents: line, at: at)
-  let allowed = byte == 9 || (byte >= 32 && byte <= 126) || (obsText && byte >= 128)
+  let allowed = byte == 9 || (byte >= 32 && byte <= 126) || (obsText == AllowObsText && byte >= 128)
   if (!allowed) { return 0 }
   return match at + 1 | Ok(next) => fieldBytes(line: line, at: next, end: end, obsText: obsText) | Err(_) => 0
 }
@@ -3146,14 +3178,14 @@ function failTransfer(
   let TransferState(=task, input, events, output, failure, started) = transfer
   let =rebuilt = TransferState(
     task: task, input: input, events: events, output: output,
-    failureResponse: failure, responseStarted: started,
+    failureResponse: failure, progress: started,
   )
-  return if (!started && bytes.length(of: failure) > 0) {
+  return if (started == ResponsePending && bytes.length(of: failure) > 0) {
     produce queueTransferOutput(
       reactor: reactor, listener: listener, clients: clients,
       connection: connection, transfer: rebuilt,
       contents: failure,
-      responseStarted: false,
+      progress: ResponsePending,
       after: FailTransferOutput(error: error),
       timeout: transferFailureTimeout(unused: 0),
     )
@@ -3271,9 +3303,9 @@ function acceptOne(server: =Server, timeout: WaitTimeout): =NextStep {
 function serviceConnection(
   server: =Server,
   connection: Connection,
-  readable: Bool,
-  writable: Bool,
-  closed: Bool,
+  readable: Readiness,
+  writable: Readiness,
+  closed: ClosedState,
   timeout: WaitTimeout,
 ): =NextStep {
   let Server(reactor: =reactor, listener: listener, clients: =clients) = server
@@ -3287,7 +3319,7 @@ function serviceConnection(
         closed: closed,
       )),
     ),
-    ClientTaken(=state, =rest) => if (closed) {
+    ClientTaken(=state, =rest) => if (closed == HungUp) {
       produce match state {
         Transferring(=transfer) => finishTransferFailure(
           reactor: reactor,
@@ -3307,7 +3339,7 @@ function serviceConnection(
       }
     } else {
       produce match state {
-        ReadingHttp(buffer) => if (readable) {
+        ReadingHttp(buffer) => if (readable == IsReady) {
           produce readHttp(
             reactor: reactor,
             listener: listener,
@@ -3328,7 +3360,7 @@ function serviceConnection(
             timeout: timeout,
           )
         },
-        ReadingRaw => if (readable) {
+        ReadingRaw => if (readable == IsReady) {
           produce readRaw(
             reactor: reactor,
             listener: listener,
@@ -3345,7 +3377,7 @@ function serviceConnection(
             timeout: timeout,
           )
         },
-        Writing(head, body, offset, resume) => if (writable) {
+        Writing(head, body, offset, resume) => if (writable == IsReady) {
           produce flushWrite(
             reactor: reactor,
             listener: listener,
@@ -3387,7 +3419,7 @@ function serviceConnection(
             undelivered: ReadingBody(reader: reader, ready: ready, line: line, policy: policy),
             interest: Readable,
           )
-        } else if (readable) {
+        } else if (readable == IsReady) {
           produce readBody(
             reactor: reactor, listener: listener, clients: rest, connection: connection,
             reader: reader, line: line, policy: policy, timeout: timeout,
@@ -3420,7 +3452,7 @@ function serviceConnection(
           )
         },
         StreamingResponse(pending, offset, buffer, policy) => if (
-          writable && offset < bytes.length(of: pending)
+          writable == IsReady && offset < bytes.length(of: pending)
         ) {
           produce flushStreamingResponse(
             reactor: reactor, listener: listener, clients: rest, connection: connection,
@@ -3453,14 +3485,14 @@ function serviceConnection(
           let needsInput = match input | FixedTransferWaiting(_, _) | ChunkedTransferWaiting(_, _) => true | _ => false
           let =rebuilt = TransferState(
             task: task, input: input, events: events, output: output,
-            failureResponse: failure, responseStarted: started,
+            failureResponse: failure, progress: started,
           )
-          produce if (writable && hasOutput) {
+          produce if (writable == IsReady && hasOutput) {
             produce writeTransferOutput(
               reactor: reactor, listener: listener, clients: rest,
               connection: connection, transfer: rebuilt, timeout: timeout,
             )
-          } else if (readable && needsInput) {
+          } else if (readable == IsReady && needsInput) {
             produce readTransferInput(
               reactor: reactor, listener: listener, clients: rest,
               connection: connection, transfer: rebuilt, timeout: timeout,

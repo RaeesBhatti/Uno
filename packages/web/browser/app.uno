@@ -16,7 +16,7 @@
 // See R-APP-RESUME in DECISIONS.md.
 
 import "file:./ui.uno"
-import { type VNode, type Prop, Prop, type UiEvent } from "file:./ui.uno"
+import { type VNode, type Prop, Prop, type UiEvent, RenderFresh, ResumeExisting } from "file:./ui.uno"
 import "file:./reactive.uno" as reactive
 import { type Store } from "file:./reactive.uno"
 import "uno:codec" as codec
@@ -119,7 +119,7 @@ export function resume<Model, Msg>(
     view: view,
     update: update,
     decode: decode,
-    skipFirstPaint: rawHasSsrRoot(root: root),
+    mount: rawHasSsrRoot(root: root) ? ResumeExisting : RenderFresh,
   )
   return Ok(void)
 }

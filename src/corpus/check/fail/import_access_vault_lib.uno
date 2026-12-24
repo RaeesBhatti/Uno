@@ -16,6 +16,6 @@ export function mint(secret: Int): Token {
   return Token(secret, label: "")
 }
 
-export function mode(fast: Bool): Int {
-  return match fast ? Fast : Slow | Fast => 1 | Slow => 0
+export function mode(speed: Int): Int {
+  return match speed > 10 ? Fast : Slow | Fast => 1 | Slow => 0
 }

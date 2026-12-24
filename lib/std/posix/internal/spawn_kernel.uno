@@ -475,6 +475,11 @@ export type =KernelWaitStep =
   | KernelFinished(status: KernelExitStatus)
   | KernelWaitFailed(child: =KernelChild, code: Int)
 
+/// Whether a signal reaches the child alone or its whole process group.
+export type KernelSignalTarget =
+  | KernelSignalChild
+  | KernelSignalGroup
+
 export type KernelSignal =
   | KernelInterrupt
   | KernelRequestTermination
@@ -557,11 +562,6 @@ type HostEnvironmentScan = HostEnvironmentScan(
   entries: List<CStringStorage>,
   selectedCount: Int,
   selectedBytes: Int,
-)
-
-type ProgramSelection = ProgramSelection(
-  executable: String,
-  searchPath: Bool,
 )
 
 type KernelHostWaitStatus = KernelHostWaitStatus(
@@ -730,7 +730,7 @@ export function spawn(
       cleanupCodes: [],
     ),
     Ok(maximumBytes) => {
-      let ProgramSelection(executable, _) = programSelection(program: program)
+      let executable = match program { SearchProgram(name) | ExactProgram(name) => name }
       let argv = list.prepend(item: executable, onto: arguments)
       produce match prepareEnvironment(
         environment: environment,
@@ -822,11 +822,7 @@ export function wait(
   mode: KernelWaitMode,
 ): =KernelWaitStep {
   let KernelChild(identity, id) = child
-  let blocking = match mode {
-    KernelBlockUntilExit => true,
-    KernelCheckWithoutBlocking => false,
-  }
-  return match waitIdentity(identity: identity, blocking: blocking) {
+  return match waitIdentity(identity: identity, mode: mode) {
     Err(error) => KernelWaitFailed(
       child: KernelChild(identity: identity, id: id),
       code: kernelErrorCode(error: error),
@@ -847,7 +843,7 @@ export function wait(
 
 export function signal(
   child: =KernelChild,
-  processGroup: Bool,
+  target: KernelSignalTarget,
   signal: KernelSignal,
 ): =KernelControlStep {
   let KernelChild(identity, id) = child
@@ -856,10 +852,9 @@ export function signal(
     KernelRequestTermination => terminateSignal,
     KernelForceTermination => forceTerminateSignal,
   }
-  let status = if (processGroup) {
-    produce rawSignalGroup(identity: identity, signal: hostSignal).value
-  } else {
-    produce rawSignalChild(identity: identity, signal: hostSignal).value
+  let status = match target {
+    KernelSignalGroup => rawSignalGroup(identity: identity, signal: hostSignal).value,
+    KernelSignalChild => rawSignalChild(identity: identity, signal: hostSignal).value,
   }
   let code = hostErrno.value
   return if (status == 0) {
@@ -1348,30 +1343,28 @@ function invokeSpawnInherited(
   arguments: =PreparedCStringTable,
   environment: EnvironmentView,
 ): =KernelSpawnStep {
-  let ProgramSelection(executable, searchPath) = programSelection(program: program)
   let SpawnFileActions(=actionStorage, =temporaryDescriptors) = actions
   let SpawnAttributes(=attributeStorage) = attributes
   let PreparedCStringTable(=argumentTable, =argumentOwners) = arguments
   let CStringTable(=argumentStorage, argumentNext, argumentCapacity) = argumentTable
   let =identityStorage = makeProcessIdentityStorage()
-  let status = if (searchPath) {
-    produce rawSpawnSearchInherited(
+  let status = match program {
+    SearchProgram(executable) => rawSpawnSearchInherited(
       identity: *identityStorage,
       executable: *executable,
       actions: *actionStorage,
       attributes: *attributeStorage,
       arguments: *argumentStorage,
       environment: environment,
-    ).value
-  } else {
-    produce rawSpawnExactInherited(
+    ).value,
+    ExactProgram(executable) => rawSpawnExactInherited(
       identity: *identityStorage,
       executable: *executable,
       actions: *actionStorage,
       attributes: *attributeStorage,
       arguments: *argumentStorage,
       environment: environment,
-    ).value
+    ).value,
   }
   let identity = processIdentityValue(of: *identityStorage)
   let id = processIdValue(of: *identityStorage).value
@@ -1407,7 +1400,6 @@ function invokeSpawnOwned(
   arguments: =PreparedCStringTable,
   environment: =PreparedCStringTable,
 ): =KernelSpawnStep {
-  let ProgramSelection(executable, searchPath) = programSelection(program: program)
   let SpawnFileActions(=actionStorage, =temporaryDescriptors) = actions
   let SpawnAttributes(=attributeStorage) = attributes
   let PreparedCStringTable(=argumentTable, =argumentOwners) = arguments
@@ -1419,24 +1411,23 @@ function invokeSpawnOwned(
     environmentCapacity,
   ) = environmentTable
   let =identityStorage = makeProcessIdentityStorage()
-  let status = if (searchPath) {
-    produce rawSpawnSearchOwned(
+  let status = match program {
+    SearchProgram(executable) => rawSpawnSearchOwned(
       identity: *identityStorage,
       executable: *executable,
       actions: *actionStorage,
       attributes: *attributeStorage,
       arguments: *argumentStorage,
       environment: *environmentStorage,
-    ).value
-  } else {
-    produce rawSpawnExactOwned(
+    ).value,
+    ExactProgram(executable) => rawSpawnExactOwned(
       identity: *identityStorage,
       executable: *executable,
       actions: *actionStorage,
       attributes: *attributeStorage,
       arguments: *argumentStorage,
       environment: *environmentStorage,
-    ).value
+    ).value,
   }
   let identity = processIdentityValue(of: *identityStorage)
   let id = processIdValue(of: *identityStorage).value
@@ -1622,28 +1613,18 @@ function childRawDescriptor(of: ChildDescriptor): RawDescriptor {
   }
 }
 
-function programSelection(program: SpawnProgram): ProgramSelection {
-  return match program {
-    SearchProgram(executable) => ProgramSelection(
-      executable: executable,
-      searchPath: true,
-    ),
-    ExactProgram(executable) => ProgramSelection(
-      executable: executable,
-      searchPath: false,
-    ),
-  }
-}
-
 function waitIdentity(
   identity: ProcessIdentity,
-  blocking: Bool,
+  mode: KernelWaitMode,
 ): Result<KernelHostWaitStatus, KernelError> {
   let =statusStorage = makeWaitStatusStorage()
   let result = rawWaitChild(
     identity: identity,
     status: *statusStorage,
-    options: if (blocking) { produce HostInt(value: 0) } else { produce noHangWait },
+    options: match mode {
+      KernelBlockUntilExit => HostInt(value: 0),
+      KernelCheckWithoutBlocking => noHangWait,
+    },
   )
   let code = hostErrno.value
   if (result == invalidWaitIdentity) {

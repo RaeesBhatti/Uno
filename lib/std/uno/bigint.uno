@@ -23,7 +23,7 @@ let maxShiftBits: Int = 1048576
 /// Arbitrary-precision signed integer. Representation is private and canonical:
 /// zero is always non-negative with empty limbs; limbs are base 2^24 LSB-first.
 export type BigInt = BigInt(
-  private negative: Bool,
+  private polarity: Polarity,
   private limbs: List<Int>,
 )
 
@@ -60,8 +60,8 @@ type DivRemMagResult = DivRemMagResult(
   remainder: List<Int>,
 )
 
-export let zero: BigInt = BigInt(negative: false, limbs: [])
-export let one: BigInt = BigInt(negative: false, limbs: [1])
+export let zero: BigInt = BigInt(polarity: NonNegativeValue, limbs: [])
+export let one: BigInt = BigInt(polarity: NonNegativeValue, limbs: [1])
 
 export function fromInt(of: Int): BigInt {
   if (of == 0) {
@@ -69,12 +69,12 @@ export function fromInt(of: Int): BigInt {
   }
   let isNeg = of < 0
   let mag = isNeg ? exactSub(left: 0, right: of) : of
-  return BigInt(negative: isNeg, limbs: intToLimbs(value: mag))
+  return BigInt(polarity: isNeg ? NegativeValue : NonNegativeValue, limbs: intToLimbs(value: mag))
 }
 
 export function toInt(of: BigInt): Result<Int, OutOfRange> {
   let mag = try limbsToSafeInt(limbs: of.limbs)
-  if (of.negative) {
+  if (of.polarity == NegativeValue) {
     return Ok(exactSub(left: 0, right: mag))
   }
   return Ok(mag)
@@ -91,7 +91,7 @@ export function fromU64(of: U64): BigInt {
   let hiLow16 = exactRem(left: hi, right: 65536)
   let l1 = exactAdd(left: loTop, right: exactMul(left: hiLow16, right: 256))
   let l2 = exactDiv(left: hi, right: 65536)
-  return makeCanonical(negative: false, limbs: [l0, l1, l2])
+  return makeCanonical(polarity: NonNegativeValue, limbs: [l0, l1, l2])
 }
 
 export function fromI64(of: I64): BigInt {
@@ -104,7 +104,7 @@ export function fromI64(of: I64): BigInt {
       right: i64.toU64Bits(of: of),
     )
     let mag = fromU64(of: magBits)
-    return BigInt(negative: true, limbs: mag.limbs)
+    return BigInt(polarity: NegativeValue, limbs: mag.limbs)
   }
   return fromU64(of: i64.toU64Bits(of: of))
 }
@@ -127,7 +127,7 @@ export function fromString(of: String): Result<BigInt, ParseError> {
     end: length,
     acc: [],
   )
-  return Ok(makeCanonical(negative: negative, limbs: limbs))
+  return Ok(makeCanonical(polarity: negative ? NegativeValue : NonNegativeValue, limbs: limbs))
 }
 
 export function fromHex(of: String): Result<BigInt, ParseError> {
@@ -160,7 +160,7 @@ export function fromHex(of: String): Result<BigInt, ParseError> {
     end: length,
     acc: [],
   )
-  return Ok(makeCanonical(negative: negative, limbs: limbs))
+  return Ok(makeCanonical(polarity: negative ? NegativeValue : NonNegativeValue, limbs: limbs))
 }
 
 export function toString(of: BigInt): String {
@@ -169,7 +169,7 @@ export function toString(of: BigInt): String {
     _ => {
       let digits = collectDecimalString(limbs: of.limbs, acc: [])
       let body = asciiBytesToString(codes: digits)
-      produce of.negative ? string.concat(left: "-", right: body) : body
+      produce of.polarity == NegativeValue ? string.concat(left: "-", right: body) : body
     },
   }
 }
@@ -179,9 +179,9 @@ export function toHex(of: BigInt): String {
     [] => "0",
     _ => {
       let revLimbs = list.reverse(of: of.limbs)
-      let codes = formatHexLimbs(msbLimbs: revLimbs, isFirst: true, acc: [])
+      let codes = formatHexLimbs(msbLimbs: revLimbs, position: LeadingLimb, acc: [])
       let body = asciiBytesToString(codes: list.reverse(of: codes))
-      produce of.negative ? string.concat(left: "-", right: body) : body
+      produce of.polarity == NegativeValue ? string.concat(left: "-", right: body) : body
     },
   }
 }
@@ -194,42 +194,42 @@ export function isZero(of: BigInt): Magnitude {
 }
 
 export function isNegative(of: BigInt): Polarity {
-  return of.negative ? NegativeValue : NonNegativeValue
+  return of.polarity
 }
 
 export function sign(of: BigInt): Sign {
   return match of.limbs {
     [] => Zero,
-    _ => of.negative ? Negative : Positive,
+    _ => of.polarity == NegativeValue ? Negative : Positive,
   }
 }
 
 export function neg(of: BigInt): BigInt {
   return match of.limbs {
     [] => zero,
-    _ => BigInt(negative: !of.negative, limbs: of.limbs),
+    _ => BigInt(polarity: of.polarity == NonNegativeValue ? NegativeValue : NonNegativeValue, limbs: of.limbs),
   }
 }
 
 export function abs(of: BigInt): BigInt {
-  return BigInt(negative: false, limbs: of.limbs)
+  return BigInt(polarity: NonNegativeValue, limbs: of.limbs)
 }
 
 export function add(left: BigInt, right: BigInt): BigInt {
-  if (left.negative == right.negative) {
+  if (left.polarity == right.polarity) {
     return makeCanonical(
-      negative: left.negative,
+      polarity: left.polarity,
       limbs: addMagnitudes(left: left.limbs, right: right.limbs),
     )
   }
   return match compareMagnitudes(left: left.limbs, right: right.limbs) {
     0 => zero,
     1 => makeCanonical(
-      negative: left.negative,
+      polarity: left.polarity,
       limbs: subMagnitudes(left: left.limbs, right: right.limbs),
     ),
     _ => makeCanonical(
-      negative: right.negative,
+      polarity: right.polarity,
       limbs: subMagnitudes(left: right.limbs, right: left.limbs),
     ),
   }
@@ -245,7 +245,7 @@ export function mul(left: BigInt, right: BigInt): BigInt {
     _ => match right.limbs {
       [] => zero,
       _ => makeCanonical(
-        negative: left.negative != right.negative,
+        polarity: left.polarity != right.polarity ? NegativeValue : NonNegativeValue,
         limbs: mulMagnitudes(left: left.limbs, right: right.limbs),
       ),
     },
@@ -259,11 +259,11 @@ export function divRem(left: BigInt, right: BigInt): Result<DivRem, ArithError> 
       produce match divRemMagnitudes(dividend: left.limbs, divisor: right.limbs) {
         [quotientLimbs, remainderLimbs] => Ok(DivRem(
           quotient: makeCanonical(
-            negative: left.negative != right.negative,
+            polarity: left.polarity != right.polarity ? NegativeValue : NonNegativeValue,
             limbs: quotientLimbs,
           ),
           remainder: makeCanonical(
-            negative: left.negative,
+            polarity: left.polarity,
             limbs: remainderLimbs,
           ),
         )),
@@ -298,7 +298,7 @@ export function pow(base: BigInt, exponent: Int): Result<BigInt, OutOfRange> {
   }
   return match base.limbs {
     [] => Ok(zero),
-    [1] => if (!base.negative) {
+    [1] => if (base.polarity == NonNegativeValue) {
       produce Ok(one)
     } else {
       produce Ok(exactRem(left: exponent, right: 2) == 0 ? one : base)
@@ -323,23 +323,23 @@ export function gcd(left: BigInt, right: BigInt): BigInt {
 }
 
 export function bitAnd(left: BigInt, right: BigInt): BigInt {
-  if (!left.negative && !right.negative) {
+  if (left.polarity == NonNegativeValue && right.polarity == NonNegativeValue) {
     return makeCanonical(
-      negative: false,
+      polarity: NonNegativeValue,
       limbs: andMag(left: left.limbs, right: right.limbs),
     )
   }
-  if (!left.negative && right.negative) {
+  if (left.polarity == NonNegativeValue && right.polarity == NegativeValue) {
     let rMinus1 = subOneMag(limbs: right.limbs)
     return makeCanonical(
-      negative: false,
+      polarity: NonNegativeValue,
       limbs: andNotMag(left: left.limbs, right: rMinus1),
     )
   }
-  if (left.negative && !right.negative) {
+  if (left.polarity == NegativeValue && right.polarity == NonNegativeValue) {
     let lMinus1 = subOneMag(limbs: left.limbs)
     return makeCanonical(
-      negative: false,
+      polarity: NonNegativeValue,
       limbs: andNotMag(left: right.limbs, right: lMinus1),
     )
   }
@@ -347,55 +347,55 @@ export function bitAnd(left: BigInt, right: BigInt): BigInt {
   let rMinus1 = subOneMag(limbs: right.limbs)
   let combined = orMag(left: lMinus1, right: rMinus1)
   return makeCanonical(
-    negative: true,
+    polarity: NegativeValue,
     limbs: addOneMag(limbs: combined),
   )
 }
 
 export function bitOr(left: BigInt, right: BigInt): BigInt {
-  if (!left.negative && !right.negative) {
+  if (left.polarity == NonNegativeValue && right.polarity == NonNegativeValue) {
     return makeCanonical(
-      negative: false,
+      polarity: NonNegativeValue,
       limbs: orMag(left: left.limbs, right: right.limbs),
     )
   }
-  if (!left.negative && right.negative) {
+  if (left.polarity == NonNegativeValue && right.polarity == NegativeValue) {
     let rMinus1 = subOneMag(limbs: right.limbs)
     let combined = andNotMag(left: rMinus1, right: left.limbs)
-    return makeCanonical(negative: true, limbs: addOneMag(limbs: combined))
+    return makeCanonical(polarity: NegativeValue, limbs: addOneMag(limbs: combined))
   }
-  if (left.negative && !right.negative) {
+  if (left.polarity == NegativeValue && right.polarity == NonNegativeValue) {
     let lMinus1 = subOneMag(limbs: left.limbs)
     let combined = andNotMag(left: lMinus1, right: right.limbs)
-    return makeCanonical(negative: true, limbs: addOneMag(limbs: combined))
+    return makeCanonical(polarity: NegativeValue, limbs: addOneMag(limbs: combined))
   }
   let lMinus1 = subOneMag(limbs: left.limbs)
   let rMinus1 = subOneMag(limbs: right.limbs)
   let combined = andMag(left: lMinus1, right: rMinus1)
-  return makeCanonical(negative: true, limbs: addOneMag(limbs: combined))
+  return makeCanonical(polarity: NegativeValue, limbs: addOneMag(limbs: combined))
 }
 
 export function bitXor(left: BigInt, right: BigInt): BigInt {
-  if (!left.negative && !right.negative) {
+  if (left.polarity == NonNegativeValue && right.polarity == NonNegativeValue) {
     return makeCanonical(
-      negative: false,
+      polarity: NonNegativeValue,
       limbs: xorMag(left: left.limbs, right: right.limbs),
     )
   }
-  if (!left.negative && right.negative) {
+  if (left.polarity == NonNegativeValue && right.polarity == NegativeValue) {
     let rMinus1 = subOneMag(limbs: right.limbs)
     let combined = xorMag(left: left.limbs, right: rMinus1)
-    return makeCanonical(negative: true, limbs: addOneMag(limbs: combined))
+    return makeCanonical(polarity: NegativeValue, limbs: addOneMag(limbs: combined))
   }
-  if (left.negative && !right.negative) {
+  if (left.polarity == NegativeValue && right.polarity == NonNegativeValue) {
     let lMinus1 = subOneMag(limbs: left.limbs)
     let combined = xorMag(left: lMinus1, right: right.limbs)
-    return makeCanonical(negative: true, limbs: addOneMag(limbs: combined))
+    return makeCanonical(polarity: NegativeValue, limbs: addOneMag(limbs: combined))
   }
   let lMinus1 = subOneMag(limbs: left.limbs)
   let rMinus1 = subOneMag(limbs: right.limbs)
   return makeCanonical(
-    negative: false,
+    polarity: NonNegativeValue,
     limbs: xorMag(left: lMinus1, right: rMinus1),
   )
 }
@@ -407,7 +407,7 @@ export function shiftLeft(of: BigInt, by: Int): Result<BigInt, OutOfRange> {
   return match of.limbs {
     [] => Ok(zero),
     _ => Ok(makeCanonical(
-      negative: of.negative,
+      polarity: of.polarity,
       limbs: shiftLeftMag(limbs: of.limbs, bits: by),
     )),
   }
@@ -419,16 +419,16 @@ export function shiftRight(of: BigInt, by: Int): Result<BigInt, OutOfRange> {
   }
   return match of.limbs {
     [] => Ok(zero),
-    _ => if (!of.negative) {
+    _ => if (of.polarity == NonNegativeValue) {
       produce Ok(makeCanonical(
-        negative: false,
+        polarity: NonNegativeValue,
         limbs: shiftRightMag(limbs: of.limbs, bits: by),
       ))
     } else {
       let minus1 = subOneMag(limbs: of.limbs)
       let shifted = shiftRightMag(limbs: minus1, bits: by)
       produce Ok(makeCanonical(
-        negative: true,
+        polarity: NegativeValue,
         limbs: addOneMag(limbs: shifted),
       ))
     },
@@ -436,10 +436,10 @@ export function shiftRight(of: BigInt, by: Int): Result<BigInt, OutOfRange> {
 }
 
 export function compare(left: BigInt, right: BigInt): Ordering {
-  if (left.negative && !right.negative) {
+  if (left.polarity == NegativeValue && right.polarity == NonNegativeValue) {
     return Less
   }
-  if (!left.negative && right.negative) {
+  if (left.polarity == NonNegativeValue && right.polarity == NegativeValue) {
     return Greater
   }
   let magOrd = match compareMagnitudes(left: left.limbs, right: right.limbs) {
@@ -447,7 +447,7 @@ export function compare(left: BigInt, right: BigInt): Ordering {
     1 => Greater,
     _ => Less,
   }
-  if (!left.negative) {
+  if (left.polarity == NonNegativeValue) {
     return magOrd
   }
   return match magOrd {
@@ -537,11 +537,11 @@ extern "rt:uno/bigint" for posix implements {
 
 // --- Core magnitude helpers (base 2^24, LSB-first) ---
 
-function makeCanonical(negative: Bool, limbs: List<Int>): BigInt {
+function makeCanonical(polarity: Polarity, limbs: List<Int>): BigInt {
   let trimmed = trimMagnitude(limbs: limbs)
   return match trimmed {
     [] => zero,
-    _ => BigInt(negative: negative, limbs: trimmed),
+    _ => BigInt(polarity: polarity, limbs: trimmed),
   }
 }
 
@@ -1446,18 +1446,22 @@ function prependPaddedDecimal(
   )
 }
 
+type LimbPosition =
+  | LeadingLimb
+  | LowerLimb
+
 function formatHexLimbs(
   msbLimbs: List<Int>,
-  isFirst: Bool,
+  position: LimbPosition,
   acc: List<Int>,
 ): List<Int> {
   return match msbLimbs {
     [] => acc,
     [head, ...tail] => {
-      let nextAcc = isFirst
+      let nextAcc = position == LeadingLimb
         ? pushMinimalHexReversed(value: head, acc: acc)
         : pushPaddedHexReversed(value: head, shift: 20, acc: acc)
-      produce formatHexLimbs(msbLimbs: tail, isFirst: false, acc: nextAcc)
+      produce formatHexLimbs(msbLimbs: tail, position: LowerLimb, acc: nextAcc)
     },
   }
 }

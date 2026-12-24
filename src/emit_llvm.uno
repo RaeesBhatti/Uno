@@ -28,6 +28,7 @@ import { type Span, Span } from "file:./diag.uno"
 import "file:./ast.uno" as ast
 import "file:./names.uno" as nameRoles
 import {
+  type BoolLiteral,
   type Module,
   type Decl,
   type Expr,
@@ -189,6 +190,10 @@ import {
   TEFun,
   TERecord,
   TEHole,
+  Unrestricted,
+  Internal,
+  LitTrue,
+  LitFalse,
 } from "file:./ast.uno"
 import "file:./modules.uno" as modules
 import "file:./check.uno" as check
@@ -256,7 +261,7 @@ type Local =
 /// A host function may keep a borrowed address after its call returns, so a
 /// local borrowed anywhere in the function keeps its value until its scope ends.
 type LocalLifetime = UntilLastUse | WholeScope
-type LocalRead = LocalRead(binding: LocalSlot, isLastUse: Bool)
+type LocalRead = LocalRead(binding: LocalSlot, isLastUse: Pred)
 type SlotScalar = SlotScalar(slot: String, scalar: StaticType)
 type InternedStr =
   | InternedString(text: String, id: Int, limit: Int)
@@ -4863,12 +4868,12 @@ function importedExternTypesForAdapters(
         foreign: foreignType.foreign,
         local: foreignType.name,
         linear: foreignType.linear,
-        exported: false,
+        exported: Internal,
         carrier: foreignType.carrier,
-        storage: false,
-        view: false,
-        mutableView: false,
-        dynamic: false,
+        storage: No,
+        view: No,
+        mutableView: No,
+        dynamic: No,
         layout: None,
         operations: [],
         span: foreignType.span,
@@ -5125,7 +5130,7 @@ function externStorageTypeNamed(types: List<ExternType>, local: String): Pred {
   return match types {
     [] => No,
     [foreignType, ...rest] => if (foreignType.local == local) {
-      produce if (foreignType.storage) { produce Yes } else { produce No }
+      produce if (foreignType.storage == Yes) { produce Yes } else { produce No }
     } else {
       produce externStorageTypeNamed(types: rest, local: local)
     },
@@ -5163,13 +5168,13 @@ function storageHasTakeOperation(operations: List<ExternStorageOperation>): Pred
 function externStorageArrayTypeNamed(types: List<ExternType>, local: String): Pred {
   return match types {
     [] => No,
-    [foreignType, ...rest] => if (foreignType.local == local && foreignType.storage) {
+    [foreignType, ...rest] => if (foreignType.local == local && foreignType.storage == Yes) {
       // Only fixed C array objects undergo one array-to-pointer decay.
       // Dynamic `storage "T" array` owns a separately sized sequence of T
       // elements, so its borrowed ABI is T* and must pass the payload pointer
       // directly. Dereferencing that pointer would pass element zero (the
       // exact argv/EFAULT failure this distinction prevents).
-      produce if (!foreignType.dynamic && (
+      produce if (foreignType.dynamic == No && (
         storageHasSlotSelector(operations: foreignType.operations) == Yes
         || string.contains(of: foreignType.foreign, substring: "[")
       )) {
@@ -5291,16 +5296,16 @@ function emitPosixExternTypePass(
           acc: "",
         )
         + "#endif\n"
-      let isStorage = foreignType.storage || foreignType.view
+      let isStorage = foreignType.storage == Yes || foreignType.view == Yes
       let emitted = if (storagePass == Yes) {
-        produce if (foreignType.storage) {
+        produce if (foreignType.storage == Yes) {
           produce emitPosixStorageType(
             foreignType: foreignType,
             types: allTypes,
             prefix: prefix,
             guard: guard,
           )
-        } else if (foreignType.view) {
+        } else if (foreignType.view == Yes) {
           produce emitPosixViewType(
             foreignType: foreignType,
             types: allTypes,
@@ -6272,7 +6277,7 @@ function emitPosixStorageOperation(
   let header = "UnoVal " + host + "(" + params + ") {\n"
   return match operation {
     ExternStorageNull(_, _) => "#error \"null observation is invalid on compiler-owned storage\"\n",
-    ExternStorageZeroed(_) => if (foreignType.dynamic) {
+    ExternStorageZeroed(_) => if (foreignType.dynamic == Yes) {
       produce header
         + "  int64_t uno_capacity = uno_as_int(arg0);\n"
         + "  void *uno_storage = uno_owned_storage_allocate(sizeof(" + alias + "), _Alignof("
@@ -6288,7 +6293,7 @@ function emitPosixStorageOperation(
         + alias + "), 1, false);\n"
         + "  return uno_v_int((int64_t)(uint64_t)(uintptr_t)uno_storage);\n}\n"
     },
-    ExternStorageEnd(_) => if (foreignType.dynamic && ownsSlots == Yes) {
+    ExternStorageEnd(_) => if (foreignType.dynamic == Yes && ownsSlots == Yes) {
       produce header + "  " + alias + " *uno_storage = (" + alias + " *)" + pointer + ";\n"
         + "  uno_owned_storage_require_empty(uno_storage);\n"
         + "  uno_owned_storage_release(uno_storage);\n  return uno_v_unit();\n}\n"
@@ -6297,8 +6302,8 @@ function emitPosixStorageOperation(
         + ");\n  return uno_v_unit();\n}\n"
     },
     ExternStorageGet(selector: selector, signature: _, parameters: _) => {
-      let index = if (foreignType.dynamic) { produce "uno_as_int(arg1)" } else { produce "0" }
-      let typed = if (foreignType.dynamic) {
+      let index = if (foreignType.dynamic == Yes) { produce "uno_as_int(arg1)" } else { produce "0" }
+      let typed = if (foreignType.dynamic == Yes) {
         produce alias + " *uno_storage = (" + alias + " *)" + pointer + ";\n"
           + "  uno_owned_storage_check_index(uno_storage, " + index + ");\n"
       } else {
@@ -6316,18 +6321,18 @@ function emitPosixStorageOperation(
     },
     ExternStorageSet(selector: selector, signature: _, parameters: _) => {
       let dynamic = foreignType.dynamic
-      let index = if (dynamic) { produce "uno_as_int(arg1)" } else { produce "0" }
-      let valueIndex = if (dynamic) { produce 2 } else { produce 1 }
+      let index = if (dynamic == Yes) { produce "uno_as_int(arg1)" } else { produce "0" }
+      let valueIndex = if (dynamic == Yes) { produce 2 } else { produce 1 }
       let valueType = storageParameterTypeAt(params: signature.params, index: valueIndex)
       let typed = alias + " *uno_storage = (" + alias + " *)" + pointer + ";\n"
-        + if (dynamic) {
+        + if (dynamic == Yes) {
           produce "  uno_owned_storage_check_index(uno_storage, " + index + ");\n"
         } else {
           produce ""
         }
       let selected = storageSelectedExpression(selector: selector, storage: storage, index: index)
       let expected = externCType(ty: valueType, types: types)
-      let occupancy = if (dynamic && ownsSlots == Yes) {
+      let occupancy = if (dynamic == Yes && ownsSlots == Yes) {
         produce "  uno_owned_storage_claim_slot(uno_storage, " + index + ");\n"
       } else {
         produce ""
@@ -6510,7 +6515,7 @@ function emitPosixExternFunctions(
             exported: _,
             isAsync: isAsync,
             span: _,
-          ) => if (match generics { [] => false, _ => true } || isAsync) {
+          ) => if (match generics { [] => false, _ => true } || isAsync == Yes) {
             produce "#error \"POSIX extern implementations must be synchronous and non-generic\"\n"
           } else {
             produce emitPosixExternFunction(
@@ -6983,7 +6988,7 @@ type ExternPodShape = ExternPodShape(constructor: String, fields: List<CtorField
 
 function externPodShape(successType: TypeExpr, decls: List<Decl>): Option<ExternPodShape> {
   return match successType {
-    TENamed(name: name, args: [], linear: false) => externPodShapeNamed(
+    TENamed(name: name, args: [], linear: Unrestricted) => externPodShapeNamed(
       name: name,
       decls: decls,
     ),
@@ -6997,7 +7002,7 @@ function externPodShapeNamed(name: String, decls: List<Decl>): Option<ExternPodS
     [decl, ...rest] => match decl {
       DType(
         name: found,
-        linear: false,
+        linear: Unrestricted,
         generics: [],
         ctors: [CtorShape(name: constructor, fields: fields)],
         exported: _,
@@ -7079,8 +7084,8 @@ function externPodFieldAssertions(
               + "` must produce a Boolean or integral value\");\n",
           }
           produce match ty {
-            TENamed(name: "Int", args: [], linear: false) => integral + bounded + signed,
-            TENamed(name: "Bool", args: [], linear: false) =>
+            TENamed(name: "Int", args: [], linear: Unrestricted) => integral + bounded + signed,
+            TENamed(name: "Bool", args: [], linear: Unrestricted) =>
               "_Static_assert(__builtin_classify_type(" + member + ") == 1 || "
                 + "__builtin_types_compatible_p(__typeof__(" + member + "), _Bool), "
                 + "\"C POD member `" + mapping.foreign + "` of `" + foreign
@@ -7196,8 +7201,8 @@ function externPodValueStores(
         Some(mapping) => {
           let member = "uno_output." + mapping.foreign
           produce match ty {
-            TENamed(name: "Int", args: [], linear: false) => "uno_v_int((int64_t)(" + member + "))",
-            TENamed(name: "Bool", args: [], linear: false) => match mapping.macro {
+            TENamed(name: "Int", args: [], linear: Unrestricted) => "uno_v_int((int64_t)(" + member + "))",
+            TENamed(name: "Bool", args: [], linear: Unrestricted) => match mapping.macro {
               None => "uno_v_bool((" + member + ") != 0)",
               Some(name) => "uno_v_bool((" + name + "(" + member + ")) != 0)",
             },
@@ -13615,24 +13620,24 @@ function lookupLocalSlot(locals: List<Local>, name: String): Option<LocalSlot> {
 
 /// Resolve one read together with whether the binding is dead after it.
 function lookupLocalRead(locals: List<Local>, name: String): Option<LocalRead> {
-  return lookupLocalReadGo(locals: locals, name: name, isPending: false, leavesFunction: false)
+  return lookupLocalReadGo(locals: locals, name: name, isPending: No, leavesFunction: No)
 }
 
-function lookupLocalReadGo(locals: List<Local>, name: String, isPending: Bool, leavesFunction: Bool): Option<LocalRead> {
+function lookupLocalReadGo(locals: List<Local>, name: String, isPending: Pred, leavesFunction: Pred): Option<LocalRead> {
   return match locals {
     [] => None,
     [NamedLocal(name: bound, binding: binding, lifetime: lifetime), ...rest] => if (bound == name) {
-      produce Some(LocalRead(binding: binding, isLastUse: !isPending && lifetime == UntilLastUse))
+      produce Some(LocalRead(binding: binding, isLastUse: isPending == No && lifetime == UntilLastUse ? Yes : No))
     } else {
       produce lookupLocalReadGo(locals: rest, name: name, isPending: isPending, leavesFunction: leavesFunction)
     },
     [PendingReads(names: names), ...rest] => lookupLocalReadGo(
       locals: rest,
       name: name,
-      isPending: isPending || (!leavesFunction && nameSetHas(set: names, name: name) == Yes),
+      isPending: isPending == Yes || (leavesFunction == No && nameSetHas(set: names, name: name) == Yes) ? Yes : No,
       leavesFunction: leavesFunction,
     ),
-    [FunctionExit, ...rest] => lookupLocalReadGo(locals: rest, name: name, isPending: isPending, leavesFunction: true),
+    [FunctionExit, ...rest] => lookupLocalReadGo(locals: rest, name: name, isPending: isPending, leavesFunction: Yes),
     [_, ...rest] => lookupLocalReadGo(locals: rest, name: name, isPending: isPending, leavesFunction: leavesFunction),
   }
 }
@@ -13641,7 +13646,7 @@ function lookupLocalReadGo(locals: List<Local>, name: String, isPending: Bool, l
 /// leaves unit behind, so every scope-exit release of the slot stays valid.
 function readLocalIr(register: String, read: LocalRead): String {
   let load = "  " + register + " = load %UnoVal, ptr " + read.binding.slot + "\n"
-  return if (ownsHeap(scalar: read.binding.scalar) == Yes && read.isLastUse) {
+  return if (ownsHeap(scalar: read.binding.scalar) == Yes && read.isLastUse == Yes) {
     produce load + "  store %UnoVal zeroinitializer, ptr " + read.binding.slot + "\n"
   } else {
     produce load + retainValuesIr(values: [register])
@@ -15493,7 +15498,7 @@ function addNamedAliases(
     [ImportItem(name: name, isType: isType, linear: _), ...rest] => addNamedAliases(
       items: rest,
       prefix: prefix,
-      acc: list.append(item: Alias(name: isType ? typeAliasName(name: name) : name, prefix: prefix), onto: acc),
+      acc: list.append(item: Alias(name: isType == Yes ? typeAliasName(name: name) : name, prefix: prefix), onto: acc),
     ),
   }
 }
@@ -18162,8 +18167,8 @@ function llvmIntValue(value: Int): String {
   return "{ i64 1, i64 " + util.intToString(n: value) + " }"
 }
 
-function llvmBoolValue(value: Bool): String {
-  return llvmBoolBitsValue(bit: if (value) { produce "1" } else { produce "0" })
+function llvmBoolValue(value: BoolLiteral): String {
+  return llvmBoolBitsValue(bit: if (value == LitTrue) { produce "1" } else { produce "0" })
 }
 
 function llvmBoolBitsValue(bit: String): String {
@@ -18273,8 +18278,7 @@ function emitExprNode(
     EBinary(op: OpAnd, left: left, right: right, span: _) => emitLogical(
       left: left,
       right: right,
-      evaluateRightWhen: true,
-      shortcut: false,
+      op: LogicalAnd,
       prefix: prefix,
       aliases: aliases,
       st: st,
@@ -18282,8 +18286,7 @@ function emitExprNode(
     EBinary(op: OpOr, left: left, right: right, span: _) => emitLogical(
       left: left,
       right: right,
-      evaluateRightWhen: false,
-      shortcut: true,
+      op: LogicalOr,
       prefix: prefix,
       aliases: aliases,
       st: st,
@@ -18505,7 +18508,7 @@ function emitExprNode(
     },
     ETry(inner: inner, span: _) => match inner {
       EBinary(op: op, left: left, right: right, span: _) if emitsCheckedArithmetic(op: op) == Yes =>
-        emitScalarTry(outcome: emitCheckedArithmetic(op: op, left: left, right: right, needError: true, prefix: prefix, aliases: aliases, st: st)),
+        emitScalarTry(outcome: emitCheckedArithmetic(op: op, left: left, right: right, needError: Yes, prefix: prefix, aliases: aliases, st: st)),
       _ => emitWrappedTry(inner: inner, prefix: prefix, aliases: aliases, st: st),
     },
     // POSIX Uno tasks are direct values (the old Rust backend also
@@ -18693,7 +18696,7 @@ function emitBorrowedBase(e: Expr, prefix: String, aliases: List<Alias>, st: =Em
   let =input = EmitSt(code: code, meta: meta)
   return match e {
     EVar(name: name, span: _) => match lookupLocalRead(locals: meta.locals, name: rsIdent(name: name)) {
-      Some(LocalRead(LocalSlot(slot, scalar), false)) => {
+      Some(LocalRead(LocalSlot(slot, scalar), No)) => {
         let EmitSt(=slotCode, slotMeta) = input
         let register = scalarRegister(scalar: scalar, register: reservedTemp(meta: slotMeta, offset: 0))
         produce BorrowedRead(st: appendCode(
@@ -19207,9 +19210,9 @@ function emitVar(
 ): =LlvmER {
   let localGet = prefix + "_" + name + "_get"
   if (name == "true") {
-    return LlvmER(st: st, val: llvmBoolValue(value: true))
+    return LlvmER(st: st, val: llvmBoolValue(value: LitTrue))
   } else if (name == "false") {
-    return LlvmER(st: st, val: llvmBoolValue(value: false))
+    return LlvmER(st: st, val: llvmBoolValue(value: LitFalse))
   } else if (name == "None") {
     let EmitSt(=st1Code, st1Meta) = st
     let t = reservedTemp(meta: st1Meta, offset: 0)
@@ -19787,11 +19790,17 @@ function emitCoalesce(
   return loadResult(slot: slot, st: st6)
 }
 
+/// Where each left operand goes, and the result when the right one is skipped.
+type LogicalBranches = LogicalBranches(whenTrue: String, whenFalse: String, shortcut: BoolLiteral)
+
+type LogicalOp =
+  | LogicalAnd
+  | LogicalOr
+
 function emitLogical(
   left: Expr,
   right: Expr,
-  evaluateRightWhen: Bool,
-  shortcut: Bool,
+  op: LogicalOp,
   prefix: String,
   aliases: List<Alias>,
   st: =EmitSt,
@@ -19808,16 +19817,18 @@ function emitLogical(
   let EmitSt(=st2Code, st2Meta) = st1
   let slot = reservedTemp(meta: st2Meta, offset: 0)
   let =st2 = reserveTemps(code: st2Code, meta: st2Meta, count: 1)
-  let trueLabel = if (evaluateRightWhen) { produce rightL } else { produce shortcutL }
-  let falseLabel = if (evaluateRightWhen) { produce shortcutL } else { produce rightL }
+  let branches = match op {
+    LogicalAnd => LogicalBranches(whenTrue: rightL, whenFalse: shortcutL, shortcut: LitFalse),
+    LogicalOr => LogicalBranches(whenTrue: shortcutL, whenFalse: rightL, shortcut: LitTrue),
+  }
   let =st3 = appendCode(
     st: allocateFrameSlot(slot: slot, storage: "%UnoVal", st: st2),
     line: truthIr(bit: condition, value: leftVal)
-      + "  br i1 " + condition + ", label %" + trueLabel + ", label %" + falseLabel + "\n"
+      + "  br i1 " + condition + ", label %" + branches.whenTrue + ", label %" + branches.whenFalse + "\n"
       + shortcutL + ":\n",
   )
   let =st5 = appendCode(
-    st: storeResult(value: llvmBoolValue(value: shortcut), slot: slot, st: st3),
+    st: storeResult(value: llvmBoolValue(value: branches.shortcut), slot: slot, st: st3),
     line: "  br label %" + endL + "\n"
       + rightL + ":\n",
   )
@@ -20537,8 +20548,13 @@ function matchPayloadBinding(pat: Pattern, name: String): Option<Option<String>>
   }
 }
 
-function matchFailureBinding(pat: Pattern, result: Bool): Option<Option<String>> {
-  if (result) {
+/// The type whose two constructors a scalar match distinguishes.
+type ScalarOutcomeType =
+  | ResultOutcome
+  | OptionOutcome
+
+function matchFailureBinding(pat: Pattern, outcome: ScalarOutcomeType): Option<Option<String>> {
+  if (outcome == ResultOutcome) {
     return matchPayloadBinding(pat: pat, name: "Err")
   }
   return match pat {
@@ -20548,19 +20564,19 @@ function matchFailureBinding(pat: Pattern, result: Bool): Option<Option<String>>
   }
 }
 
-function matchScalarArms(arms: List<MatchArm>, result: Bool): Option<ScalarMatchArms> {
-  let success = result ? "Ok" : "Some"
+function matchScalarArms(arms: List<MatchArm>, outcome: ScalarOutcomeType): Option<ScalarMatchArms> {
+  let success = outcome == ResultOutcome ? "Ok" : "Some"
   return match arms {
     [MatchArm(pattern: p0, guard: None, body: b0), MatchArm(pattern: p1, guard: None, body: b1)] =>
       match matchPayloadBinding(pat: p0, name: success) {
         Some(okBind) => match p1 {
           PWild => Some(ScalarMatchArms(okBind: okBind, okBody: b0, errBind: None, errBody: b1)),
-          _ => match matchFailureBinding(pat: p1, result: result) {
+          _ => match matchFailureBinding(pat: p1, outcome: outcome) {
             Some(errBind) => Some(ScalarMatchArms(okBind: okBind, okBody: b0, errBind: errBind, errBody: b1)),
             None => None,
           },
         },
-        None => match matchFailureBinding(pat: p0, result: result) {
+        None => match matchFailureBinding(pat: p0, outcome: outcome) {
           Some(errBind) => match matchPayloadBinding(pat: p1, name: success) {
             Some(okBind) => Some(ScalarMatchArms(okBind: okBind, okBody: b1, errBind: errBind, errBody: b0)),
             None => None,
@@ -20587,7 +20603,7 @@ function emitCheckedArithmetic(
   op: BinOp,
   left: Expr,
   right: Expr,
-  needError: Bool,
+  needError: Pred,
   prefix: String,
   aliases: List<Alias>,
   st: =EmitSt,
@@ -20664,7 +20680,7 @@ function emitCheckedArithmetic(
         + "arith.div.failed." + id + ":\n"
         + "  br i1 " + zero + ", label %" + divZeroL + ", label %" + ovfL + "\n"
         + divZeroL + ":\n"
-        + (needError ? "  " + divZeroVal + " = call %UnoVal @DivisionByZero_get()\n" : "")
+        + (needError == Yes ? "  " + divZeroVal + " = call %UnoVal @DivisionByZero_get()\n" : "")
         + "  br label %" + endL + "\n" + intOkL + ":\n"
         + "  " + resNum + " = " + operation + " i64 " + lNum + ", " + rNum + "\n"
     },
@@ -20691,21 +20707,21 @@ function emitCheckedArithmetic(
       + releaseValuesIr(values: [slowScr])
       + "  br label %" + endL + "\n"
       + ovfL + ":\n"
-      + (needError ? "  " + ovfVal + " = call %UnoVal @Overflow_get()\n" : "")
+      + (needError == Yes ? "  " + ovfVal + " = call %UnoVal @Overflow_get()\n" : "")
       + "  br label %" + endL + "\n"
       + endL + ":\n"
       + "  " + success + " = phi i1 [ true, %" + intOkL + " ], [ " + slowIsOk + ", %" + slowL + " ], [ false, %" + ovfL + " ]"
       + (divLike ? ", [ false, %" + divZeroL + " ]" : "") + "\n"
       + "  " + payload + " = phi %UnoVal [ " + boxed + ", %" + intOkL + " ], [ " + slowVal + ", %" + slowL + " ], [ "
-      + (needError ? ovfVal : "zeroinitializer") + ", %" + ovfL + " ]"
-      + (divLike ? ", [ " + (needError ? divZeroVal : "zeroinitializer") + ", %" + divZeroL + " ]" : "") + "\n",
+      + (needError == Yes ? ovfVal : "zeroinitializer") + ", %" + ovfL + " ]"
+      + (divLike ? ", [ " + (needError == Yes ? divZeroVal : "zeroinitializer") + ", %" + divZeroL + " ]" : "") + "\n",
   )
   return ScalarOutcome(st: restoreLocals(st: st2, locals: outerLocals), succeeded: success, payload: payload, failureIr: "", failure: payload)
 }
 
 /// Checked arithmetic on operands already proven Int. Overflow and division
 /// by zero keep their exact error values, built only on the failing edge.
-function emitStaticIntArithmetic(op: BinOp, left: String, right: String, needError: Bool, st: =EmitSt): =ScalarOutcome {
+function emitStaticIntArithmetic(op: BinOp, left: String, right: String, needError: Pred, st: =EmitSt): =ScalarOutcome {
   let EmitSt(=code, meta) = st
   let leftWord = reservedTemp(meta: meta, offset: 0)
   let rightWord = reservedTemp(meta: meta, offset: 1)
@@ -20755,8 +20771,8 @@ function emitStaticIntArithmetic(op: BinOp, left: String, right: String, needErr
     ),
     succeeded: succeeded,
     payload: payload,
-    failureIr: needError ? failureIr : "",
-    failure: needError ? failure : "zeroinitializer",
+    failureIr: needError == Yes ? failureIr : "",
+    failure: needError == Yes ? failure : "zeroinitializer",
   )
 }
 
@@ -20893,7 +20909,7 @@ function byteMatchKind(callee: Expr, prefix: String, aliases: List<Alias>, meta:
   }
 }
 
-function emitByteRead(args: List<LabeledValue<Expr>>, needError: Bool, prefix: String, aliases: List<Alias>, st: =EmitSt): =ScalarOutcome {
+function emitByteRead(args: List<LabeledValue<Expr>>, needError: Pred, prefix: String, aliases: List<Alias>, st: =EmitSt): =ScalarOutcome {
   let EmitSt(=code, meta) = st
   let outerLocals = meta.locals
   let borrowedSlot = match args {
@@ -20963,8 +20979,8 @@ function emitByteRead(args: List<LabeledValue<Expr>>, needError: Bool, prefix: S
     st: restoreLocals(st: emitted, locals: outerLocals),
     succeeded: valid,
     payload: payload,
-    failureIr: needError ? "  " + error + " = call %UnoVal @OutOfRange_get()\n" : "",
-    failure: needError ? error : "zeroinitializer",
+    failureIr: needError == Yes ? "  " + error + " = call %UnoVal @OutOfRange_get()\n" : "",
+    failure: needError == Yes ? error : "zeroinitializer",
   )
 }
 
@@ -20975,11 +20991,11 @@ function emitMatch(
   aliases: List<Alias>,
   st: =EmitSt, position: ExprPosition): =LlvmER {
   return match scrut {
-    EBinary(op: op, left: left, right: right, span: _) if emitsCheckedArithmetic(op: op) == Yes => match matchScalarArms(arms: arms, result: true) {
+    EBinary(op: op, left: left, right: right, span: _) if emitsCheckedArithmetic(op: op) == Yes => match matchScalarArms(arms: arms, outcome: ResultOutcome) {
       Some(matched) => {
         let EmitSt(=code, meta) = st
         let =pending = beginPendingReads(later: usesBeforeArms(arms: arms, after: noUses()), st: EmitSt(code: code, meta: meta))
-        let =outcome = emitCheckedArithmetic(op: op, left: left, right: right, needError: match matched.errBind { Some(_) => true, None => false }, prefix: prefix, aliases: aliases, st: pending)
+        let =outcome = emitCheckedArithmetic(op: op, left: left, right: right, needError: match matched.errBind { Some(_) => Yes, None => No }, prefix: prefix, aliases: aliases, st: pending)
         produce emitScalarMatch(
           outcome: endOutcomeReads(before: meta.locals, outcome: outcome),
           matched: matched, prefix: prefix, aliases: aliases, position: position,
@@ -20991,10 +21007,10 @@ function emitMatch(
       let EmitSt(=code, meta) = st
       let =viewed = EmitSt(code: code, meta: meta)
       produce match byteMatchKind(callee: callee, prefix: prefix, aliases: aliases, meta: meta) {
-        Some(kind) => match matchScalarArms(arms: arms, result: kind == ByteResult) {
+        Some(kind) => match matchScalarArms(arms: arms, outcome: kind == ByteResult ? ResultOutcome : OptionOutcome) {
           Some(matched) => {
             let =pending = beginPendingReads(later: usesBeforeArms(arms: arms, after: noUses()), st: viewed)
-            let =outcome = emitByteRead(args: args, needError: match matched.errBind { Some(_) => true, None => false }, prefix: prefix, aliases: aliases, st: pending)
+            let =outcome = emitByteRead(args: args, needError: match matched.errBind { Some(_) => Yes, None => No }, prefix: prefix, aliases: aliases, st: pending)
             produce emitScalarMatch(
               outcome: endOutcomeReads(before: meta.locals, outcome: outcome),
               matched: matched, prefix: prefix, aliases: aliases, position: position,
@@ -21215,7 +21231,7 @@ function emitPatCond(pat: Pattern, scr: String, st: =EmitSt): =LlvmCR {
       produce LlvmCR(st: st6, val: c)
     },
     PLitBool(value: v) => {
-      let bv = if (v) {
+      let bv = if (v == LitTrue) {
         produce 1
       } else {
         produce 0
@@ -21704,7 +21720,7 @@ function emitOwnedPatBinds(pat: Pattern, scr: String, later: Uses, st: =EmitSt):
         produce releaseValues(values: [scr], st: emitPatBinds(pat: pat, scr: scr, st: st))
       } else {
         produce emitOwnedCtorBinds(
-          fields: ast.resolvedConstructorFields(resolved: resolved), constructor: layout.name, arity: arity, isRebuilt: isRebuilt, scr: scr, later: later, st: st,
+          fields: ast.resolvedConstructorFields(resolved: resolved), constructor: layout.name, arity: arity, isRebuilt: isRebuilt ? Yes : No, scr: scr, later: later, st: st,
         )
       }
     },
@@ -21719,7 +21735,7 @@ function emitOwnedCtorBinds(
   fields: List<ConstructorPatternField>,
   constructor: String,
   arity: Int,
-  isRebuilt: Bool,
+  isRebuilt: Pred,
   scr: String,
   later: Uses,
   st: =EmitSt,
@@ -21745,7 +21761,7 @@ function emitOwnedCtorBinds(
       + movedL + ":\n"
       + "  " + children + " = getelementptr %UnoArcNamed, ptr " + block + ", i64 1\n"
       + owned.moved
-      + (isRebuilt ? "" : "  call void @uno_arc_named_drop_reuse(ptr " + block + ")\n")
+      + (isRebuilt == Yes ? "" : "  call void @uno_arc_named_drop_reuse(ptr " + block + ")\n")
       + "  br label %" + joinedL + "\n"
       // Copies retain their fields first: once this owner is gone, another
       // thread may destroy the block.
@@ -21753,7 +21769,7 @@ function emitOwnedCtorBinds(
       + "  br label %" + joinedL + "\n"
       + joinedL + ":\n" + owned.joined,
   )
-  let =reusable = if (isRebuilt) {
+  let =reusable = if (isRebuilt == Yes) {
     produce bindReusableBlock(block: block, arity: arity, st: extracted)
   } else {
     produce extracted
@@ -21914,7 +21930,7 @@ function retainValuesIr(values: List<String>): String {
 /// word gets its own prefix, so the two calling conventions never share a name.
 function sourceEntry(mangled: String, params: List<TypedSlot>, result: NativeWord): SourceEntry {
   let parameters = list.map(over: params, transform: (item: TypedSlot) => declaredWord(declared: item.ty))
-  let isTagged = list.fold(over: parameters, from: result == TaggedWord, with: (accumulated: Bool, item: NativeWord) => accumulated && item == TaggedWord)
+  let isTagged = result == TaggedWord && list.fold(over: parameters, from: Yes, with: (accumulated: Pred, item: NativeWord) => item == TaggedWord ? accumulated : No) == Yes
   return SourceEntry(symbol: isTagged ? owningFunctionName(mangled: mangled) : "unb." + mangled, parameters: parameters, result: result)
 }
 
@@ -21955,17 +21971,17 @@ function resultWord(name: String, params: List<Param>, declared: DeclaredType, b
   let selfName = shadowed == Yes ? "" : name
   return match declaredWord(declared: declared) {
     TaggedWord => TaggedWord,
-    word => if (blockTailCallsOther(items: body, name: selfName, isTail: true, isRegionTail: true) == Yes) { produce TaggedWord } else { produce word },
+    word => if (blockTailCallsOther(items: body, name: selfName, isTail: Yes, isRegionTail: Yes) == Yes) { produce TaggedWord } else { produce word },
   }
 }
 
 /// `isRegionTail` tells where a `produce` in this block goes: braces of a
 /// statement `if` do not end the region it exits.
-function blockTailCallsOther(items: List<Expr>, name: String, isTail: Bool, isRegionTail: Bool): Pred {
+function blockTailCallsOther(items: List<Expr>, name: String, isTail: Pred, isRegionTail: Pred): Pred {
   return match items {
     [] => No,
     [last] => tailCallsOther(e: last, name: name, isTail: isTail, isRegionTail: isRegionTail),
-    [item, ...rest] => if (tailCallsOther(e: item, name: name, isTail: false, isRegionTail: isRegionTail) == Yes) {
+    [item, ...rest] => if (tailCallsOther(e: item, name: name, isTail: No, isRegionTail: isRegionTail) == Yes) {
       produce Yes
     } else {
       let nextName = if (name == "") {
@@ -21983,33 +21999,33 @@ function blockTailCallsOther(items: List<Expr>, name: String, isTail: Bool, isRe
 }
 
 function anyTailCallsOther(items: List<Expr>, name: String): Pred {
-  return blockTailCallsOther(items: items, name: name, isTail: false, isRegionTail: false)
+  return blockTailCallsOther(items: items, name: name, isTail: No, isRegionTail: No)
 }
 
 /// Whether `e` can leave the function `name` through a call to anything else.
-function tailCallsOther(e: Expr, name: String, isTail: Bool, isRegionTail: Bool): Pred {
+function tailCallsOther(e: Expr, name: String, isTail: Pred, isRegionTail: Pred): Pred {
   return match e {
     EInt(value: _, span: _) | EFloat(value: _, span: _) | EBool(value: _, span: _) | EStr(value: _, span: _) | EVar(name: _, span: _)
     // A lambda returns from its own frame.
     | ELambda(params: _, body: _, span: _) => No,
     ECall(callee: callee, args: args, span: _) => {
       let isSelf = match callee { EVar(name: called, span: _) => name != "" && called == name, _ => false }
-      produce if (isTail && !isSelf) {
+      produce if (isTail == Yes && !isSelf) {
         produce Yes
       } else {
         produce anyTailCallsOther(items: list.prepend(item: callee, onto: list.map(over: args, transform: (item: LabeledValue<Expr>) => item.value)), name: name)
       }
     },
-    EPipe(op: _, subject: subject, stage: stage, span: _) => if (isTail) { produce Yes } else { produce anyTailCallsOther(items: [subject, stage], name: name) },
+    EPipe(op: _, subject: subject, stage: stage, span: _) => if (isTail == Yes) { produce Yes } else { produce anyTailCallsOther(items: [subject, stage], name: name) },
     ETemplate(tag: tag, head: _, interpolations: interpolations, span: _) => {
       let holes = list.map(over: interpolations, transform: (item: TemplateInterpolation) => item.value)
       produce match tag {
         None => anyTailCallsOther(items: holes, name: name),
-        Some(callee) => if (isTail) { produce Yes } else { produce anyTailCallsOther(items: list.prepend(item: callee, onto: holes), name: name) },
+        Some(callee) => if (isTail == Yes) { produce Yes } else { produce anyTailCallsOther(items: list.prepend(item: callee, onto: holes), name: name) },
       }
     },
-    EReturn(inner: inner, span: _) => tailCallsOther(e: inner, name: name, isTail: true, isRegionTail: true),
-    EProduce(inner: inner, span: _) => tailCallsOther(e: inner, name: name, isTail: isTail || isRegionTail, isRegionTail: isTail || isRegionTail),
+    EReturn(inner: inner, span: _) => tailCallsOther(e: inner, name: name, isTail: Yes, isRegionTail: Yes),
+    EProduce(inner: inner, span: _) => tailCallsOther(e: inner, name: name, isTail: isTail == Yes || isRegionTail == Yes ? Yes : No, isRegionTail: isTail == Yes || isRegionTail == Yes ? Yes : No),
     EAwait(inner: inner, span: _) => tailCallsOther(e: inner, name: name, isTail: isTail, isRegionTail: isTail),
     EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => if (
       anyTailCallsOther(items: [cond], name: name) == Yes

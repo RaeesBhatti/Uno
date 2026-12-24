@@ -7,11 +7,16 @@ import { type Bytes } from "uno:bytes"
 
 export type Socket = Socket(private handle: String)
 
+/// Whether the closing handshake completed.
+export type Closure =
+  | CleanClose
+  | AbnormalClose
+
 export type Event =
   | Opened(protocol: String)
   | TextMessage(value: String)
   | BinaryMessage(value: Bytes)
-  | Closed(code: Int, reason: String, clean: Bool)
+  | Closed(code: Int, reason: String, closure: Closure)
   | Failed(message: String)
 
 export type WebSocketError = WebSocketError(message: String)

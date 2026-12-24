@@ -9,7 +9,11 @@ import "uno:schema"
 import { type Schema } from "uno:schema"
 import "uno:result"
 
-type Row = Row(name: String, active: Bool)
+type Membership =
+  | Active
+  | Inactive
+
+type Row = Row(name: String, active: Membership)
 
 type DemoError =
   | JsonFailed(message: String)
@@ -17,13 +21,13 @@ type DemoError =
 
 let row: Schema<Row> = schema.shape({
   name: schema.required(values: schema.string),
-  active: schema.required(values: schema.bool),
+  active: schema.required(values: schema.flag(whenTrue: Active, whenFalse: Inactive)),
 })
 let usersJson = json.codec(using: schema.list(of: row))
 
 function activeNames(of: List<Row>): List<String> {
   return of
-    |> list.filter(where: (u) => u.active ? Keep : Drop)
+    |> list.filter(where: (u) => u.active == Active ? Keep : Drop)
     |> list.map(transform: (u) => u.name)
     |> list.sort(by: string.compare)
 }
@@ -60,8 +64,8 @@ export function main(): Result<Int, DemoError> {
 }
 
 test "inactive users are excluded" {
-  let out = [Row(name: "ana", active: true), Row(name: "bo", active: false)]
-    |> list.filter(where: (u) => u.active ? Keep : Drop)
+  let out = [Row(name: "ana", active: Active), Row(name: "bo", active: Inactive)]
+    |> list.filter(where: (u) => u.active == Active ? Keep : Drop)
     |> list.map(transform: (u) => u.name)
   return if (!(out == ["ana"])) {
     produce panic("assertion failed")

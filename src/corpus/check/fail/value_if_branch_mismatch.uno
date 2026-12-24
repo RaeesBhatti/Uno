@@ -1,6 +1,10 @@
-function pick(flag: Bool): Int {
+type Switch =
+  | On
+  | Off
+
+function pick(flag: Switch): Int {
   let pair = {
-    a: if (flag) {
+    a: if (flag == On) {
       produce 1
     } else {
       produce "one"
@@ -11,5 +15,5 @@ function pick(flag: Bool): Int {
 }
 
 export function main(): Int {
-  return pick(flag: true)
+  return pick(flag: On)
 }

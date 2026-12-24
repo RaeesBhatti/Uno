@@ -4,6 +4,8 @@ import "uno:log" as log
 
 type Outcome = Done | Pending
 
+type Readiness = Ready | Waiting
+
 type Failure = Failure(message: String)
 
 type Point = Point(x: Int, y: Int)
@@ -14,29 +16,29 @@ function announce(message: String): void {
   return log.info(message)
 }
 
-function require(condition: Bool): Result<void, Failure> {
-  return condition ? Ok(void) : Err(Failure(message: "required"))
+function require(readiness: Readiness): Result<void, Failure> {
+  return readiness == Ready ? Ok(void) : Err(Failure(message: "required"))
 }
 
 function stop(reason: String): Never {
   return panic(reason)
 }
 
-function observe(outcome: Outcome, ready: Bool): void {
+function observe(outcome: Outcome, readiness: Readiness): void {
   match outcome {
     Done => announce(message: "done"),
     Pending => void,
   }
   match outcome {
     Done => { announce(message: "done") },
-    Pending => if (ready) { announce(message: "ready") },
+    Pending => if (readiness == Ready) { announce(message: "ready") },
   }
-  if (ready) {
+  if (readiness == Ready) {
     log.warn(message: "ready")
   } else {
     stop(reason: "never ready")
   }
-  ready ? announce(message: "yes") : void
+  readiness == Ready ? announce(message: "yes") : void
   return void
 }
 
@@ -60,8 +62,8 @@ function sum(point: Point, values: List<Int>): Int {
 export function main(): Result<Int, Failure> {
   let _ = announce(message: "started")
   announce(message: "running")
-  observe(outcome: Done, ready: true)
+  observe(outcome: Done, readiness: Ready)
   handled(result: Ok(1))
-  try require(condition: true)
+  try require(readiness: Ready)
   return Ok(sum(point: Point(x: 0, y: 1), values: [1]))
 }

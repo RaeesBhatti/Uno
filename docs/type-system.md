@@ -124,16 +124,23 @@ Normative rules:
    sum type `True | False`.
 
 ```ts
-function label(b: Bool): String {
-  match b {
-    true  -> "yes"
-    false -> "no"
-  }
+function label(count: Int): String {
+  let empty = count == 0
+  return empty ? "none" : "some"
 }
 ```
 
-Logical operators `!` / `&&` / `||` are language primitives. Functions must not
-return `Bool` (R-NO-PROP / E0410); use conditions at the call site.
+Logical operators `!` / `&&` / `||` are language primitives. A function must not
+return `Bool`, and no parameter or stored field may contain one (R-NO-PROP /
+E0410). Compute the condition where it is used, and pass a named outcome:
+
+```ts
+type Visibility =
+  | Shown
+  | Hidden
+
+function panel(title: String, visibility: Visibility): Node { … }
+```
 
 ### 4.2 Other primitives
 
@@ -168,7 +175,8 @@ handle it.
 **Empty success is `void`, a nullary ADT or an opaque non-Bool brand, not abstract Bool.**
 Functions must not return pure `Bool` (or Bool-equation abstract types) — see
 R-NO-PROP / E0410. Domain ADTs, including two-nullary sums (`Close|KeepAlive`),
-are allowed as results. **Bool is for conditions**, not APIs.
+are allowed as results, parameters and fields. **Bool is for conditions**, not
+APIs or data models.
 
 ```ts
 // deleted.uno
@@ -195,7 +203,8 @@ Why this shape:
 - **`Bool` stays one type** for conditions and comparisons — not a proof carrier.
 - **Nullary ADTs name the outcome**; home modules mint the only inhabitant.
 - **Erasure is a frozen tag object** — readable JS, matchable if needed.
-- Do **not** return `Bool` from a function (E0410). Domain ADTs (including
+- Do **not** return `Bool` from a function, take it as a parameter, or store it
+  in a field (E0410). Domain ADTs (including
   two-nullary sums) are fine as results.
 
 **Discouraged:** abstract `type X = Bool` for empty success; `Result<Bool, E>`
@@ -427,14 +436,7 @@ export let schema: Schema<UserId> = schema.transform(
 
 ```ts
 // deleted.uno — empty success proof
-export type Deleted = Bool
-export function deleted(): Deleted { true }
-export function toBool(value: Deleted): Bool { value }
-export let schema: Schema<Deleted> = schema.transform(
-  from: schema.bool,
-  decode: (b) => if (b) { Ok(b) } else { Err(ExpectedTrue) },
-  encode: toBool,
-)
+export type Deleted = | Deleted
 ```
 
 Domain brands encode **meaning** (`Port`), not merely width (`U16`). Width is
@@ -465,8 +467,7 @@ uses declared types (including brands and shapes).
 ### 10.1 Empty success pattern
 
 ```ts
-export type Deleted = Bool
-export function deleted(): Deleted { true }
+export type Deleted = | Deleted
 
 function deleteUser(id: UserId): Result<Deleted, DbError> { … }
 
@@ -510,6 +511,8 @@ External formats are **boundary grammars**, not the app’s type system.
 `Schema<T>` describes which structural values produce `T` and how a valid `T`
 returns to that structure. Primitive schemas cover `Bool`, `Int`, `Float`, and
 `String`; `list`, `dict`, `object`, `nullable`, and `transform` compose them.
+`schema.flag(whenTrue:, whenFalse:)` decodes a JSON boolean straight into two
+domain values, so no field or `transform` callback handles a `Bool`.
 Domain invariants belong in nominal types and enter a schema through
 `schema.transform`, never through generic validators that still return a plain
 carrier type.

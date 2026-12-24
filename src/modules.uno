@@ -34,7 +34,9 @@ import {
 } from "file:./check.uno"
 import "file:./ast.uno" as ast
 import {
-  type LabeledValue, LabeledValue,
+  type Linearity,
+  type LabeledValue,
+  LabeledValue,
   type Module,
   type Import,
   type ImportItem,
@@ -45,9 +47,14 @@ import {
   type TypeExpr,
   type ExternType,
   type ExternFunctionType,
-  type NamedValue, NamedValue,
+  type NamedValue,
+  NamedValue,
   Param,
-  TENamed, TEHole, TERecord, TEFun, TEVoid,
+  TENamed,
+  TEHole,
+  TERecord,
+  TEFun,
+  TEVoid,
   CtorNullary,
   CtorPayload,
   CtorShape,
@@ -65,6 +72,10 @@ import {
   DTest,
   DLaw,
   DProof,
+  Linear,
+  Unrestricted,
+  Exported,
+  Internal,
 } from "file:./ast.uno"
 
 export type WebImplementation =
@@ -770,8 +781,8 @@ function otherPrivateModuleRoot(path: String, from: Int): Option<String> {
 /// `name` is relative to a `std/` directory, such as `uno/internal/list_impl`.
 function isPrivateModuleName(name: String): Pred {
   let isInternal = util.contains(s: name, needle: "/internal/") == Yes
-    && list.fold(over: ["uno/", "posix/", "web/"], from: false, with: (found: Bool, scheme: String) =>
-      found || util.startsWith(s: name, prefix: scheme) == Yes)
+    && list.fold(over: ["uno/", "posix/", "web/"], from: No, with: (found: Pred, scheme: String) =>
+      found == Yes ? Yes : util.startsWith(s: name, prefix: scheme)) == Yes
   // `posix/startup` exists only so that compilers built before the move to
   // `posix/internal/startup` can still bootstrap from this tree.
   return isInternal || name == "posix/startup" ? Yes : No
@@ -803,7 +814,7 @@ function namedImportDiagnostics(imports: List<Import>, fromPath: String, loaded:
         Some(found) => namedImportExports(decls: found.module.decls),
         None => [],
       }
-      let exported = list.sort(over: declared, by: (left: NamedValue<Bool>, right: NamedValue<Bool>) => string.compare(left: left.name, right: right.name))
+      let exported = list.sort(over: declared, by: (left: NamedValue<Pred>, right: NamedValue<Pred>) => string.compare(left: left.name, right: right.name))
       let requested = list.sort(over: items, by: (left: ImportItem, right: ImportItem) => string.compare(left: namedImportKey(name: left.name, isType: left.isType), right: namedImportKey(name: right.name, isType: right.isType)))
       produce match target {
         Some(_) => checkNamedImportExports(items: requested, exported: exported, path: path, span: span, diags: diags),
@@ -814,31 +825,31 @@ function namedImportDiagnostics(imports: List<Import>, fromPath: String, loaded:
   }))
 }
 
-function namedImportKey(name: String, isType: Bool): String {
-  return isType ? "type " + name : name
+function namedImportKey(name: String, isType: Pred): String {
+  return isType == Yes ? "type " + name : name
 }
 
-function namedImportExports(decls: List<Decl>): List<NamedValue<Bool>> {
-  return list.fold(over: decls, from: [], with: (exports: List<NamedValue<Bool>>, decl: Decl) => match decl {
-    DType(name: name, linear: _, generics: _, ctors: ctors, exported: true, span: _) => list.fold(
+function namedImportExports(decls: List<Decl>): List<NamedValue<Pred>> {
+  return list.fold(over: decls, from: [], with: (exports: List<NamedValue<Pred>>, decl: Decl) => match decl {
+    DType(name: name, linear: _, generics: _, ctors: ctors, exported: Exported, span: _) => list.fold(
       over: ctors,
-      from: list.prepend(item: NamedValue(name: namedImportKey(name: name, isType: true), value: false), onto: exports),
-      with: (names: List<NamedValue<Bool>>, ctor: Ctor) => {
+      from: list.prepend(item: NamedValue(name: namedImportKey(name: name, isType: Yes), value: No), onto: exports),
+      with: (names: List<NamedValue<Pred>>, ctor: Ctor) => {
         let entry = match ctor {
-          CtorNullary(name: name) | CtorPayload(name: name, ty: _) => NamedValue(name: name, value: false),
-          CtorShape(name: name, fields: fields) => NamedValue(name: name, value: list.fold(over: fields, from: false, with: (hidden: Bool, field: CtorField) => hidden || field.isPrivate)),
+          CtorNullary(name: name) | CtorPayload(name: name, ty: _) => NamedValue(name: name, value: No),
+          CtorShape(name: name, fields: fields) => NamedValue(name: name, value: list.fold(over: fields, from: No, with: (hidden: Pred, field: CtorField) => hidden == Yes || field.isPrivate == Yes ? Yes : No)),
         }
         produce list.prepend(item: entry, onto: names)
       },
     ),
-    DTypeSubset(name: name, linear: _, generics: _, constructors: _, parent: _, exported: true, span: _)
-    | DTypeEquation(name: name, linear: _, generics: _, rhs: _, exported: true, span: _) =>
-      list.prepend(item: NamedValue(name: namedImportKey(name: name, isType: true), value: false), onto: exports),
+    DTypeSubset(name: name, linear: _, generics: _, constructors: _, parent: _, exported: Exported, span: _)
+    | DTypeEquation(name: name, linear: _, generics: _, rhs: _, exported: Exported, span: _) =>
+      list.prepend(item: NamedValue(name: namedImportKey(name: name, isType: Yes), value: No), onto: exports),
     DExternTarget(path: _, target: _, body: ExternDeclarations(types: types, functionTypes: _, constants: _, callbacks: _, functions: _), span: _) =>
-      list.fold(over: types, from: exports, with: (names: List<NamedValue<Bool>>, foreignType: ExternType) => if (foreignType.exported == false) { produce names } else {
-        let withType = list.prepend(item: NamedValue(name: namedImportKey(name: foreignType.local, isType: true), value: false), onto: names)
+      list.fold(over: types, from: exports, with: (names: List<NamedValue<Pred>>, foreignType: ExternType) => if (foreignType.exported == Internal) { produce names } else {
+        let withType = list.prepend(item: NamedValue(name: namedImportKey(name: foreignType.local, isType: Yes), value: No), onto: names)
         produce match foreignType.carrier {
-          Some(_) => list.prepend(item: NamedValue(name: foreignType.local, value: false), onto: withType),
+          Some(_) => list.prepend(item: NamedValue(name: foreignType.local, value: No), onto: withType),
           None => withType,
         }
       }),
@@ -902,7 +913,7 @@ function importLoadSpan(imports: List<Import>, fromPath: String, message: String
 
 function builtinNamedImport(path: String, item: ImportItem): Pred {
   let name = item.name
-  let belongs = if (item.isType) {
+  let belongs = if (item.isType == Yes) {
     produce match path {
       "uno:core" => name == "List" || name == "Void" || name == "Never",
       "uno:list" => name == "List",
@@ -927,7 +938,7 @@ function builtinNamedImport(path: String, item: ImportItem): Pred {
   return belongs ? Yes : No
 }
 
-function checkNamedImportExports(items: List<ImportItem>, exported: List<NamedValue<Bool>>, path: String, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+function checkNamedImportExports(items: List<ImportItem>, exported: List<NamedValue<Pred>>, path: String, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
   return match items {
     [] => diags,
     [item, ...rest] => {
@@ -946,13 +957,13 @@ function checkNamedImportExports(items: List<ImportItem>, exported: List<NamedVa
             produce diags
           } else if (order == Equal) {
             produce match exported {
-              [head, ..._] => head.value ? list.prepend(item: check.privateConstructorError(name: item.name, span: span), onto: diags) : diags,
+              [head, ..._] => head.value == Yes ? list.prepend(item: check.privateConstructorError(name: item.name, span: span), onto: diags) : diags,
               [] => panic("empty named import export list compared equal"),
             }
           } else if (builtinNamedImport(path: path, item: item) == Yes) {
             produce diags
           } else {
-            produce list.prepend(item: diag.error(code: "E0300", span: span, message: "`" + path + "` does not export " + (item.isType ? "type" : "constructor") + " `" + item.name + "`"), onto: diags)
+            produce list.prepend(item: diag.error(code: "E0300", span: span, message: "`" + path + "` does not export " + (item.isType == Yes ? "type" : "constructor") + " `" + item.name + "`"), onto: diags)
           }
           produce checkNamedImportExports(items: rest, exported: exported, path: path, span: span, diags: checked)
         },
@@ -1795,7 +1806,7 @@ function namedTypeImportProjections(imports: List<Import>, fromPath: String, loa
 function importsNamedType(items: List<ImportItem>): Pred {
   return match items {
     [] => No,
-    [item, ...rest] => item.isType ? Yes : importsNamedType(items: rest),
+    [item, ...rest] => item.isType == Yes ? Yes : importsNamedType(items: rest),
   }
 }
 
@@ -1948,10 +1959,10 @@ function importedExternTypesFromTypes(
       types: rest,
       moduleIdentity: moduleIdentity,
       items: items,
-      acc: if (foreignType.exported && importedTypeItemNamed(
+      acc: if (foreignType.exported == Exported && importedTypeItemNamed(
         items: items,
         name: foreignType.local,
-        allowConstructor: false,
+        allowConstructor: No,
       ) == Yes) {
         produce list.prepend(
           item: ImportedExternType(
@@ -1971,10 +1982,10 @@ function importedExternTypesFromTypes(
   }
 }
 
-function importedTypeItemNamed(items: List<ImportItem>, name: String, allowConstructor: Bool): Pred {
+function importedTypeItemNamed(items: List<ImportItem>, name: String, allowConstructor: Pred): Pred {
   return match items {
     [] => No,
-    [item, ...rest] => if (item.name == name && (item.isType || allowConstructor)) {
+    [item, ...rest] => if (item.name == name && (item.isType == Yes || allowConstructor == Yes)) {
       produce Yes
     } else {
       produce importedTypeItemNamed(items: rest, name: name, allowConstructor: allowConstructor)
@@ -2043,7 +2054,7 @@ function importedSubsetsFromDecls(
           generics: _,
           constructors: constructors,
           parent: parent,
-          exported: true,
+          exported: Exported,
           span: _,
         ) => list.append(
           item: ImportedSubset(
@@ -2208,10 +2219,10 @@ function namedTypeImportOrigins(
   }
 }
 
-function canonicalImportedType(path: String, name: String, explicit: Bool, loaded: List<LoadedModule>, depth: Int): Option<String> {
+function canonicalImportedType(path: String, name: String, explicit: Pred, loaded: List<LoadedModule>, depth: Int): Option<String> {
   return match findLoadedModule(path: path, loaded: loaded) {
     None => None,
-    Some(module) => if (!explicit) {
+    Some(module) => if (explicit == No) {
       // Only a constructor import that also names its declaring type is an annotation binding.
       produce if (exportsConstructedType(decls: module.module.decls, name: name) == Yes) {
         produce Some(nominalOwner(path: path) + "::" + name)
@@ -2240,7 +2251,7 @@ function exportsConstructedType(decls: List<Decl>, name: String): Pred {
   return match decls {
     [] => No,
     [decl, ...rest] => match decl {
-      DType(name: typeName, linear: _, generics: _, ctors: [_, ..._], exported: true, span: _) => if (typeName == name) {
+      DType(name: typeName, linear: _, generics: _, ctors: [_, ..._], exported: Exported, span: _) => if (typeName == name) {
         produce Yes
       } else {
         produce exportsConstructedType(decls: rest, name: name)
@@ -2255,9 +2266,9 @@ function namedTypeImportSource(imports: List<Import>, fromPath: String, name: St
     [] => None,
     [imp, ...rest] => {
       let origin = match imp {
-        ImpNamed(path: importPath, items: items, span: _) => if (importedTypeItemNamed(items: items, name: name, allowConstructor: true) == Yes) {
+        ImpNamed(path: importPath, items: items, span: _) => if (importedTypeItemNamed(items: items, name: name, allowConstructor: Yes) == Yes) {
           produce match importedSourcePath(importPath: importPath, fromPath: fromPath) {
-            Some(source) => canonicalImportedType(path: source, name: name, explicit: importedTypeItemNamed(items: items, name: name, allowConstructor: false) == Yes, loaded: loaded, depth: depth),
+            Some(source) => canonicalImportedType(path: source, name: name, explicit: importedTypeItemNamed(items: items, name: name, allowConstructor: No), loaded: loaded, depth: depth),
             None => None,
           }
         } else { produce None },
@@ -2390,17 +2401,17 @@ function exportedLinearNamesFromDecls(
     [] => acc,
     [decl, ...rest] => {
       let next = match decl {
-        DType(name: name, linear: true, generics: _, ctors: _, exported: true, span: _) =>
+        DType(name: name, linear: Linear, generics: _, ctors: _, exported: Exported, span: _) =>
           list.prepend(item: moduleAlias + "::" + name, onto: acc),
-        DTypeEquation(name: name, linear: true, generics: _, rhs: _, exported: true, span: _) =>
+        DTypeEquation(name: name, linear: Linear, generics: _, rhs: _, exported: Exported, span: _) =>
           list.prepend(item: moduleAlias + "::" + name, onto: acc),
         DTypeSubset(
           name: name,
-          linear: true,
+          linear: Linear,
           generics: _,
           constructors: _,
           parent: _,
-          exported: true,
+          exported: Exported,
           span: _,
         ) => list.prepend(item: moduleAlias + "::" + name, onto: acc),
         DExternTarget(
@@ -2435,7 +2446,7 @@ function exportedLinearExternNames(
     [foreignType, ...rest] => exportedLinearExternNames(
       types: rest,
       moduleAlias: moduleAlias,
-      acc: if (foreignType.exported && foreignType.linear) {
+      acc: if (foreignType.exported == Exported && foreignType.linear == Linear) {
         produce list.prepend(
           item: moduleAlias + "::" + foreignType.local,
           onto: acc,
@@ -2476,7 +2487,7 @@ export function importEdges(imports: List<Import>, fromPath: String): List<Impor
 function importerLets(loaded: Option<LoadedModule>): Option<Module> {
   return match loaded {
     None => None,
-    Some(module) => list.fold(over: module.module.decls, from: false, with: (found: Bool, decl: Decl) => found || match decl { DLet(name: _, linear: _, ty: _, value: _, exported: _, span: _) => true, _ => false }) ? Some(module.module) : None,
+    Some(module) => list.fold(over: module.module.decls, from: No, with: (found: Pred, decl: Decl) => match decl { DLet(name: _, linear: _, ty: _, value: _, exported: _, span: _) => Yes, _ => found }) == Yes ? Some(module.module) : None,
   }
 }
 
@@ -2498,7 +2509,7 @@ function importNeedsAnalysis(imp: Import, alias: String, importer: Option<Module
 
 function importIsTypeOnly(imp: Import): Pred {
   return match imp {
-    ImpNamed(path: _, items: items, span: _) => items != [] && list.fold(over: items, from: true, with: (only: Bool, item: ImportItem) => only && item.isType) ? Yes : No,
+    ImpNamed(path: _, items: [first, ...rest], span: _) => list.fold(over: rest, from: first.isType, with: (only: Pred, item: ImportItem) => only == Yes ? item.isType : No),
     _ => No,
   }
 }
@@ -2651,9 +2662,9 @@ function collectProjections(decls: List<Decl>, all: List<Decl>, scope: NominalSc
             None => entries,
             Some(field) => list.prepend(item: ImportedFunction(
               moduleAlias: "", protocolModuleAlias: "", moduleIdentity: scope.path, name: carrier.local, generics: [],
-              params: [LabeledValue(label: Some(field), value: TENamed(name: "Int", args: [], linear: false))],
+              params: [LabeledValue(label: Some(field), value: TENamed(name: "Int", args: [], linear: Unrestricted))],
               ret: TENamed(name: scope.path + "::" + carrier.local, args: [], linear: carrier.linear),
-              isConstructor: false, isShape: true, isValue: false, privateFields: [], invokedParams: None,
+              isConstructor: No, isShape: Yes, isValue: No, privateFields: [], invokedParams: None,
             ), onto: entries),
           }),
         _ => acc,
@@ -2663,21 +2674,21 @@ function collectProjections(decls: List<Decl>, all: List<Decl>, scope: NominalSc
   }
 }
 
-function shapeProjection(name: String, linear: Bool, generics: List<String>, fields: List<CtorField>, scope: NominalScope): ImportedFunction {
+function shapeProjection(name: String, linear: Linearity, generics: List<String>, fields: List<CtorField>, scope: NominalScope): ImportedFunction {
   return ImportedFunction(
     moduleAlias: "", protocolModuleAlias: "", moduleIdentity: scope.path, name: name, generics: generics,
     params: list.map(over: fields, transform: (field: CtorField) => LabeledValue(label: Some(field.name), value: canonicalTypeExpr(te: field.ty, generics: generics, scope: scope))),
     ret: TENamed(name: scope.owner + "::" + name, args: genericTypeArguments(names: generics), linear: linear),
-    isConstructor: false, isShape: true, isValue: false, privateFields: privateCtorFieldNames(fields: fields), invokedParams: None,
+    isConstructor: No, isShape: Yes, isValue: No, privateFields: privateCtorFieldNames(fields: fields), invokedParams: None,
   )
 }
 
-function variantProjection(typeName: String, linear: Bool, generics: List<String>, constructor: String, params: List<LabeledValue<TypeExpr>>, scope: NominalScope): ImportedFunction {
+function variantProjection(typeName: String, linear: Linearity, generics: List<String>, constructor: String, params: List<LabeledValue<TypeExpr>>, scope: NominalScope): ImportedFunction {
   return ImportedFunction(
     moduleAlias: "", protocolModuleAlias: "", moduleIdentity: scope.path, name: constructor, generics: generics,
     params: params,
     ret: TENamed(name: scope.owner + "::" + typeName, args: genericTypeArguments(names: generics), linear: linear),
-    isConstructor: false, isShape: false, isValue: false, privateFields: [], invokedParams: None,
+    isConstructor: No, isShape: No, isValue: No, privateFields: [], invokedParams: None,
   )
 }
 
@@ -2771,7 +2782,7 @@ function importedFunctionsFromDecls(
           exported: exported,
           isAsync: _,
           span: _,
-        ) => if (exported) {
+        ) => if (exported == Exported) {
           produce list.append(
             item: ImportedFunction(
               moduleAlias: moduleAlias,
@@ -2781,9 +2792,9 @@ function importedFunctionsFromDecls(
               generics: generics,
               params: list.map(over: params, transform: (parameter: Param) => LabeledValue(label: Some(parameter.name), value: canonicalTypeExpr(te: parameter.ty, generics: generics, scope: scope))),
               ret: canonicalTypeExpr(te: ret, generics: generics, scope: scope),
-              isConstructor: false,
-              isShape: false,
-              isValue: false,
+              isConstructor: No,
+              isShape: No,
+              isValue: No,
               privateFields: [],
               invokedParams: initInvokedParams(invoked: invoked, name: name),
             ),
@@ -2792,7 +2803,7 @@ function importedFunctionsFromDecls(
         } else {
           produce acc
         },
-        DLet(name: name, linear: _, ty: ty, value: _, exported: exported, span: _) => if (exported) {
+        DLet(name: name, linear: _, ty: ty, value: _, exported: exported, span: _) => if (exported == Exported) {
           produce match ty {
             Some(valueType) => list.append(
               item: ImportedFunction(
@@ -2803,9 +2814,9 @@ function importedFunctionsFromDecls(
                 generics: [],
                 params: [],
                 ret: canonicalTypeExpr(te: valueType, generics: [], scope: scope),
-                isConstructor: false,
-                isShape: false,
-                isValue: true,
+                isConstructor: No,
+                isShape: No,
+                isValue: Yes,
                 privateFields: [],
                 invokedParams: None,
               ),
@@ -2819,9 +2830,9 @@ function importedFunctionsFromDecls(
               generics: [],
               params: [],
               ret: TEHole,
-              isConstructor: false,
-              isShape: false,
-              isValue: true,
+              isConstructor: No,
+              isShape: No,
+              isValue: Yes,
               privateFields: [],
               invokedParams: None,
             ), onto: acc),
@@ -2836,11 +2847,11 @@ function importedFunctionsFromDecls(
           linear: linear,
           generics: generics,
           ctors: ctors,
-          exported: true,
+          exported: Exported,
           span: span,
         ) => importedCtorFunctions(
           ctors: ctors,
-          shape: match ctors { [CtorShape(name: _, fields: _)] => true, _ => false },
+          shape: match ctors { [CtorShape(name: _, fields: _)] => Yes, _ => No },
           typeName: typeName,
           generics: generics,
           linear: linear,
@@ -2851,7 +2862,7 @@ function importedFunctionsFromDecls(
           span: span,
           acc: acc,
         ),
-        DType(name: _, linear: _, generics: _, ctors: _, exported: false, span: _) => acc,
+        DType(name: _, linear: _, generics: _, ctors: _, exported: Internal, span: _) => acc,
         DExtern(path: _, fns: _, span: _) => acc,
         DExternTarget(path: _, target: _, body: ExternDeclarations(types: types, functionTypes: _, constants: _, callbacks: _, functions: _), span: _) =>
           importedCarrierConstructors(
@@ -2889,7 +2900,7 @@ function importedCarrierConstructors(
   acc: List<ImportedFunction>,
 ): List<ImportedFunction> {
   return list.fold(over: types, from: acc, with: (functions: List<ImportedFunction>, foreignType: ExternType) => match foreignType.carrier {
-    Some(field) => if (foreignType.exported) {
+    Some(field) => if (foreignType.exported == Exported) {
       produce list.append(
         item: ImportedFunction(
           moduleAlias: moduleAlias,
@@ -2897,11 +2908,11 @@ function importedCarrierConstructors(
           moduleIdentity: moduleIdentity,
           name: foreignType.local,
           generics: [],
-          params: [LabeledValue(label: Some(field), value: TENamed(name: "Int", args: [], linear: false))],
+          params: [LabeledValue(label: Some(field), value: TENamed(name: "Int", args: [], linear: Unrestricted))],
           ret: canonicalTypeExpr(te: TENamed(name: foreignType.local, args: [], linear: foreignType.linear), generics: [], scope: scope),
-          isConstructor: true,
-          isShape: true,
-          isValue: false,
+          isConstructor: Yes,
+          isShape: Yes,
+          isValue: No,
           privateFields: [],
           invokedParams: None,
         ),
@@ -2914,10 +2925,10 @@ function importedCarrierConstructors(
 
 function importedCtorFunctions(
   ctors: List<Ctor>,
-  shape: Bool,
+  shape: Pred,
   typeName: String,
   generics: List<String>,
-  linear: Bool,
+  linear: Linearity,
   moduleAlias: String,
   protocolModuleAlias: String,
   moduleIdentity: String,
@@ -2946,9 +2957,9 @@ function importedCtorFunctions(
           generics: generics,
           params: [],
           ret: owned,
-          isConstructor: true,
-          isShape: false,
-          isValue: false,
+          isConstructor: Yes,
+          isShape: No,
+          isValue: No,
           privateFields: [],
           invokedParams: None,
         ),
@@ -2960,9 +2971,9 @@ function importedCtorFunctions(
           generics: generics,
           params: [LabeledValue(label: None, value: canonicalTypeExpr(te: ty, generics: generics, scope: scope))],
           ret: owned,
-          isConstructor: true,
-          isShape: false,
-          isValue: false,
+          isConstructor: Yes,
+          isShape: No,
+          isValue: No,
           privateFields: [],
           invokedParams: None,
         ),
@@ -2974,9 +2985,9 @@ function importedCtorFunctions(
           generics: generics,
           params: list.map(over: fields, transform: (field: CtorField) => LabeledValue(label: Some(field.name), value: canonicalTypeExpr(te: field.ty, generics: generics, scope: scope))),
           ret: owned,
-          isConstructor: true,
+          isConstructor: Yes,
           isShape: shape,
-          isValue: false,
+          isValue: No,
           privateFields: privateCtorFieldNames(fields: fields), invokedParams: None,
         ),
       }
@@ -3001,7 +3012,7 @@ function genericTypeArguments(names: List<String>): List<TypeExpr> {
   return match names {
     [] => [],
     [name, ...rest] => list.prepend(
-      item: TENamed(name: name, args: [], linear: false),
+      item: TENamed(name: name, args: [], linear: Unrestricted),
       onto: genericTypeArguments(names: rest),
     ),
   }
@@ -3013,7 +3024,7 @@ function genericTypeArguments(names: List<String>): List<TypeExpr> {
 function privateCtorFieldNames(fields: List<CtorField>): List<String> {
   return match fields {
     [] => [],
-    [field, ...rest] => if (field.isPrivate) {
+    [field, ...rest] => if (field.isPrivate == Yes) {
       produce list.prepend(item: field.name, onto: privateCtorFieldNames(fields: rest))
     } else {
       produce privateCtorFieldNames(fields: rest)

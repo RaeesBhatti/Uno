@@ -23,8 +23,12 @@ type Parsed =
 type ParsedString =
   | ParsedString(value: String, at: Int)
 
+type ElementTag =
+  | SelfClosing
+  | OpenTag
+
 type ParsedAttrs =
-  | ParsedAttrs(attributes: List<XmlAttr>, at: Int, selfClosing: Bool)
+  | ParsedAttrs(attributes: List<XmlAttr>, at: Int, tag: ElementTag)
 
 function add(a: Int, b: Int): Int {
   return match a + b | Ok(value) => value | Err(_) => panic("XML input index overflow")
@@ -196,7 +200,7 @@ function attrs(source: Bytes, at: Int, reversed: List<XmlAttr>): Result<ParsedAt
       ParsedAttrs(
         attributes: list.reverse(of: reversed),
         at: add(a: position, b: 2),
-        selfClosing: true,
+        tag: SelfClosing,
       ),
     )
   }
@@ -206,7 +210,7 @@ function attrs(source: Bytes, at: Int, reversed: List<XmlAttr>): Result<ParsedAt
       ParsedAttrs(
         attributes: list.reverse(of: reversed),
         at: add(a: position, b: 1),
-        selfClosing: false,
+        tag: OpenTag,
       ),
     )
   }
@@ -328,7 +332,7 @@ function parseElement(source: Bytes, at: Int, depth: Int): Result<Parsed, XmlErr
     return children(source, at: add(a: end, b: 1), parent: name, attributes: noAttributes, depth, nodes: noChildren)
   }
   let attributes = try attrs(source, at: end, reversed: noAttributes)
-  if (attributes.selfClosing) {
+  if (attributes.tag == SelfClosing) {
     return Ok(
       Parsed(
         node: XmlElement(name, attributes: attributes.attributes, children: noChildren),

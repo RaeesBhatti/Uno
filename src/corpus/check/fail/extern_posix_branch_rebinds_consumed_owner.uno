@@ -11,10 +11,14 @@ extern "<stdint.h>" for posix {
   }
 }
 
-function main(flag: Bool): Int {
+type Switch =
+  | On
+  | Off
+
+function main(flag: Switch): Int {
   let =cell = makeI64()
   let view = i64Address(of: *cell)
-  let picked = if (flag) {
+  let picked = if (flag == On) {
     endI64(of: cell)
     let =cell = makeI64()
 

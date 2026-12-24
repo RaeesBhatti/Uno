@@ -1,9 +1,9 @@
-export function pick(b: Bool): Int {
-  return match b {
+export function pick(count: Int): Int {
+  return match count > 0 {
     true => 42,
     false => 0,
   }
 }
 export function main(): Int {
-  return pick(b: true)
+  return pick(count: 1)
 }

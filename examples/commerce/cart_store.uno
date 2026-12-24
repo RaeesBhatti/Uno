@@ -12,7 +12,7 @@ import { Keep, Drop } from "uno:core"
 import "file:./catalog.uno" as catalog
 import { type Catalog } from "file:./catalog.uno"
 import "file:./product.uno" as product
-import { type Product, type Variant } from "file:./product.uno"
+import { type Product, type Variant, Unavailable } from "file:./product.uno"
 import "file:./cart.uno" as cart
 import { type Cart, Cart, CartLine, Merchandise, CartProduct, ActionResult, type ActionResult } from "file:./cart.uno"
 import "file:./text.uno" as text
@@ -158,7 +158,7 @@ export function add(store: Store, id: Uuid, data: Catalog, variantId: String, qu
     None => Err(CartError(message: "Unknown variant '" + variantId + "'")),
     Some(found) => Ok(found),
   }
-  if (!entry.variant.availableForSale) {
+  if (entry.variant.availableForSale == Unavailable) {
     return Err(CartError(message: "Variant '" + variantId + "' is not available for sale"))
   }
   let stored = storedCart(store: store, id: id)

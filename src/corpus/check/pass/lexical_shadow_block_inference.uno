@@ -1,21 +1,25 @@
 import "uno:list" as list
 
+type Switch =
+  | On
+  | Off
+
 export function prefix(of: String, prefix: String): Option<String> {
   return if (of == prefix) { produce Some(of) } else { produce None }
 }
 
-export function nestedMatch(of: Option<String>, flag: Bool): List<String> {
+export function nestedMatch(of: Option<String>, flag: Switch): List<String> {
   return match of {
     None => [],
     Some(value) => {
-      let prefix = if (flag) { produce value } else { produce "other" }
+      let prefix = if (flag == On) { produce value } else { produce "other" }
       produce list.prepend(item: prefix, onto: [])
     },
   }
 }
 
-export function conditional(flag: Bool): List<String> {
-  return if (flag) {
+export function conditional(flag: Switch): List<String> {
+  return if (flag == On) {
     let prefix = "first"
     produce list.prepend(item: prefix, onto: [])
   } else {

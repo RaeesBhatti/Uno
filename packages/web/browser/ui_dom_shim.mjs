@@ -9,7 +9,14 @@
 //   - call `step(model, kind, action, payload, value)` → Option<Model>
 //   - focus restore after paint (host UX)
 
-import { isSome } from "#uno-runtime";
+import { isCtor, isSome, nullaryCtor } from "#uno-runtime";
+
+const Held = nullaryCtor("Held");
+const Released = nullaryCtor("Released");
+
+function keyState(held) {
+  return held ? Held : Released;
+}
 
 /**
  * @param {string} selector
@@ -23,10 +30,10 @@ import { isSome } from "#uno-runtime";
  *   value: string,
  * ) => unknown} step
  *   Uno `Option<Model>` via runtime `Some` / `None` (Symbol tags).
- * @param {boolean} skipFirstPaint
- *   When true, keep existing SSR DOM until the first accepted event.
+ * @param {unknown} mount
+ *   With `ResumeExisting`, keep existing SSR DOM until the first accepted event.
  */
-export function startApp(selector, initial, viewHtml, step, skipFirstPaint) {
+export function startApp(selector, initial, viewHtml, step, mount) {
   if (typeof document === "undefined") {
     throw new Error("ui.startApp requires a browser document");
   }
@@ -82,7 +89,7 @@ export function startApp(selector, initial, viewHtml, step, skipFirstPaint) {
  * @param {boolean} meta
    */
   function dispatch(kind, action, payload, value, control, alt, shift, meta) {
-    const opt = step(model, kind, action, payload, value, control, alt, shift, meta);
+    const opt = step(model, kind, action, payload, value, keyState(control), keyState(alt), keyState(shift), keyState(meta));
     if (!isSome(opt)) return;
     model = opt.value;
     paint();
@@ -156,7 +163,7 @@ export function startApp(selector, initial, viewHtml, step, skipFirstPaint) {
     );
   });
 
-  if (!skipFirstPaint) {
+  if (!isCtor(mount, "ResumeExisting")) {
     paint();
   }
 }

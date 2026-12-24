@@ -22,6 +22,9 @@ import {
   type =DigestStream,
   type =GcmStream,
   type ProviderError,
+  type GcmDirection,
+  Decrypting,
+  Encrypting,
   GcmStreamChunk,
   GcmStreamFailed,
   StreamHmacSha256,
@@ -111,12 +114,12 @@ async function rawVerifySignature(
   message: Bytes,
   signature: Bytes,
 ): AsyncResult<Bool, CryptoError> {
-  return provider.verifySignature(
+  return rawVerifySignatureSync(
     algorithm: algorithm,
     subjectPublicKeyInfo: subjectPublicKeyInfo,
     message: message,
     signature: signature,
-  ) |> providerBoolResult
+  )
 }
 
 function rawVerifySignatureSync(
@@ -125,12 +128,15 @@ function rawVerifySignatureSync(
   message: Bytes,
   signature: Bytes,
 ): Result<Bool, CryptoError> {
-  return provider.verifySignature(
+  return match provider.verifySignature(
     algorithm: algorithm,
     subjectPublicKeyInfo: subjectPublicKeyInfo,
     message: message,
     signature: signature,
-  ) |> providerBoolResult
+  ) {
+    Ok(valid) => Ok(valid),
+    Err(error) => Err(CryptoError(message: error.message)),
+  }
 }
 
 async function rawAes256GcmSeal(
@@ -227,13 +233,13 @@ function rawDigestAbort(stream: =DigestStream): void {
 }
 
 function rawGcmStart(
-  decrypting: Bool,
+  direction: GcmDirection,
   key: Bytes,
   nonce: Bytes,
   associatedData: Bytes,
 ): Result<=GcmStream, CryptoError> {
   return match provider.startGcmStream(
-    decrypting: decrypting,
+    direction: direction,
     key: key,
     nonce: nonce,
     associatedData: associatedData,
@@ -265,15 +271,6 @@ function rawGcmAbort(stream: =GcmStream): void {
 function providerBytesResult(
   result: Result<Bytes, ProviderError>,
 ): Result<Bytes, CryptoError> {
-  return match result {
-    Ok(value) => Ok(value),
-    Err(error) => Err(CryptoError(message: error.message)),
-  }
-}
-
-function providerBoolResult(
-  result: Result<Bool, ProviderError>,
-): Result<Bool, CryptoError> {
   return match result {
     Ok(value) => Ok(value),
     Err(error) => Err(CryptoError(message: error.message)),
@@ -1148,7 +1145,7 @@ export function aes256GcmSealStart(
   let Aes256GcmKey(keyBytes) = key
   let GcmNonce(nonceBytes) = nonce
   return match rawGcmStart(
-    decrypting: false,
+    direction: Encrypting,
     key: keyBytes,
     nonce: nonceBytes,
     associatedData: associatedData,
@@ -1194,7 +1191,7 @@ export function aes256GcmOpenStart(
   let Aes256GcmKey(keyBytes) = key
   let GcmNonce(nonceBytes) = nonce
   return match rawGcmStart(
-    decrypting: true,
+    direction: Decrypting,
     key: keyBytes,
     nonce: nonceBytes,
     associatedData: associatedData,

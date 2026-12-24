@@ -11,11 +11,15 @@ extern "<stdint.h>" for posix {
   }
 }
 
-function pick(flag: Bool, fallback: I64View): Int {
+type Switch =
+  | On
+  | Off
+
+function pick(flag: Switch, fallback: I64View): Int {
   let =cell = makeI64()
   let chosen = match Some(i64Address(of: *cell)) {
     Some(found) => {
-      if (flag) {
+      if (flag == On) {
         produce found
       }
 

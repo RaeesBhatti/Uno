@@ -15,10 +15,14 @@ import {
   DecoderNeedsInput,
   FrameDecoded,
   Masked,
+  FinalFrame,
+  type FrameFinality,
   MessageFrame,
+  MoreFrames,
   NoCompression,
   PingFrame,
   PingReceived,
+  Plain,
   ProtocolViolation,
   ServerPeer,
   TextKind,
@@ -56,9 +60,9 @@ function feed(decoder: =FrameDecoder, chunks: List<Bytes>): Outcome {
   }
 }
 
-function encoded(final: Bool, text: String): Bytes {
+function encoded(final: FrameFinality, text: String): Bytes {
   return match websocket.encodeFrame(
-    frame: MessageFrame(kind: TextKind, compressed: false, final: final, payload: bytes.fromUtf8(of: text)),
+    frame: MessageFrame(kind: TextKind, coding: Plain, final: final, payload: bytes.fromUtf8(of: text)),
     masking: Unmasked,
   ) {
     Ok(frame) => frame,
@@ -88,7 +92,7 @@ export function main(): Int {
     Err(error) => panic(error.message),
   }
   let masked = websocket.encodeFrame(
-    frame: MessageFrame(kind: TextKind, compressed: false, final: true, payload: bytes.fromUtf8(of: "Hello")),
+    frame: MessageFrame(kind: TextKind, coding: Plain, final: FinalFrame, payload: bytes.fromUtf8(of: "Hello")),
     masking: Masked(key: key),
   )
   if (masked != Ok(maskedHello)) {
@@ -97,9 +101,9 @@ export function main(): Int {
 
   // A fragmented message arrives as one event; a ping between its fragments
   // arrives first.
-  let first = encoded(final: false, text: "Hel")
+  let first = encoded(final: MoreFrames, text: "Hel")
   let last = match websocket.encodeFrame(
-    frame: ContinuationFrame(final: true, payload: bytes.fromUtf8(of: "lo")),
+    frame: ContinuationFrame(final: FinalFrame, payload: bytes.fromUtf8(of: "lo")),
     masking: Unmasked,
   ) {
     Ok(frame) => frame,
@@ -115,7 +119,7 @@ export function main(): Int {
   }
 
   // Clients must mask and servers must not.
-  if (read(peer: ClientPeer, chunks: [encoded(final: true, text: "A")]) != Rejected(violation: ProtocolViolation)
+  if (read(peer: ClientPeer, chunks: [encoded(final: FinalFrame, text: "A")]) != Rejected(violation: ProtocolViolation)
     || read(peer: ServerPeer, chunks: [maskedHello]) != Rejected(violation: ProtocolViolation)) {
     return 6
   }

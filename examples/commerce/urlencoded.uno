@@ -47,32 +47,37 @@ function pair(sequence: Bytes): Pair {
 /// `+` becomes a space, valid `%HH` escapes become bytes (invalid ones stay
 /// literal), and the bytes are UTF-8 decoded with U+FFFD replacement.
 function decodePart(input: Bytes): String {
-  let decoded = bytes.fromIntList(of: list.reverse(of: unescape(input: input, at: 0, reversed: [], plusIsSpace: true)))
+  let decoded = bytes.fromIntList(of: list.reverse(of: unescape(input: input, at: 0, reversed: [], plusMeaning: PlusIsSpace)))
   return utf8Lossy(input: decoded)
 }
 
-function unescape(input: Bytes, at: Int, reversed: List<Int>, plusIsSpace: Bool): List<Int> {
+/// Form values encode a space as `+`; path segments do not.
+type PlusMeaning =
+  | PlusIsSpace
+  | PlusIsLiteral
+
+function unescape(input: Bytes, at: Int, reversed: List<Int>, plusMeaning: PlusMeaning): List<Int> {
   let end = bytes.length(of: input)
   if (at >= end) {
     return reversed
   }
   let value = byteAt(input: input, at: at)
   let next = step(at: at)
-  if (plusIsSpace && value == 43) {
-    return unescape(input: input, at: next, reversed: list.prepend(item: 32, onto: reversed), plusIsSpace: plusIsSpace)
+  if (plusMeaning == PlusIsSpace && value == 43) {
+    return unescape(input: input, at: next, reversed: list.prepend(item: 32, onto: reversed), plusMeaning: plusMeaning)
   }
   if (value == 37 && plus(left: at, right: 2) < end) {
     let high = hexValue(byte: byteAt(input: input, at: next))
     let low = hexValue(byte: byteAt(input: input, at: step(at: next)))
     return match high {
       Some(h) => match low {
-        Some(l) => unescape(input: input, at: step(at: step(at: next)), reversed: list.prepend(item: plus(left: times(left: h, right: 16), right: l), onto: reversed), plusIsSpace: plusIsSpace),
-        None => unescape(input: input, at: next, reversed: list.prepend(item: value, onto: reversed), plusIsSpace: plusIsSpace),
+        Some(l) => unescape(input: input, at: step(at: step(at: next)), reversed: list.prepend(item: plus(left: times(left: h, right: 16), right: l), onto: reversed), plusMeaning: plusMeaning),
+        None => unescape(input: input, at: next, reversed: list.prepend(item: value, onto: reversed), plusMeaning: plusMeaning),
       },
-      None => unescape(input: input, at: next, reversed: list.prepend(item: value, onto: reversed), plusIsSpace: plusIsSpace),
+      None => unescape(input: input, at: next, reversed: list.prepend(item: value, onto: reversed), plusMeaning: plusMeaning),
     }
   }
-  return unescape(input: input, at: next, reversed: list.prepend(item: value, onto: reversed), plusIsSpace: plusIsSpace)
+  return unescape(input: input, at: next, reversed: list.prepend(item: value, onto: reversed), plusMeaning: plusMeaning)
 }
 
 /// Percent-decode one path segment strictly (as `decodeURIComponent`):
@@ -82,7 +87,7 @@ export function decodePathSegment(segment: String): Result<String, PathError> {
   if (strictEscapes(input: input, at: 0) == BadEscape) {
     return Err(PathError(message: "malformed percent escape in path segment"))
   }
-  let decoded = bytes.fromIntList(of: list.reverse(of: unescape(input: input, at: 0, reversed: [], plusIsSpace: false)))
+  let decoded = bytes.fromIntList(of: list.reverse(of: unescape(input: input, at: 0, reversed: [], plusMeaning: PlusIsLiteral)))
   return match bytes.toUtf8(of: decoded) {
     None => Err(PathError(message: "percent escapes in path segment are not valid UTF-8")),
     Some(value) => Ok(value),

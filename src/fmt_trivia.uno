@@ -118,32 +118,32 @@ function kindsAlign(source: TokenKind, formatted: TokenKind): Pred {
 /// Comments in the gap before each token (and after the last one).
 function commentsBetween(source: String, tokens: List<Significant>, previousEnd: Int, index: Int, acc: List<Comment>): List<Comment> {
   return match tokens {
-    [] => list.reverse(of: gapComments(source: source, from: previousEnd, to: string.length(of: source), anchor: index, sawNewline: index == 0, acc: acc)),
+    [] => list.reverse(of: gapComments(source: source, from: previousEnd, to: string.length(of: source), anchor: index, sawNewline: index == 0 ? Yes : No, acc: acc)),
     [token, ...rest] => commentsBetween(
       source: source,
       tokens: rest,
       previousEnd: token.end,
       index: next(index: index),
-      acc: gapComments(source: source, from: previousEnd, to: token.start, anchor: index, sawNewline: index == 0, acc: acc),
+      acc: gapComments(source: source, from: previousEnd, to: token.start, anchor: index, sawNewline: index == 0 ? Yes : No, acc: acc),
     ),
   }
 }
 
 /// Scan a gap of whitespace, commas and line comments. Strings and templates
 /// are tokens, so `//` in a gap always starts a comment.
-function gapComments(source: String, from: Int, to: Int, anchor: Int, sawNewline: Bool, acc: List<Comment>): List<Comment> {
+function gapComments(source: String, from: Int, to: Int, anchor: Int, sawNewline: Pred, acc: List<Comment>): List<Comment> {
   if (from >= to) {
     return acc
   }
   let ch = util.charAt(s: source, i: from)
   if (ch == "\n") {
-    return gapComments(source: source, from: next(index: from), to: to, anchor: anchor, sawNewline: true, acc: acc)
+    return gapComments(source: source, from: next(index: from), to: to, anchor: anchor, sawNewline: Yes, acc: acc)
   }
   if (ch == "/" && next(index: from) < to && util.charAt(s: source, i: next(index: from)) == "/") {
     let end = lineEnd(source: source, at: from, limit: to)
     let text = stripCarriageReturn(text: string.slice(of: source, from: from, to: end))
     return gapComments(source: source, from: end, to: to, anchor: anchor, sawNewline: sawNewline, acc: list.prepend(
-      item: Comment(text: text, anchor: anchor, trailing: if (sawNewline) { produce No } else { produce Yes }),
+      item: Comment(text: text, anchor: anchor, trailing: if (sawNewline == Yes) { produce No } else { produce Yes }),
       onto: acc,
     ))
   }

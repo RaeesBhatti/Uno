@@ -26,10 +26,15 @@ export type Binding = Binding(private handle: String)
 /// Opaque ordered-Dict repetition controller.
 export type RepeatBinding = RepeatBinding(private handle: String)
 
+/// A boolean DOM property such as `checked`, `disabled` or `hidden`.
+export type PropertyState =
+  | PropertyOn
+  | PropertyOff
+
 export type Prop =
   | Prop(name: String, value: String)
   | BoundAttr(name: String, current: String, private binding: Binding)
-  | BoundBoolProperty(name: String, current: Bool, private binding: Binding)
+  | BoundBoolProperty(name: String, current: PropertyState, private binding: Binding)
 
 export type VNode =
   // Element names are ordinary data; constructor identity uses the shared runtime slot.
@@ -51,6 +56,16 @@ export type VNode =
 /// Only `Text` nodes (R-ADT-SUBSET). Raw-text elements (`script` / `style`) take these.
 export type TextVNode = { Text } of VNode
 
+/// Whether a modifier key was down when a key event fired.
+export type KeyState =
+  | Held
+  | Released
+
+/// How an app takes over its root: paint it, or keep server-rendered DOM.
+export type Mount =
+  | RenderFresh
+  | ResumeExisting
+
 /// Browser event delivered by `startApp` (from `data-action` / `data-payload`).
 export type UiEvent =
   | Click(action: String, payload: String)
@@ -60,22 +75,22 @@ export type UiEvent =
     action: String,
     payload: String,
     key: String,
-    control: Bool,
-    alt: Bool,
-    shift: Bool,
-    meta: Bool,
+    control: KeyState,
+    alt: KeyState,
+    shift: KeyState,
+    meta: KeyState,
   )
 
 extern "./ui_dom_shim.mjs" {
   // Host owns: query root, listeners, `innerHTML`, mutable model cell, focus restore.
   // Uno owns: DOM kind → UiEvent → decode → update (`step` below).
-  // `skipFirstPaint`: true when the root already holds SSR HTML (resumability).
+  // `ResumeExisting` keeps the root's SSR HTML until the first message.
   function startApp as rawStartApp<Model>(
     root: String,
     initial: Model,
     viewHtml: (model: Model) => String,
-    step: (model: Model, kind: String, action: String, payload: String, value: String, control: Bool, alt: Bool, shift: Bool, meta: Bool) => Option<Model>,
-    skipFirstPaint: Bool,
+    step: (model: Model, kind: String, action: String, payload: String, value: String, control: KeyState, alt: KeyState, shift: KeyState, meta: KeyState) => Option<Model>,
+    mount: Mount,
   ): void
 
 }
@@ -88,7 +103,7 @@ extern "./reactive_ui_shim.mjs" {
     of: Signal<T>,
     render: (value: T) => String,
   ): Prop
-  function boolPropertySignal as rawSignalBoolProperty(name: String, of: Signal<Bool>): Prop
+  function boolPropertySignal as rawSignalBoolProperty(name: String, of: Signal<PropertyState>): Prop
   function eachSignal as rawEach<K, V>(
     over: Signal<Dict<K, V>>,
     render: (key: K, store: Store<V>) => VNode,
@@ -97,15 +112,15 @@ extern "./reactive_ui_shim.mjs" {
     root: String,
     store: Store<Model>,
     vnode: VNode,
-    step: (model: Model, kind: String, action: String, payload: String, value: String, control: Bool, alt: Bool, shift: Bool, meta: Bool) => Option<Model>,
-    allowResume: Bool,
+    step: (model: Model, kind: String, action: String, payload: String, value: String, control: KeyState, alt: KeyState, shift: KeyState, meta: KeyState) => Option<Model>,
+    mount: Mount,
   ): void
   function startManagedFineGrained as rawStartManagedFineGrained<Model, EventError>(
     root: String,
     store: Store<Model>,
     vnode: VNode,
-    handle: (kind: String, action: String, payload: String, value: String, control: Bool, alt: Bool, shift: Bool, meta: Bool) => AsyncResult<void, EventError>,
-    allowResume: Bool,
+    handle: (kind: String, action: String, payload: String, value: String, control: KeyState, alt: KeyState, shift: KeyState, meta: KeyState) => AsyncResult<void, EventError>,
+    mount: Mount,
   ): void
 }
 
@@ -152,7 +167,7 @@ export function signalAttr<T>(name: String, of: Signal<T>, render: (value: T) =>
 }
 
 /// Bind one boolean DOM property (and its reflected attribute).
-export function signalBoolProperty(name: String, of: Signal<Bool>): Prop {
+export function signalBoolProperty(name: String, of: Signal<PropertyState>): Prop {
   let validated = html.prop(name: name, value: "")
   return rawSignalBoolProperty(name: validated.name, of)
 }
@@ -208,7 +223,7 @@ export function startFineGrained<Model, Msg>(
     view: view,
     update: update,
     decode: decode,
-    allowResume: false,
+    mount: RenderFresh,
   )
   return void
 }
@@ -228,7 +243,7 @@ export function resumeFineGrained<Model, Msg>(
     view: view,
     update: update,
     decode: decode,
-    allowResume: true,
+    mount: ResumeExisting,
   )
   return void
 }
@@ -250,7 +265,7 @@ export function startManagedFineGrained<Model, EventError>(
     state: state,
     view: view,
     handle: handle,
-    allowResume: false,
+    mount: RenderFresh,
   )
   return void
 }
@@ -267,7 +282,7 @@ export function resumeManagedFineGrained<Model, EventError>(
     state: state,
     view: view,
     handle: handle,
-    allowResume: true,
+    mount: ResumeExisting,
   )
   return void
 }
@@ -281,7 +296,7 @@ function startManagedFineGrainedMode<Model, EventError>(
   state: Store<Model>,
   view: (store: Store<Model>) => VNode,
   handle: (event: UiEvent) => AsyncResult<void, EventError>,
-  allowResume: Bool,
+  mount: Mount,
 ): void {
   let vnode = view(store: state)
   let wireHandler = (
@@ -289,10 +304,10 @@ function startManagedFineGrainedMode<Model, EventError>(
     action: String,
     payload: String,
     value: String,
-    control: Bool,
-    alt: Bool,
-    shift: Bool,
-    meta: Bool,
+    control: KeyState,
+    alt: KeyState,
+    shift: KeyState,
+    meta: KeyState,
   ) => match uiEvent(
     kind: kind,
     action: action,
@@ -311,7 +326,7 @@ function startManagedFineGrainedMode<Model, EventError>(
     store: state,
     vnode: vnode,
     handle: wireHandler,
-    allowResume: allowResume,
+    mount: mount,
   )
   return void
 }
@@ -321,10 +336,10 @@ function uiEvent(
   action: String,
   payload: String,
   value: String,
-  control: Bool,
-  alt: Bool,
-  shift: Bool,
-  meta: Bool,
+  control: KeyState,
+  alt: KeyState,
+  shift: KeyState,
+  meta: KeyState,
 ): Option<UiEvent> {
   return match kind {
     "click" => Some(Click(action: action, payload: payload)),
@@ -349,7 +364,7 @@ function startFineGrainedMode<Model, Msg>(
   view: (store: Store<Model>) => VNode,
   update: (model: Model, message: Msg) => Model,
   decode: (event: UiEvent) => Option<Msg>,
-  allowResume: Bool,
+  mount: Mount,
 ): void {
   let state = reactive.store(initial)
   let vnode = view(store: state)
@@ -359,10 +374,10 @@ function startFineGrainedMode<Model, Msg>(
     action: String,
     payload: String,
     value: String,
-    control: Bool,
-    alt: Bool,
-    shift: Bool,
-    meta: Bool,
+    control: KeyState,
+    alt: KeyState,
+    shift: KeyState,
+    meta: KeyState,
   ) => applyDomEvent(
     model: model,
     kind: kind,
@@ -381,7 +396,7 @@ function startFineGrainedMode<Model, Msg>(
     store: state,
     vnode: vnode,
     step: step,
-    allowResume: allowResume,
+    mount: mount,
   )
 
   return void
@@ -397,10 +412,10 @@ export function applyDomEvent<Model, Msg>(
   action: String,
   payload: String,
   value: String,
-  control: Bool,
-  alt: Bool,
-  shift: Bool,
-  meta: Bool,
+  control: KeyState,
+  alt: KeyState,
+  shift: KeyState,
+  meta: KeyState,
   decode: (event: UiEvent) => Option<Msg>,
   update: (model: Model, message: Msg) => Model,
 ): Option<Model> {
@@ -448,12 +463,12 @@ export function startApp<Model, Msg>(
     view: view,
     update: update,
     decode: decode,
-    skipFirstPaint: false,
+    mount: RenderFresh,
   )
   return void
 }
 
-/// Like `startApp`, but when `skipFirstPaint` is true the existing DOM under
+/// Like `startApp`, but with `ResumeExisting` the existing DOM under
 /// `root` is kept until the first message (SSR resume — R-APP-RESUME).
 export function startAppResumed<Model, Msg>(
   root: String,
@@ -461,7 +476,7 @@ export function startAppResumed<Model, Msg>(
   view: (model: Model) => VNode,
   update: (model: Model, message: Msg) => Model,
   decode: (event: UiEvent) => Option<Msg>,
-  skipFirstPaint: Bool,
+  mount: Mount,
 ): void {
   let viewHtml = (m: Model) => renderHtml(node: view(model: m))
   let step = (
@@ -470,10 +485,10 @@ export function startAppResumed<Model, Msg>(
     action: String,
     payload: String,
     value: String,
-    control: Bool,
-    alt: Bool,
-    shift: Bool,
-    meta: Bool,
+    control: KeyState,
+    alt: KeyState,
+    shift: KeyState,
+    meta: KeyState,
   ) => applyDomEvent(
     model: m,
     kind: kind,
@@ -492,7 +507,7 @@ export function startAppResumed<Model, Msg>(
     initial: initial,
     viewHtml: viewHtml,
     step: step,
-    skipFirstPaint: skipFirstPaint,
+    mount: mount,
   )
 
   return void
@@ -534,7 +549,7 @@ function snapshotElement(
   let retained = list.filter(
     over: props,
     where: (prop: Prop) => match prop {
-      BoundBoolProperty(name: _, current: current, binding: _) => current ? Keep : Drop,
+      BoundBoolProperty(name: _, current: current, binding: _) => current == PropertyOn ? Keep : Drop,
       _ => Keep,
     },
   )

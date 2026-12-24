@@ -1,5 +1,9 @@
-function choose<T, U>(flag: Bool, a: T, b: U): T {
-  if (flag) {
+type Switch =
+  | On
+  | Off
+
+function choose<T, U>(flag: Switch, a: T, b: U): T {
+  if (flag == On) {
     return a
   }
 
@@ -7,5 +11,5 @@ function choose<T, U>(flag: Bool, a: T, b: U): T {
 }
 
 export function main(): Int {
-  return choose(flag: true, a: 1, b: 2)
+  return choose(flag: On, a: 1, b: 2)
 }

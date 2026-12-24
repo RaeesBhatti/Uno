@@ -187,8 +187,12 @@ function joinOutcomes(outcomes: List<Outcome>, joinedSoFar: String): Outcome {
   }
 }
 
-function expect(holds: Bool, label: String): Outcome {
-  return if (holds) {
+type Verdict =
+  | Holds
+  | Broken
+
+function expect(holds: Verdict, label: String): Outcome {
+  return if (holds == Holds) {
     produce Pass(summary: label)
   } else {
     produce Fail(message: label)
@@ -438,7 +442,7 @@ function finishFileRelay(relay: =FileRelay, target: String, data: Bytes): Outcom
       produce match fs.close(file: output) {
         Err(error) => Fail(message: "close output: " + error.message),
         Ok(_) => all(outcomes: [
-          expect(holds: reads >= 10000, label: "10,000+ readInto calls (" + inspect(reads) + ")"),
+          expect(holds: reads >= 10000 ? Holds : Broken, label: "10,000+ readInto calls (" + inspect(reads) + ")"),
           sameFile(label: "3 MiB file relayed through one 300-byte IoBuffer", at: target, expected: data),
         ]),
       }
@@ -620,7 +624,7 @@ function fileBufferProbes(observed: =BufferCapacity, source: String, empty: Stri
                   Fail(message) => Fail(message: message),
                   Pass(_) => match copies {
                     [emptyBytes, rest, first] => all(outcomes: [
-                      expect(holds: bytes.length(of: emptyBytes) == 0, label: "copyOut(0) is empty"),
+                      expect(holds: bytes.length(of: emptyBytes) == 0 ? Holds : Broken, label: "copyOut(0) is empty"),
                       sameBytes(
                         label: "1000-byte short read + 4000-byte rest + EOF + bounds",
                         actual: bytes.concat(left: first, right: rest),
@@ -650,8 +654,12 @@ type =PipePump = PipePump(
   failures: List<String>,
 )
 
+type DrainEnd =
+  | StreamEnded
+  | StreamOpen
+
 type =Drain =
-  | Drained(read: =ReadStream, buffer: =IoBuffer, received: List<Bytes>, reads: Int, ended: Bool)
+  | Drained(read: =ReadStream, buffer: =IoBuffer, received: List<Bytes>, reads: Int, ended: DrainEnd)
   | DrainFailed(read: =ReadStream, buffer: =IoBuffer, received: List<Bytes>, reads: Int, message: String)
 
 function drainPipe(
@@ -667,14 +675,14 @@ function drainPipe(
       buffer: afterRead,
       received: received,
       reads: reads,
-      ended: false,
+      ended: StreamOpen,
     ),
     StreamBufferEnd(=next, =afterRead) => Drained(
       read: next,
       buffer: afterRead,
       received: received,
       reads: reads,
-      ended: true,
+      ended: StreamEnded,
     ),
     StreamBufferFailed(=next, =afterRead, error) => DrainFailed(
       read: next,
@@ -787,8 +795,8 @@ function drainToEnd(
   capacity: Int,
 ): =Drain {
   return match drainPipe(read: read, buffer: buffer, received: received, reads: reads, capacity: capacity) {
-    Drained(=next, =afterBuffer, nextReceived, nextReads, ended) => if (ended) {
-      produce Drained(read: next, buffer: afterBuffer, received: nextReceived, reads: nextReads, ended: true)
+    Drained(=next, =afterBuffer, nextReceived, nextReads, ended) => if (ended == StreamEnded) {
+      produce Drained(read: next, buffer: afterBuffer, received: nextReceived, reads: nextReads, ended: StreamEnded)
     } else {
       produce DrainFailed(
         read: next,
@@ -883,9 +891,9 @@ function pipeWritevReadInto(): Outcome {
             produce match verdict(failures: failures, summary: "") {
               Fail(message) => Fail(message: message),
               Pass(_) => all(outcomes: [
-                expect(holds: allReads >= 500, label: inspect(allReads) + " readInto calls into one 2 KiB buffer"),
+                expect(holds: allReads >= 500 ? Holds : Broken, label: inspect(allReads) + " readInto calls into one 2 KiB buffer"),
                 expect(
-                  holds: countChunks(chunks: chunks, count: 0) > 64,
+                  holds: countChunks(chunks: chunks, count: 0) > 64 ? Holds : Broken,
                   label: "more than 64 chunks (IOV_MAX batching) over " + inspect(writes) + " writeChunks calls",
                 ),
                 sameBytes(label: "1 MiB of mixed chunks through a pipe", actual: joined(reversed: allReceived), expected: data),
@@ -1015,8 +1023,8 @@ function fileWriteChunks(root: String): Outcome {
         WriteComplete(=afterChunks, written) => match fs.close(file: afterChunks) {
           Err(error) => Fail(message: "close: " + error.message),
           Ok(_) => all(outcomes: [
-            expect(holds: emptyCount == 0, label: "fs.writeChunks([]) writes 0 bytes"),
-            expect(holds: written == 1500000, label: "fs.writeChunks reported " + inspect(written) + " bytes"),
+            expect(holds: emptyCount == 0 ? Holds : Broken, label: "fs.writeChunks([]) writes 0 bytes"),
+            expect(holds: written == 1500000 ? Holds : Broken, label: "fs.writeChunks reported " + inspect(written) + " bytes"),
             sameFile(label: "fs.writeChunks of mixed chunks", at: target, expected: data),
           ]),
         },
@@ -1377,8 +1385,8 @@ function acceptLoopback(reactor: =Reactor, listener: Listener, client: Connectio
       produce match verdict(failures: failures, summary: "") {
         Fail(message) => Fail(message: message),
         Pass(_) => all(outcomes: [
-          expect(holds: emptyWritten == 0, label: "empty writePair wrote 0 bytes"),
-          expect(holds: receivedBytes == total, label: "received " + inspect(receivedBytes) + " bytes"),
+          expect(holds: emptyWritten == 0 ? Holds : Broken, label: "empty writePair wrote 0 bytes"),
+          expect(holds: receivedBytes == total ? Holds : Broken, label: "received " + inspect(receivedBytes) + " bytes"),
           sameBytes(
             label: "net.writePair head + 4 MiB body over loopback in " + inspect(pairCalls)
               + " calls (" + inspect(partials) + " partial)",
@@ -1551,7 +1559,7 @@ function sendFileToPipe(root: String): Outcome {
                 ) {
                   Fail(message) => Fail(message: message),
                   Pass(_) => all(outcomes: [
-                    expect(holds: sent == 5242887, label: "sendFile moved " + inspect(sent) + " bytes"),
+                    expect(holds: sent == 5242887 ? Holds : Broken, label: "sendFile moved " + inspect(sent) + " bytes"),
                     sameBytes(
                       label: "5 MiB sendFile into a pipe over " + inspect(calls) + " calls",
                       actual: joined(reversed: allReceived),
@@ -1828,7 +1836,7 @@ function copyFilePipeFile(root: String): Outcome {
               Fail(message) => Fail(message: message),
               Pass(_) => all(outcomes: [
                 closes,
-                expect(holds: moved == 10485893, label: "relayed " + inspect(moved) + " bytes"),
+                expect(holds: moved == 10485893 ? Holds : Broken, label: "relayed " + inspect(moved) + " bytes"),
                 sameFile(
                   label: "io_stream.copy File -> Pipe -> File, 10 MiB in " + inspect(rounds) + " bounded rounds",
                   at: target,
@@ -1862,7 +1870,7 @@ function copyBytesToFile(root: String): Outcome {
       Copied(=from, =to, count) => all(outcomes: [
         closeOutcome(result: ioStream.closeSource(source: from), label: "close bytes source"),
         closeOutcome(result: ioStream.closeSink(sink: to), label: "close file sink"),
-        expect(holds: count == 1048583, label: "copied " + inspect(count)),
+        expect(holds: count == 1048583 ? Holds : Broken, label: "copied " + inspect(count)),
         sameFile(label: "io_stream.copy Bytes -> File", at: target, expected: data),
       ]),
     },
@@ -1896,7 +1904,7 @@ function foldOutcome(step: =FoldStep<Adler>, expected: Adler, label: String): Ou
   return match step {
     Folded(=from, state, count) => all(outcomes: [
       closeOutcome(result: ioStream.closeSource(source: from), label: "close " + label),
-      expect(holds: state == expected, label: label + " Adler-32 over " + inspect(count) + " bytes"),
+      expect(holds: state == expected ? Holds : Broken, label: label + " Adler-32 over " + inspect(count) + " bytes"),
     ]),
     FoldFailed(=from, _, error) => {
       abandonSource(source: from)
@@ -1989,7 +1997,7 @@ function foldSources(root: String): Outcome {
         ) {
           FoldFailed(=from, consumed, IoStepFailed("checksum budget reached")) => all(outcomes: [
             closeOutcome(result: ioStream.closeSource(source: from), label: "close stopped source"),
-            expect(holds: consumed == 12288, label: "step error after " + inspect(consumed) + " bytes"),
+            expect(holds: consumed == 12288 ? Holds : Broken, label: "step error after " + inspect(consumed) + " bytes"),
           ]),
           FoldFailed(=from, _, error) => {
             abandonSource(source: from)
@@ -2008,7 +2016,7 @@ function foldSources(root: String): Outcome {
 
 function expectLimit(result: Result<Bytes, StreamIoError>, limit: Int, label: String): Outcome {
   return match result {
-    Err(IoLimitExceeded(found)) => expect(holds: found == limit, label: label),
+    Err(IoLimitExceeded(found)) => expect(holds: found == limit ? Holds : Broken, label: label),
     Err(error) => Fail(message: label + ": " + describe(error: error)),
     Ok(value) => Fail(message: label + ": accepted " + inspect(bytes.length(of: value)) + " bytes"),
   }
@@ -2078,7 +2086,7 @@ function limitsAndErrors(root: String): Outcome {
         let rest = ioStream.collect(from: from, chunkSize: 64, maximumBytes: 5000)
         produce match ioStream.finishBytesSink(sink: to) {
           Ok(collected) => all(outcomes: [
-            expect(holds: copied == 500, label: "copy stopped at " + inspect(copied)),
+            expect(holds: copied == 500 ? Holds : Broken, label: "copy stopped at " + inspect(copied)),
             sameBytes(label: "copy limit keeps the bounded prefix", actual: collected, expected: bytes.slice(of: data, from: 0, to: 500)),
             expectCollected(result: rest, expected: bytes.slice(of: data, from: 500, to: 1000), label: "copy limit leaves the rest unread"),
           ]),
@@ -2204,12 +2212,16 @@ function freshBufferIsZeroed(): Outcome {
 
 type =LimitProbe = LimitProbe(source: =ByteSource, failures: List<String>, delivered: Int)
 
-function probeLimit(probe: =LimitProbe, expectExceeded: Bool): =LimitProbe {
+type LimitState =
+  | LimitExceeded
+  | WithinLimit
+
+function probeLimit(probe: =LimitProbe, expected: LimitState): =LimitProbe {
   let LimitProbe(=source, failures, delivered) = probe
   return match ioStream.readChunk(source: source, maximumBytes: 64) {
     SourceChunk(=next, contents) => LimitProbe(
       source: next,
-      failures: if (expectExceeded) {
+      failures: if (expected == LimitExceeded) {
         produce list.prepend(item: "exceeded limitSource yielded " + inspect(bytes.length(of: contents)) + " more bytes", onto: failures)
       } else {
         produce failures
@@ -2223,7 +2235,7 @@ function probeLimit(probe: =LimitProbe, expectExceeded: Bool): =LimitProbe {
     ),
     SourceFailed(=next, IoLimitExceeded(100)) => LimitProbe(
       source: next,
-      failures: if (expectExceeded) {
+      failures: if (expected == LimitExceeded) {
         produce failures
       } else {
         produce list.prepend(item: "limitSource failed early", onto: failures)
@@ -2244,16 +2256,16 @@ function stickyLimit(): Outcome {
     failures: [],
     delivered: 0,
   )
-  let =first = probeLimit(probe: start, expectExceeded: false)
-  let =overflow = probeLimit(probe: first, expectExceeded: true)
-  let =again = probeLimit(probe: overflow, expectExceeded: true)
-  let LimitProbe(=source, failures, delivered) = probeLimit(probe: again, expectExceeded: true)
+  let =first = probeLimit(probe: start, expected: WithinLimit)
+  let =overflow = probeLimit(probe: first, expected: LimitExceeded)
+  let =again = probeLimit(probe: overflow, expected: LimitExceeded)
+  let LimitProbe(=source, failures, delivered) = probeLimit(probe: again, expected: LimitExceeded)
   let closed = closeOutcome(result: ioStream.closeSource(source: source), label: "close exceeded source")
   return match verdict(failures: failures, summary: "") {
     Fail(message) => Fail(message: message),
     Pass(_) => all(outcomes: [
       closed,
-      expect(holds: delivered == 64, label: "limitSource stays failed after IoLimitExceeded (delivered " + inspect(delivered) + ")"),
+      expect(holds: delivered == 64 ? Holds : Broken, label: "limitSource stays failed after IoLimitExceeded (delivered " + inspect(delivered) + ")"),
     ]),
   }
 }
@@ -2282,7 +2294,7 @@ function losslessCopy(
         produce match ioStream.finishBytesSink(sink: to) {
           Err(error) => Fail(message: describe(error: error)),
           Ok(written) => all(outcomes: [
-            expect(holds: copied == expectedCopied && limit == expectedLimit, label: label + ": copied " + inspect(copied) + ", limit " + inspect(limit)),
+            expect(holds: copied == expectedCopied && limit == expectedLimit ? Holds : Broken, label: label + ": copied " + inspect(copied) + ", limit " + inspect(limit)),
             sameBytes(label: label + " sink", actual: written, expected: bytes.slice(of: contents, from: 0, to: copied)),
             expectCollected(
               result: unread,

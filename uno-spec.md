@@ -38,8 +38,9 @@ Domain nullary ADTs (`Written`, `ReactorClosed`, `Handled`, module-local tokens)
 where a named proof of progress is needed. **A value `if` requires `else`.**
 Language carriers add **`UInt`** and **`Bytes`**; fixed widths live in
 `std/u8`…`std/i32`. **R-NO-PROP:** functions
-must not return pure `Bool` (or Bool-equation abstract types) — E0410. Domain
-ADTs including two-nullary sums are allowed as results. Normative companion:
+must not return pure `Bool`, and no parameter, lambda parameter or stored field
+may have a type containing `Bool` — E0410. Domain ADTs including two-nullary
+sums are allowed in every position. Normative companion:
 `docs/type-system.md`.*
 
 *Changes from 0.8, in brief: **`Dynamic` is removed.** Opacity is abstract types
@@ -57,7 +58,7 @@ values only** (§3.2): `{ field: expr }` literals are fine; `{ field: Type }` in
 type position is **E0632**. Named shapes carry structure across signatures and
 exports. Storage builtins still ban anonymous record *elements* (R2). (Former
 `Cell` storage is gone.) Shape types gain constructor-spread update
-(`User(..u, active: false)`); `schema.shape` targets declared shapes;
+(`User(..u, membership: Lapsed)`); `schema.shape` targets declared shapes;
 variadics are named `List` parameters; hot tasks make
 bind-then-await the heterogeneous parallelism idiom.*
 
@@ -338,7 +339,9 @@ type Shape =
 
 type Plan = Free | Pro(seats: Int)
 
-type User = User(name: String, active: Bool)      // single-constructor shape type
+type Membership = Active | Lapsed
+
+type User = User(name: String, membership: Membership)   // single-constructor shape type
 ```
 
 Declaring constructors is *choosing a public structure*: exporting the type exports
@@ -375,8 +378,8 @@ type UserId = UserId(Int)
 ```
 
 Shape values update by **constructor spread** — the resting counterpart of
-record spread: `User(..u, active: false)` builds a new `User` from `u` with
-`active` replaced (same fields, same types; §4.5's patterns are the read side).
+record spread: `User(..u, membership: Lapsed)` builds a new `User` from `u` with
+`membership` replaced (same fields, same types; §4.5's patterns are the read side).
 
 Constructors are functions (`Circle(radius: 2.0)`; as *values* they keep their
 field labels, `make(radius: 2.0)` — §5.2). A user type's **home module**
@@ -833,7 +836,7 @@ string.slice(from: 2, of: s, to: 5)        // fields are order-free; formatter n
 http.get("/api/users")                       // ✗ E0711: unlabeled argument
 http.get(url: "/api/users")                  // ✓
 "/api/users" |> http.get                     // ✓ — the pipe is the other spelling
-list.filter(of: users, where: (u) => if (u.active) { Some(u) } else { None })
+list.filter(of: users, where: (u) => if (u.membership == Active) { Some(u) } else { None })
 
 let first  = config.threshold                // collection = variables named for their fields…
 let second = counts |> list.length
@@ -977,7 +980,7 @@ users.filter(where: isActive)
 > a request for an annotation.
 
 ```ts
-users |> list.filter(where: (u) => if (u.active) { Some(u) } else { None })
+users |> list.filter(where: (u) => if (u.membership == Active) { Some(u) } else { None })
 let getName = (u) => u.name                       // ✗ receiver type unknown — annotate:
 let getName = (u: { name: String }) => u.name     // ✓
 ```
@@ -1367,6 +1370,8 @@ function readUser(
 
 `Schema<T>` is a bidirectional, composable description of valid structural
 data. Its primitive schemas are `schema.int`, `float`, `string`, and `bool`;
+`schema.flag(whenTrue: Verified, whenFalse: Unverified)` maps JSON `true` and
+`false` to two domain values, since a field cannot store a `Bool` (R-NO-PROP);
 `schema.list`, `dict`, `shape`, `nullable`, and `transform` compose them.
 `schema.transform` is the door into an invariant-preserving abstract or domain
 type: decoding may return `DecodeError`, while encoding back to the structural
@@ -1895,7 +1900,11 @@ import "uno:schema"
 import { type Schema } from "uno:schema"
 import "uno:result"
 
-type Row = Row(name: String, active: Bool)
+type Membership =
+  | Active
+  | Inactive
+
+type Row = Row(name: String, active: Membership)
 
 type DemoError =
   | JsonFailed(message: String)
@@ -1903,13 +1912,13 @@ type DemoError =
 
 let row: Schema<Row> = schema.shape({
   name: schema.required(values: schema.string),
-  active: schema.required(values: schema.bool),
+  active: schema.required(values: schema.flag(whenTrue: Active, whenFalse: Inactive)),
 })
 let usersJson = json.codec(using: schema.list(of: row))
 
 function activeNames(of: List<Row>): List<String> {
   return of
-    |> list.filter(where: (u) => u.active ? Keep : Drop)
+    |> list.filter(where: (u) => u.active == Active ? Keep : Drop)
     |> list.map(transform: (u) => u.name)
     |> list.sort(by: string.compare)
 }
@@ -1946,8 +1955,8 @@ export function main(): Result<Int, DemoError> {
 }
 
 test "inactive users are excluded" {
-  let out = [Row(name: "ana", active: true), Row(name: "bo", active: false)]
-    |> list.filter(where: (u) => u.active ? Keep : Drop)
+  let out = [Row(name: "ana", active: Active), Row(name: "bo", active: Inactive)]
+    |> list.filter(where: (u) => u.active == Active ? Keep : Drop)
     |> list.map(transform: (u) => u.name)
   return if (!(out == ["ana"])) {
     produce panic("assertion failed")

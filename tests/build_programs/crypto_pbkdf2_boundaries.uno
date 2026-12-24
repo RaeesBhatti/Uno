@@ -25,7 +25,11 @@ async function limits(remaining: List<Limit>): AsyncResult<Int, CryptoError> {
   }
 }
 
-async function repeat(remaining: Int, expectFailure: Bool): AsyncResult<Int, CryptoError> {
+type Expectation =
+  | ExpectFailure
+  | ExpectKey
+
+async function repeat(remaining: Int, expected: Expectation): AsyncResult<Int, CryptoError> {
   if (remaining == 0) {
     return Ok(0)
   }
@@ -33,20 +37,20 @@ async function repeat(remaining: Int, expectFailure: Bool): AsyncResult<Int, Cry
     password: bytes.fromUtf8(of: "private-test-password-must-not-be-logged"),
     salt: bytes.empty, iterations: 1, keyLength: 1024,
   ) {
-    Ok(value) => !expectFailure && bytes.length(of: value) == 1024,
-    Err(error) => expectFailure && error.message != "",
+    Ok(value) => expected == ExpectKey && bytes.length(of: value) == 1024,
+    Err(error) => expected == ExpectFailure && error.message != "",
   }
   if (!matched) {
     return Ok(2)
   }
   let next = match remaining - 1 | Ok(value) => value | Err(_) => panic("invalid repeat count")
-  return await repeat(remaining: next, expectFailure: expectFailure)
+  return await repeat(remaining: next, expected: expected)
 }
 
 export async function main(): AsyncResult<Int, CryptoError> {
   return match env.get(name: "UNO_PBKDF2_TEST_MODE") {
-    Some("failure") => await repeat(remaining: 1024, expectFailure: true),
-    Some("repeat") => await repeat(remaining: 1024, expectFailure: false),
+    Some("failure") => await repeat(remaining: 1024, expected: ExpectFailure),
+    Some("repeat") => await repeat(remaining: 1024, expected: ExpectKey),
     None => {
       let checked = try await limits(remaining: [
         Limit(iterations: 0, keyLength: 32, message: "iterations must be between 1 and 1000000"),

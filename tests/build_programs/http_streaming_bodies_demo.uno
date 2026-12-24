@@ -337,16 +337,20 @@ function pump(
   }
 }
 
+type ChunkDetail =
+  | ShowText
+  | HideText
+
 /// Events relevant to one scenario, rendered compactly. Body chunks show
 /// their text only when `chunkText` is set.
-function describe(events: List<ClientEvent>, chunkText: Bool, acc: String): String {
+function describe(events: List<ClientEvent>, chunkText: ChunkDetail, acc: String): String {
   return match events {
     [] => acc,
     [event, ...rest] => describe(events: rest, chunkText: chunkText, acc: acc + match event {
       HttpRequest(_, request) => "req " + request.path + ";",
       HttpStreamingRequest(_, request, _) => "stream " + request.path + ";",
       HttpRejected(_, _) => "rejected;",
-      HttpBodyChunk(_, chunk) => if (chunkText) { produce "chunk(" + text(of: chunk) + ");" } else { produce "" },
+      HttpBodyChunk(_, chunk) => if (chunkText == ShowText) { produce "chunk(" + text(of: chunk) + ");" } else { produce "" },
       HttpBodyEnd(_) => "end;",
       HttpResponseDrained(_) => "drained;",
       ClientClosed(_) => "closed;",
@@ -598,11 +602,11 @@ function exchange(
         server: server, connection: connection, steps: steps, timeout: timeout, reversed: [],
       ) {
         Performed(=next, _, seen, Some(failure)) => {
-          io.eprint(message: failure + " after events " + describe(events: seen, chunkText: true, acc: ""))
+          io.eprint(message: failure + " after events " + describe(events: seen, chunkText: ShowText, acc: ""))
           produce finishClient(server: next, client: written, code: code)
         },
         Performed(=next, known, seen, None) => {
-          let rendered = describe(events: seen, chunkText: true, acc: "")
+          let rendered = describe(events: seen, chunkText: ShowText, acc: "")
           if (rendered != events) {
             io.eprint(message: "expected events " + inspect(events) + ", got " + inspect(rendered))
             produce finishClient(server: next, client: written, code: match code + 1 | Ok(c) => c | Err(_) => code)
@@ -726,7 +730,7 @@ function uploadRest(
   let length = bytes.length(of: body)
   if (at >= length) {
     let events = list.reverse(of: reversed)
-    let rendered = describe(events: events, chunkText: false, acc: "")
+    let rendered = describe(events: events, chunkText: HideText, acc: "")
     if (rendered != "stream /upload;end;") {
       io.eprint(message: "upload events: " + rendered)
       return finishClient(server: server, client: client, code: 243)

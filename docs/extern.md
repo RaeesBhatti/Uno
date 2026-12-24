@@ -417,7 +417,7 @@ One fixed-size, trailing C output pointer can be projected into a local Uno
 product without exposing a pointer or C layout to ordinary source:
 
 ```uno
-type FileStatus = FileStatus(regular: Bool, size: Int)
+type FileStatus = FileStatus(regular: Bool, size: Int) // private: see below
 
 extern "<sys/stat.h>" for posix {
   function "fstat" as inspectFile(
@@ -435,7 +435,9 @@ extern "<sys/stat.h>" for posix {
 
 This form is deliberately narrow. It requires an explicit C `int` status,
 `nonzero(errno)`, and a local, non-linear, single-constructor result whose
-fields are only `Int` or `Bool`. Member and optional unary macro names are C
+fields are only `Int` or `Bool`. Because C chooses those field types, this
+unexported shape is the one place a user type may store a `Bool`; exporting it is
+E0410, so convert it to a domain type before it leaves the module. Member and optional unary macro names are C
 identifiers, not expressions; a macro is valid only for a `Bool` field. The
 adapter allocates at most `maximumBytes` on its stack, calls the function once
 with exactly one trailing pointer, snapshots `errno` immediately, and only on

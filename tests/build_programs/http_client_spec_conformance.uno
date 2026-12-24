@@ -1692,8 +1692,8 @@ function redirectCase(
         request: first,
         line: method.name + " /start HTTP/1.1",
         body: method.body,
-        credentials: true,
-        contentHeaders: true,
+        credentials: Forwarded,
+        contentHeaders: Forwarded,
       ),
       right: match protocol.decideRedirect(
         method: method.model,
@@ -1710,12 +1710,12 @@ function redirectCase(
             DropBody => "",
           },
           credentials: match credentials {
-            KeepCredentials => true,
-            StripCredentials => false,
+            KeepCredentials => Forwarded,
+            StripCredentials => Withheld,
           },
           contentHeaders: match body {
-            KeepBody => true,
-            DropBody => false,
+            KeepBody => Forwarded,
+            DropBody => Withheld,
           },
         ),
         DoNotRedirect => ["the model does not follow this redirect"],
@@ -1727,12 +1727,20 @@ function redirectCase(
   return joined(left: report.faults, right: followed)
 }
 
+type Forwarding =
+  | Forwarded
+  | Withheld
+
+function forwarded(request: String, field: String): Forwarding {
+  return string.contains(of: request, substring: field) ? Forwarded : Withheld
+}
+
 function checkRequest(
   request: String,
   line: String,
   body: String,
-  credentials: Bool,
-  contentHeaders: Bool,
+  credentials: Forwarding,
+  contentHeaders: Forwarding,
 ): List<String> {
   let sentBody = match string.indexOf(of: request, needle: "\u{D}\n\u{D}\n", from: 0) {
     None => "",
@@ -1744,11 +1752,11 @@ function checkRequest(
   }
   let matches = string.stripPrefix(of: request, prefix: line + "\u{D}\n") != None
     && sentBody == body
-    && string.contains(of: request, substring: "Authorization: Bearer secret") == credentials
-    && string.contains(of: request, substring: "Cookie: session=1") == credentials
-    && string.contains(of: request, substring: "Content-Type: text/plain") == contentHeaders
-    && string.contains(of: request, substring: "content-language: en") == contentHeaders
-    && string.contains(of: request, substring: "Digest: sha-256") == contentHeaders
+    && forwarded(request: request, field: "Authorization: Bearer secret") == credentials
+    && forwarded(request: request, field: "Cookie: session=1") == credentials
+    && forwarded(request: request, field: "Content-Type: text/plain") == contentHeaders
+    && forwarded(request: request, field: "content-language: en") == contentHeaders
+    && forwarded(request: request, field: "Digest: sha-256") == contentHeaders
     && string.contains(of: request, substring: "X-Trace: kept")
     && string.contains(of: request, substring: "\nContent-Length: ") == (body != "")
   return if (matches) {

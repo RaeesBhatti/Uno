@@ -42,6 +42,13 @@ extern "<time.h>" for posix {}
 // exact function-pointer ABIs, exactly like `uno:internal/crypto_provider`.
 extern "<netdb.h>" for posix {
   type "int" as CInt(value: Int)
+  // Modes of worker-thread helpers. An ADT value is managed memory, which a
+  // foreign thread must not touch, so each mode is a named host scalar.
+  type "int" as TaskBuffer(value: Int)
+  type "int" as DefaultPort(value: Int)
+  type "int" as TlsLayer(value: Int)
+  type "int" as HeaderMode(value: Int)
+  type "int" as HeaderForwarding(value: Int)
   type "long" as CLong(value: Int)
   type "long long" as HostLongLong(value: Int)
   type "unsigned int" as HostUInt(value: Int)
@@ -1133,6 +1140,17 @@ extern "<netdb.h>" for posix {
 // Worker protocol constants. These numbers are transmitted in the fixed error
 // event and decoded by `failureMessage`; C defines no policy.
 
+function requestBuffer(): TaskBuffer { return TaskBuffer(value: 0) }
+function scratchBuffer(): TaskBuffer { return TaskBuffer(value: 1) }
+function omitDefaultPort(): DefaultPort { return DefaultPort(value: 0) }
+function writeDefaultPort(): DefaultPort { return DefaultPort(value: 1) }
+function originTls(): TlsLayer { return TlsLayer(value: 0) }
+function proxyTlsLayer(): TlsLayer { return TlsLayer(value: 1) }
+function tunnelFields(): HeaderMode { return HeaderMode(value: 0) }
+function collectFields(): HeaderMode { return HeaderMode(value: 1) }
+function forwardFields(): HeaderForwarding { return HeaderForwarding(value: 0) }
+function withholdFields(): HeaderForwarding { return HeaderForwarding(value: 1) }
+
 function cancelledError(): CInt { return CInt(value: 1) }
 function timeoutError(): CInt { return CInt(value: 2) }
 function pipeError(): CInt { return CInt(value: 3) }
@@ -1190,13 +1208,6 @@ function fail(task: TaskView, code: CInt, detail: Int): CInt {
   return CInt(value: 0)
 }
 
-function asInt(value: Bool): Int {
-  if (value) {
-    return 1
-  }
-  return 0
-}
-
 function record(task: TaskView, code: CInt, detail: Int): void {
   if (fail(task: task, code: code, detail: detail).value == 0) {
     return void
@@ -1205,7 +1216,7 @@ function record(task: TaskView, code: CInt, detail: Int): void {
 }
 
 function failed(task: TaskView): Int {
-  return asInt(value: errorCode(of: task).value != 0)
+  return errorCode(of: task).value != 0 ? 1 : 0
 }
 
 function arithmeticResult(task: TaskView, overflow: CInt): Int {
@@ -1368,8 +1379,8 @@ function cancelledNow(task: TaskView): CInt {
 // Polled between nonblocking I/O steps so a continuously streaming peer still
 // observes cancellation and the overall deadline promptly.
 function stopRequested(task: TaskView): Int {
-  return asInt(value: failed(task: task) == 1 || cancelledNow(task: task).value != 0
-    || transferExpired(task: task).value != 0)
+  return failed(task: task) == 1 || cancelledNow(task: task).value != 0
+    || transferExpired(task: task).value != 0 ? 1 : 0
 }
 
 function writeBytes(task: TaskView, source: ByteView, length: Int): CInt {
@@ -1576,15 +1587,15 @@ function textLength(text: CharView): Int {
 }
 
 function isDigit(code: Int): Int {
-  return asInt(value: code >= 48 && code <= 57)
+  return code >= 48 && code <= 57 ? 1 : 0
 }
 
 function isAlpha(code: Int): Int {
-  return asInt(value: (code >= 65 && code <= 90) || (code >= 97 && code <= 122))
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) ? 1 : 0
 }
 
 function isSpace(code: Int): Int {
-  return asInt(value: code == 32 || code == 9)
+  return code == 32 || code == 9 ? 1 : 0
 }
 
 function hexValue(task: TaskView, code: Int): Int {
@@ -1603,21 +1614,21 @@ function hexValue(task: TaskView, code: Int): Int {
 /// Case-insensitive comparison of `length` bytes against a NUL-terminated
 /// literal of exactly that length.
 function sameCaseless(text: CharView, length: Int, literal: CharView): Int {
-  return asInt(value: length == textLength(text: literal) && hostCompareCase(
+  return length == textLength(text: literal) && hostCompareCase(
     left: text,
     right: literal,
     length: HostSize(value: length),
-  ).value == 0)
+  ).value == 0 ? 1 : 0
 }
 
 function methodIs(task: TaskView, literal: CharView): Int {
   let length = methodLength(of: task).value
-  return asInt(value: useGet(of: task).value == 0 && length == textLength(text: literal)
+  return useGet(of: task).value == 0 && length == textLength(text: literal)
     && hostCompareCase(
       left: method(of: task),
       right: literal,
       length: HostSize(value: length),
-    ).value == 0)
+    ).value == 0 ? 1 : 0
 }
 
 function indexOf(task: TaskView, view: CharView, from: Int, to: Int, code: Int): Int {
@@ -1752,9 +1763,9 @@ function copyInto(
 }
 
 // The request head and redirect scratch URL share one bounded append
-// discipline; `scratchBuffer` selects which owner buffer is written.
-function append(task: TaskView, scratchBuffer: Bool, source: CharView, length: Int): CInt {
-  if (scratchBuffer) {
+// discipline; `buffer` selects which owner buffer is written.
+function append(task: TaskView, buffer: TaskBuffer, source: CharView, length: Int): CInt {
+  if (buffer.value == scratchBuffer().value) {
     let next = copyInto(
       task: task,
       destination: scratch(of: task),
@@ -1788,17 +1799,17 @@ function append(task: TaskView, scratchBuffer: Bool, source: CharView, length: I
   return CInt(value: 1)
 }
 
-function appendText(task: TaskView, scratchBuffer: Bool, text: CharView): CInt {
-  return append(task: task, scratchBuffer: scratchBuffer, source: text, length: textLength(text: text))
+function appendText(task: TaskView, buffer: TaskBuffer, text: CharView): CInt {
+  return append(task: task, buffer: buffer, source: text, length: textLength(text: text))
 }
 
-function appendCode(task: TaskView, scratchBuffer: Bool, code: Int): CInt {
+function appendCode(task: TaskView, buffer: TaskBuffer, code: Int): CInt {
   let digits = numberText(of: task)
   putChar(view: digits, index: 0, code: code)
-  return append(task: task, scratchBuffer: scratchBuffer, source: digits, length: 1)
+  return append(task: task, buffer: buffer, source: digits, length: 1)
 }
 
-function appendNumber(task: TaskView, scratchBuffer: Bool, value: Int): CInt {
+function appendNumber(task: TaskView, buffer: TaskBuffer, value: Int): CInt {
   let written = hostFormat(
     destination: numberText(of: task),
     capacity: HostSize(value: numberBytes()),
@@ -1810,7 +1821,7 @@ function appendNumber(task: TaskView, scratchBuffer: Bool, value: Int): CInt {
   }
   return append(
     task: task,
-    scratchBuffer: scratchBuffer,
+    buffer: buffer,
     source: numberText(of: task),
     length: written.value,
   )
@@ -1818,24 +1829,24 @@ function appendNumber(task: TaskView, scratchBuffer: Bool, value: Int): CInt {
 
 function appendAuthority(
   task: TaskView,
-  scratchBuffer: Bool,
+  buffer: TaskBuffer,
   host: CharView,
   ipv6: Int,
   port: Int,
-  alwaysPort: Bool,
+  defaultPort: DefaultPort,
 ): CInt {
-  if ((ipv6 != 0 && appendCode(task: task, scratchBuffer: scratchBuffer, code: 91).value == 0)
-    || appendText(task: task, scratchBuffer: scratchBuffer, text: host).value == 0
-    || (ipv6 != 0 && appendCode(task: task, scratchBuffer: scratchBuffer, code: 93).value == 0)) {
+  if ((ipv6 != 0 && appendCode(task: task, buffer: buffer, code: 91).value == 0)
+    || appendText(task: task, buffer: buffer, text: host).value == 0
+    || (ipv6 != 0 && appendCode(task: task, buffer: buffer, code: 93).value == 0)) {
     return CInt(value: 0)
   }
-  if (!alwaysPort && port == 443) {
+  if (defaultPort.value == omitDefaultPort().value && port == 443) {
     return CInt(value: 1)
   }
-  if (appendCode(task: task, scratchBuffer: scratchBuffer, code: 58).value == 0) {
+  if (appendCode(task: task, buffer: buffer, code: 58).value == 0) {
     return CInt(value: 0)
   }
-  return appendNumber(task: task, scratchBuffer: scratchBuffer, value: port)
+  return appendNumber(task: task, buffer: buffer, value: port)
 }
 
 function authorityEnd(task: TaskView, source: CharView, index: Int, length: Int): Int {
@@ -1851,7 +1862,7 @@ function authorityEnd(task: TaskView, source: CharView, index: Int, length: Int)
 
 function validHostChars(task: TaskView, source: CharView, index: Int, end: Int, ipv6: Int): Int {
   if (index >= end || failed(task: task) == 1) {
-    return asInt(value: failed(task: task) == 0)
+    return failed(task: task) == 0 ? 1 : 0
   }
   let code = charAt(view: source, index: index)
   let valid = isAlpha(code: code) == 1 || isDigit(code: code) == 1 || code == 45 || code == 46
@@ -1871,7 +1882,7 @@ function validHostChars(task: TaskView, source: CharView, index: Int, end: Int, 
 /// Request targets must already be percent-encoded visible ASCII.
 function validTargetChars(task: TaskView, source: CharView, index: Int, end: Int): Int {
   if (index >= end || failed(task: task) == 1) {
-    return asInt(value: failed(task: task) == 0)
+    return failed(task: task) == 0 ? 1 : 0
   }
   let code = charAt(view: source, index: index)
   if (code <= 32 || code >= 127) {
@@ -2051,7 +2062,7 @@ function popSegment(task: TaskView, used: Int): Int {
 }
 
 function charIs(view: CharView, index: Int, end: Int, code: Int): Int {
-  return asInt(value: index < end && charAt(view: view, index: index) == code)
+  return index < end && charAt(view: view, index: index) == code ? 1 : 0
 }
 
 /// RFC 3986 section 5.2.4 remove_dot_segments over source[index, end),
@@ -2375,20 +2386,20 @@ function releaseTlsContext(task: TaskView): void {
 }
 
 function isIpLiteral(task: TaskView, host: CharView): Int {
-  return asInt(value: hostParseAddress(family: ipv4Family, text: host, output: addressBytes(of: task)).value == 1
-    || hostParseAddress(family: ipv6Family, text: host, output: addressBytes(of: task)).value == 1)
+  return hostParseAddress(family: ipv4Family, text: host, output: addressBytes(of: task)).value == 1
+    || hostParseAddress(family: ipv6Family, text: host, output: addressBytes(of: task)).value == 1 ? 1 : 0
 }
 
 /// Creates one client SSL object, records it in its owning task slot before
 /// configuring it, and binds SNI plus strict DNS-name or IP-address checks.
-function newTls(task: TaskView, host: CharView, outer: Bool): CInt {
+function newTls(task: TaskView, host: CharView, layer: TlsLayer): CInt {
   let =newFn = sslNewFunction(of: symSslNew(of: task))
   let ssl = callSslNew(fn: *newFn, context: tlsContext(of: task))
   endSslNew(fn: newFn)
   if (ssl == nullSsl) {
     return fail(task: task, code: tlsSetupError(), detail: 6)
   }
-  if (outer) {
+  if (layer.value == proxyTlsLayer().value) {
     setProxyConnection(of: task, to: ssl)
   } else {
     setTlsConnection(of: task, to: ssl)
@@ -2616,12 +2627,11 @@ function closeConnection(task: TaskView): void {
   return void
 }
 
-function waitSocket(task: TaskView, readable: Bool): CInt {
-  let events = if (readable) { produce pollReadable.value } else { produce pollWritable.value }
+function waitSocket(task: TaskView, events: CInt): CInt {
   return waitForDescriptor(
     task: task,
     descriptor: socketDescriptor(of: task),
-    events: HostShort(value: events),
+    events: HostShort(value: events.value),
   )
 }
 
@@ -2655,7 +2665,7 @@ function transportWrite(task: TaskView, source: CharView, length: Int): CInt {
       return transportWrite(task: task, source: source, length: length)
     }
     if (written.value < 0 && (code == again.value || code == wouldBlock.value)) {
-      if (waitSocket(task: task, readable: false).value == 0) {
+      if (waitSocket(task: task, events: pollWritable).value == 0) {
         return CInt(value: 0)
       }
       return transportWrite(task: task, source: source, length: length)
@@ -2679,7 +2689,7 @@ function transportWrite(task: TaskView, source: CharView, length: Int): CInt {
     // SSL_read may run while this write is pending (a TLS 1.3 KeyUpdate
     // reply would be emitted on top of the unfinished record). Early
     // responses are therefore only probed between completed writes.
-    if (waitSocket(task: task, readable: code == sslErrorWantRead()).value == 0) {
+    if (waitSocket(task: task, events: code == sslErrorWantRead() ? pollReadable : pollWritable).value == 0) {
       return CInt(value: 0)
     }
     return transportWrite(task: task, source: source, length: length)
@@ -2776,7 +2786,7 @@ function classifyBufferedHeads(task: TaskView): CInt {
     return CInt(value: 0)
   }
   let budget = headBytes(of: task)
-  if (readHead(task: task, collect: true).value == 0) {
+  if (readHead(task: task, fields: collectFields()).value == 0) {
     return CInt(value: 1)
   }
   let status = responseStatus(of: task).value
@@ -2834,7 +2844,7 @@ function transportRead(task: TaskView, destination: CharView, capacity: Int): In
       return transportRead(task: task, destination: destination, capacity: capacity)
     }
     if (code == again.value || code == wouldBlock.value) {
-      if (waitSocket(task: task, readable: true).value == 0) {
+      if (waitSocket(task: task, events: pollReadable).value == 0) {
         return -1
       }
       return transportRead(task: task, destination: destination, capacity: capacity)
@@ -2854,7 +2864,7 @@ function transportRead(task: TaskView, destination: CharView, capacity: Int): In
     return 0
   }
   if (code == sslErrorWantRead() || code == sslErrorWantWrite()) {
-    if (waitSocket(task: task, readable: code == sslErrorWantRead()).value == 0) {
+    if (waitSocket(task: task, events: code == sslErrorWantRead() ? pollReadable : pollWritable).value == 0) {
       return -1
     }
     return transportRead(task: task, destination: destination, capacity: capacity)
@@ -3012,16 +3022,16 @@ function resetHead(task: TaskView): void {
   return void
 }
 
-/// Reads one status line plus header fields. With `collect`, field lines are
-/// forwarded (CRLF-normalized) in `response_headers` for the head event.
+/// Reads one status line plus header fields. With `collectFields`, field lines
+/// are forwarded (CRLF-normalized) in `response_headers` for the head event.
 /// Every line, including status lines of skipped 1xx responses, is charged
 /// against `head_bytes`, which the caller resets once per request.
-function readHead(task: TaskView, collect: Bool): CInt {
+function readHead(task: TaskView, fields: HeaderMode): CInt {
   resetHead(task: task)
   if (nextLine(task: task, scanned: 0, tooLong: headerBoundError()).value == 0
     || accountHead(task: task, length: plus(task: task, left: lineLength(of: task).value, right: 2)).value == 0
     || parseStatusLine(task: task).value == 0
-    || readHeaderFields(task: task, collect: collect).value == 0) {
+    || readHeaderFields(task: task, fields: fields).value == 0) {
     return CInt(value: 0)
   }
   if (responseChunked(of: task).value != 0 && responseContentLength(of: task).value >= 0) {
@@ -3033,16 +3043,16 @@ function readHead(task: TaskView, collect: Bool): CInt {
 }
 
 function tokenChar(code: Int): Int {
-  return asInt(value: isAlpha(code: code) == 1 || isDigit(code: code) == 1
+  return isAlpha(code: code) == 1 || isDigit(code: code) == 1
     || code == 33 || (code >= 35 && code <= 39) || code == 42 || code == 43
     || code == 45 || code == 46 || code == 94 || code == 95 || code == 96
-    || code == 124 || code == 126)
+    || code == 124 || code == 126 ? 1 : 0
 }
 
 /// RFC 9110 section 5.1: a field name is a non-empty token.
 function validFieldName(task: TaskView, line: CharView, index: Int, end: Int): Int {
   if (index >= end || failed(task: task) == 1) {
-    return asInt(value: failed(task: task) == 0)
+    return failed(task: task) == 0 ? 1 : 0
   }
   if (tokenChar(code: charAt(view: line, index: index)) == 0) {
     return 0
@@ -3054,7 +3064,7 @@ function validFieldName(task: TaskView, line: CharView, index: Int, end: Int): I
 /// (obs-text bytes >= 0x80 are allowed).
 function validFieldValue(task: TaskView, line: CharView, index: Int, end: Int): Int {
   if (index >= end || failed(task: task) == 1) {
-    return asInt(value: failed(task: task) == 0)
+    return failed(task: task) == 0 ? 1 : 0
   }
   let code = charAt(view: line, index: index)
   if ((code >= 0 && code < 32 && code != 9) || code == 127) {
@@ -3063,7 +3073,7 @@ function validFieldValue(task: TaskView, line: CharView, index: Int, end: Int): 
   return validFieldValue(task: task, line: line, index: plus(task: task, left: index, right: 1), end: end)
 }
 
-function readHeaderFields(task: TaskView, collect: Bool): CInt {
+function readHeaderFields(task: TaskView, fields: HeaderMode): CInt {
   if (nextLine(task: task, scanned: 0, tooLong: headerBoundError()).value == 0) {
     return CInt(value: 0)
   }
@@ -3088,16 +3098,16 @@ function readHeaderFields(task: TaskView, collect: Bool): CInt {
   let valueStart = skipSpaces(task: task, view: line, from: plus(task: task, left: colon, right: 1), to: length)
   let valueEnd = trimSpaces(task: task, view: line, from: valueStart, to: length)
   let offset = responseHeaderBytes(of: task).value
-  if (collect && collectHeaderLine(task: task, line: line, length: length).value == 0) {
+  if (fields.value == collectFields().value && collectHeaderLine(task: task, line: line, length: length).value == 0) {
     return CInt(value: 0)
   }
   if (interpretHeader(
     task: task, line: line, nameLength: colon, valueStart: valueStart, valueEnd: valueEnd,
-    offset: offset, collect: collect,
+    offset: offset, fields: fields,
   ).value == 0) {
     return CInt(value: 0)
   }
-  return readHeaderFields(task: task, collect: collect)
+  return readHeaderFields(task: task, fields: fields)
 }
 
 function collectHeaderLine(task: TaskView, line: CharView, length: Int): CInt {
@@ -3129,10 +3139,10 @@ function interpretHeader(
   valueStart: Int,
   valueEnd: Int,
   offset: Int,
-  collect: Bool,
+  fields: HeaderMode,
 ): CInt {
   let status = responseStatus(of: task).value
-  if (!collect && status >= 200 && status < 300) {
+  if (fields.value == tunnelFields().value && status >= 200 && status < 300) {
     // The framing fields of a successful CONNECT response are ignored
     // (RFC 9110 section 9.3.6).
     return CInt(value: 1)
@@ -3161,7 +3171,7 @@ function interpretHeader(
     setResponseChunked(of: task, to: CInt(value: 1))
     return CInt(value: 1)
   }
-  if (!collect) {
+  if (fields.value == tunnelFields().value) {
     // The other fields of a CONNECT response describe the proxy hop only.
     return CInt(value: 1)
   }
@@ -3197,7 +3207,7 @@ function interpretHeader(
 }
 
 function readFinalHead(task: TaskView): CInt {
-  if (readHead(task: task, collect: true).value == 0) {
+  if (readHead(task: task, fields: collectFields()).value == 0) {
     return CInt(value: 0)
   }
   let status = responseStatus(of: task).value
@@ -3220,23 +3230,23 @@ function lineEndIndex(task: TaskView, block: CharView, index: Int): Int {
 
 function credentialHeader(task: TaskView, line: CharView, length: Int): Int {
   let colon = indexOf(task: task, view: line, from: 0, to: length, code: 58)
-  return asInt(value: colon > 0 && (sameCaseless(text: line, length: colon, literal: litAuthorization(of: task)) == 1
+  return colon > 0 && (sameCaseless(text: line, length: colon, literal: litAuthorization(of: task)) == 1
     || sameCaseless(text: line, length: colon, literal: litCookie(of: task)) == 1
-    || sameCaseless(text: line, length: colon, literal: litProxyAuthorization(of: task)) == 1))
+    || sameCaseless(text: line, length: colon, literal: litProxyAuthorization(of: task)) == 1) ? 1 : 0
 }
 
 /// A field that describes the request body: every `Content-*` field, and the
 /// others that RFC 9110 section 15.4 names.
 function contentHeader(task: TaskView, line: CharView, length: Int): Int {
   let colon = indexOf(task: task, view: line, from: 0, to: length, code: 58)
-  return asInt(value: (colon > 8 && hostCompareCase(
+  return (colon > 8 && hostCompareCase(
     left: line,
     // Its first 8 characters are `content-`.
     right: litContentLength(of: task),
     length: HostSize(value: 8),
   ).value == 0)
     || sameCaseless(text: line, length: colon, literal: litDigest(of: task)) == 1
-    || sameCaseless(text: line, length: colon, literal: litLastModified(of: task)) == 1)
+    || sameCaseless(text: line, length: colon, literal: litLastModified(of: task)) == 1 ? 1 : 0
 }
 
 /// Appends the LF-separated caller header block as CRLF lines. Credentials
@@ -3246,8 +3256,8 @@ function appendHeaderLines(
   task: TaskView,
   block: CharView,
   offset: Int,
-  stripCredentials: Bool,
-  stripContent: Bool,
+  credentials: HeaderForwarding,
+  content: HeaderForwarding,
 ): CInt {
   if (charAt(view: block, index: offset) == 0) {
     return CInt(value: 1)
@@ -3262,10 +3272,10 @@ function appendHeaderLines(
     // Every caller line must be `name: value` with a whitespace-free name.
     return fail(task: task, code: requestHeadError(), detail: 1)
   }
-  if (!(stripCredentials && credentialHeader(task: task, line: line, length: length) == 1)
-    && !(stripContent && contentHeader(task: task, line: line, length: length) == 1)) {
-    if (append(task: task, scratchBuffer: false, source: line, length: length).value == 0
-      || appendText(task: task, scratchBuffer: false, text: litCrlf(of: task)).value == 0) {
+  if (!(credentials.value == withholdFields().value && credentialHeader(task: task, line: line, length: length) == 1)
+    && !(content.value == withholdFields().value && contentHeader(task: task, line: line, length: length) == 1)) {
+    if (append(task: task, buffer: requestBuffer(), source: line, length: length).value == 0
+      || appendText(task: task, buffer: requestBuffer(), text: litCrlf(of: task)).value == 0) {
       return CInt(value: 0)
     }
   }
@@ -3274,13 +3284,13 @@ function appendHeaderLines(
   }
   return appendHeaderLines(
     task: task, block: block, offset: next,
-    stripCredentials: stripCredentials, stripContent: stripContent,
+    credentials: credentials, content: content,
   )
 }
 
 function bodyMethod(task: TaskView): Int {
-  return asInt(value: methodIs(task: task, literal: litPost(of: task)) == 1 || methodIs(task: task, literal: litPut(of: task)) == 1
-    || methodIs(task: task, literal: litPatch(of: task)) == 1)
+  return methodIs(task: task, literal: litPost(of: task)) == 1 || methodIs(task: task, literal: litPut(of: task)) == 1
+    || methodIs(task: task, literal: litPatch(of: task)) == 1 ? 1 : 0
 }
 
 function appendFraming(task: TaskView): CInt {
@@ -3289,55 +3299,55 @@ function appendFraming(task: TaskView): CInt {
   }
   let declared = contentLength(of: task).value
   if (declared < 0) {
-    return appendText(task: task, scratchBuffer: false, text: litChunkedLine(of: task))
+    return appendText(task: task, buffer: requestBuffer(), text: litChunkedLine(of: task))
   }
   if (declared == 0 && bodyMethod(task: task) == 0) {
     return CInt(value: 1)
   }
-  if (appendText(task: task, scratchBuffer: false, text: litContentLengthLine(of: task)).value == 0
-    || appendNumber(task: task, scratchBuffer: false, value: declared).value == 0) {
+  if (appendText(task: task, buffer: requestBuffer(), text: litContentLengthLine(of: task)).value == 0
+    || appendNumber(task: task, buffer: requestBuffer(), value: declared).value == 0) {
     return CInt(value: 0)
   }
-  return appendText(task: task, scratchBuffer: false, text: litCrlf(of: task))
+  return appendText(task: task, buffer: requestBuffer(), text: litCrlf(of: task))
 }
 
 function composeRequest(task: TaskView): CInt {
   setRequestLength(of: task, to: HostSize(value: 0))
   let methodWritten = if (useGet(of: task).value != 0) {
-    produce appendText(task: task, scratchBuffer: false, text: litGet(of: task))
+    produce appendText(task: task, buffer: requestBuffer(), text: litGet(of: task))
   } else {
-    produce append(task: task, scratchBuffer: false, source: method(of: task), length: methodLength(of: task).value)
+    produce append(task: task, buffer: requestBuffer(), source: method(of: task), length: methodLength(of: task).value)
   }
   if (methodWritten.value == 0
-    || appendCode(task: task, scratchBuffer: false, code: 32).value == 0
-    || append(task: task, scratchBuffer: false, source: target(of: task), length: targetLength(of: task).value).value == 0
-    || appendText(task: task, scratchBuffer: false, text: litHttpVersion(of: task)).value == 0
-    || appendText(task: task, scratchBuffer: false, text: litHostLine(of: task)).value == 0
+    || appendCode(task: task, buffer: requestBuffer(), code: 32).value == 0
+    || append(task: task, buffer: requestBuffer(), source: target(of: task), length: targetLength(of: task).value).value == 0
+    || appendText(task: task, buffer: requestBuffer(), text: litHttpVersion(of: task)).value == 0
+    || appendText(task: task, buffer: requestBuffer(), text: litHostLine(of: task)).value == 0
     || appendAuthority(
-      task: task, scratchBuffer: false, host: originHost(of: task),
-      ipv6: originIpv6(of: task).value, port: originPort(of: task).value, alwaysPort: false,
+      task: task, buffer: requestBuffer(), host: originHost(of: task),
+      ipv6: originIpv6(of: task).value, port: originPort(of: task).value, defaultPort: omitDefaultPort(),
     ).value == 0
-    || appendText(task: task, scratchBuffer: false, text: litCrlf(of: task)).value == 0) {
+    || appendText(task: task, buffer: requestBuffer(), text: litCrlf(of: task)).value == 0) {
     return CInt(value: 0)
   }
   if (customUserAgent(of: task).value == 0 && (
-    appendText(task: task, scratchBuffer: false, text: litUserAgentLine(of: task)).value == 0
-    || appendText(task: task, scratchBuffer: false, text: userAgent(of: task)).value == 0
-    || appendText(task: task, scratchBuffer: false, text: litCrlf(of: task)).value == 0)) {
+    appendText(task: task, buffer: requestBuffer(), text: litUserAgentLine(of: task)).value == 0
+    || appendText(task: task, buffer: requestBuffer(), text: userAgent(of: task)).value == 0
+    || appendText(task: task, buffer: requestBuffer(), text: litCrlf(of: task)).value == 0)) {
     return CInt(value: 0)
   }
   if (decompressResponse(of: task).value != 0 && customAcceptEncoding(of: task).value == 0
-    && appendText(task: task, scratchBuffer: false, text: litAcceptEncodingLine(of: task)).value == 0) {
+    && appendText(task: task, buffer: requestBuffer(), text: litAcceptEncodingLine(of: task)).value == 0) {
     return CInt(value: 0)
   }
   if (appendHeaderLines(
     task: task, block: headerBlock(of: task), offset: 0,
-    stripCredentials: stripCredentials(of: task).value != 0,
-    stripContent: sendBody(of: task).value == 0,
+    credentials: stripCredentials(of: task).value != 0 ? withholdFields() : forwardFields(),
+    content: sendBody(of: task).value == 0 ? withholdFields() : forwardFields(),
   ).value == 0 || appendFraming(task: task).value == 0) {
     return CInt(value: 0)
   }
-  return appendText(task: task, scratchBuffer: false, text: litConnectionClose(of: task))
+  return appendText(task: task, buffer: requestBuffer(), text: litConnectionClose(of: task))
 }
 
 /// Sends the body from its start or from where an earlier call stopped. With a
@@ -3476,7 +3486,7 @@ function startHeadBudget(task: TaskView): CInt {
 
 /// The CONNECT response, after any interim 1xx responses (RFC 9110 15.2).
 function readProxyHead(task: TaskView): CInt {
-  if (readHead(task: task, collect: false).value == 0) {
+  if (readHead(task: task, fields: tunnelFields()).value == 0) {
     return CInt(value: 0)
   }
   let status = responseStatus(of: task).value
@@ -3491,31 +3501,31 @@ function readProxyHead(task: TaskView): CInt {
 
 function openTunnel(task: TaskView): CInt {
   setRequestLength(of: task, to: HostSize(value: 0))
-  if (appendText(task: task, scratchBuffer: false, text: litConnect(of: task)).value == 0
+  if (appendText(task: task, buffer: requestBuffer(), text: litConnect(of: task)).value == 0
     || appendAuthority(
-      task: task, scratchBuffer: false, host: originHost(of: task),
-      ipv6: originIpv6(of: task).value, port: originPort(of: task).value, alwaysPort: true,
+      task: task, buffer: requestBuffer(), host: originHost(of: task),
+      ipv6: originIpv6(of: task).value, port: originPort(of: task).value, defaultPort: writeDefaultPort(),
     ).value == 0
-    || appendText(task: task, scratchBuffer: false, text: litHttpVersion(of: task)).value == 0
-    || appendText(task: task, scratchBuffer: false, text: litHostLine(of: task)).value == 0
+    || appendText(task: task, buffer: requestBuffer(), text: litHttpVersion(of: task)).value == 0
+    || appendText(task: task, buffer: requestBuffer(), text: litHostLine(of: task)).value == 0
     || appendAuthority(
-      task: task, scratchBuffer: false, host: originHost(of: task),
-      ipv6: originIpv6(of: task).value, port: originPort(of: task).value, alwaysPort: true,
+      task: task, buffer: requestBuffer(), host: originHost(of: task),
+      ipv6: originIpv6(of: task).value, port: originPort(of: task).value, defaultPort: writeDefaultPort(),
     ).value == 0
-    || appendText(task: task, scratchBuffer: false, text: litCrlf(of: task)).value == 0) {
+    || appendText(task: task, buffer: requestBuffer(), text: litCrlf(of: task)).value == 0) {
     return CInt(value: 0)
   }
   if (customProxyUserAgent(of: task).value == 0 && (
-    appendText(task: task, scratchBuffer: false, text: litUserAgentLine(of: task)).value == 0
-    || appendText(task: task, scratchBuffer: false, text: userAgent(of: task)).value == 0
-    || appendText(task: task, scratchBuffer: false, text: litCrlf(of: task)).value == 0)) {
+    appendText(task: task, buffer: requestBuffer(), text: litUserAgentLine(of: task)).value == 0
+    || appendText(task: task, buffer: requestBuffer(), text: userAgent(of: task)).value == 0
+    || appendText(task: task, buffer: requestBuffer(), text: litCrlf(of: task)).value == 0)) {
     return CInt(value: 0)
   }
   if (appendHeaderLines(
     task: task, block: proxyHeaderBlock(of: task), offset: 0,
-    stripCredentials: false, stripContent: false,
+    credentials: forwardFields(), content: forwardFields(),
   ).value == 0
-    || appendText(task: task, scratchBuffer: false, text: litCrlf(of: task)).value == 0
+    || appendText(task: task, buffer: requestBuffer(), text: litCrlf(of: task)).value == 0
     || transportWrite(task: task, source: request(of: task), length: requestLength(of: task).value).value == 0
     || startHeadBudget(task: task).value == 0
     || readProxyHead(task: task).value == 0) {
@@ -3540,7 +3550,7 @@ function openConnection(task: TaskView): CInt {
   setEarlyResponse(of: task, to: CInt(value: 0))
   if (proxyUrlLength(of: task).value == 0) {
     if (connectTcp(task: task, host: originHost(of: task), port: originPort(of: task).value).value == 0
-      || newTls(task: task, host: originHost(of: task), outer: false).value == 0
+      || newTls(task: task, host: originHost(of: task), layer: originTls()).value == 0
       || attachSocket(task: task, ssl: tlsConnection(of: task)).value == 0) {
       return CInt(value: 0)
     }
@@ -3551,7 +3561,7 @@ function openConnection(task: TaskView): CInt {
   }
   let secureProxy = proxyTls(of: task).value != 0
   if (secureProxy) {
-    if (newTls(task: task, host: proxyHost(of: task), outer: true).value == 0
+    if (newTls(task: task, host: proxyHost(of: task), layer: proxyTlsLayer()).value == 0
       || attachSocket(task: task, ssl: proxyConnection(of: task)).value == 0
       || handshake(task: task, ssl: proxyConnection(of: task)).value == 0) {
       return CInt(value: 0)
@@ -3559,7 +3569,7 @@ function openConnection(task: TaskView): CInt {
     setIoConnection(of: task, to: proxyConnection(of: task))
   }
   if (openTunnel(task: task).value == 0
-    || newTls(task: task, host: originHost(of: task), outer: false).value == 0) {
+    || newTls(task: task, host: originHost(of: task), layer: originTls()).value == 0) {
     return CInt(value: 0)
   }
   let attached = if (secureProxy) {
@@ -3585,13 +3595,13 @@ function finishHandshake(task: TaskView): CInt {
 }
 
 function redirectStatus(status: Int): Int {
-  return asInt(value: status == 300 || status == 301 || status == 302 || status == 303
-    || status == 307 || status == 308)
+  return status == 300 || status == 301 || status == 302 || status == 303
+    || status == 307 || status == 308 ? 1 : 0
 }
 
 function shouldRedirect(task: TaskView): Int {
-  return asInt(value: maximumRedirects(of: task).value > 0 && responseHasLocation(of: task).value != 0
-    && redirectStatus(status: responseStatus(of: task).value) == 1)
+  return maximumRedirects(of: task).value > 0 && responseHasLocation(of: task).value != 0
+    && redirectStatus(status: responseStatus(of: task).value) == 1 ? 1 : 0
 }
 
 function schemeColon(task: TaskView, view: CharView, index: Int, length: Int): Int {
@@ -3617,12 +3627,12 @@ function resolveAbsolute(task: TaskView, location: CharView, length: Int, colon:
     if (length < 8 || charAt(view: location, index: 6) != 47 || charAt(view: location, index: 7) != 47) {
       return fail(task: task, code: invalidRedirectError(), detail: 3)
     }
-    if (appendText(task: task, scratchBuffer: true, text: litHttpsScheme(of: task)).value == 0) {
+    if (appendText(task: task, buffer: scratchBuffer(), text: litHttpsScheme(of: task)).value == 0) {
       return CInt(value: 0)
     }
     return append(
       task: task,
-      scratchBuffer: true,
+      buffer: scratchBuffer(),
       source: at(view: location, index: 8),
       length: minus(task: task, left: length, right: 8),
     )
@@ -3649,16 +3659,16 @@ function resolveLocation(task: TaskView): CInt {
   }
   let first = charAt(view: location, index: 0)
   if (length >= 2 && first == 47 && charAt(view: location, index: 1) == 47) {
-    if (appendText(task: task, scratchBuffer: true, text: litHttpsName(of: task)).value == 0
-      || appendCode(task: task, scratchBuffer: true, code: 58).value == 0) {
+    if (appendText(task: task, buffer: scratchBuffer(), text: litHttpsName(of: task)).value == 0
+      || appendCode(task: task, buffer: scratchBuffer(), code: 58).value == 0) {
       return CInt(value: 0)
     }
-    return append(task: task, scratchBuffer: true, source: location, length: length)
+    return append(task: task, buffer: scratchBuffer(), source: location, length: length)
   }
-  if (appendText(task: task, scratchBuffer: true, text: litHttpsScheme(of: task)).value == 0
+  if (appendText(task: task, buffer: scratchBuffer(), text: litHttpsScheme(of: task)).value == 0
     || appendAuthority(
-      task: task, scratchBuffer: true, host: originHost(of: task),
-      ipv6: originIpv6(of: task).value, port: originPort(of: task).value, alwaysPort: true,
+      task: task, buffer: scratchBuffer(), host: originHost(of: task),
+      ipv6: originIpv6(of: task).value, port: originPort(of: task).value, defaultPort: writeDefaultPort(),
     ).value == 0) {
     return CInt(value: 0)
   }
@@ -3676,10 +3686,10 @@ function resolveLocation(task: TaskView): CInt {
     produce plus(task: task, left: lastIndexOf(task: task, view: current, from: 0, to: pathEnd, code: 47), right: 1)
   }
   let locationPart = if (first == 35) { produce 0 } else { produce length }
-  if (append(task: task, scratchBuffer: true, source: current, length: baseLength).value == 0) {
+  if (append(task: task, buffer: scratchBuffer(), source: current, length: baseLength).value == 0) {
     return CInt(value: 0)
   }
-  return append(task: task, scratchBuffer: true, source: location, length: locationPart)
+  return append(task: task, buffer: scratchBuffer(), source: location, length: locationPart)
 }
 
 /// 303 drops the body and becomes a GET unless the method is HEAD, and 301/302
@@ -3989,7 +3999,7 @@ function readChunks(task: TaskView): CInt {
 /// HEAD, 204 and 304 responses never carry a body (RFC 9112 section 6.3).
 function bodyless(task: TaskView): Int {
   let status = responseStatus(of: task).value
-  return asInt(value: status == 204 || status == 304 || methodIs(task: task, literal: litHead(of: task)) == 1)
+  return status == 204 || status == 304 || methodIs(task: task, literal: litHead(of: task)) == 1 ? 1 : 0
 }
 
 function readBody(task: TaskView): CInt {
@@ -4111,6 +4121,11 @@ function transferWorker(context: VoidPointer): VoidPointer {
   return transferWorkerTask(task: taskView(of: context))
 }
 
+/// Whether gzip and deflate response bodies are decoded before delivery.
+export type ResponseDecoding =
+  | DecodeResponse
+  | RawResponse
+
 export type Config = Config(
   method: String,
   url: String,
@@ -4121,7 +4136,7 @@ export type Config = Config(
   maximumResponseBytes: Int,
   maximumResponseHeaderBytes: Int,
   maximumRedirects: Int,
-  decompressResponse: Bool,
+  decoding: ResponseDecoding,
   proxyUrl: String,
   proxyHeaderBlock: String,
   userAgent: String,
@@ -4615,8 +4630,8 @@ function loadZlibSymbols(library: DynamicLibrary): Result<ZlibSymbols, SetupErro
   ))
 }
 
-function openZlib(decompress: Bool): Result<Zlib, SetupError> {
-  if (!decompress) {
+function openZlib(decoding: ResponseDecoding): Result<Zlib, SetupError> {
+  if (decoding == RawResponse) {
     return Ok(ZlibNotRequested)
   }
   let library = try openFirstLibrary(
@@ -4646,7 +4661,7 @@ function releaseProvider(provider: =Provider): void {
   return void
 }
 
-function openProvider(decompress: Bool): Result<=Provider, SetupError> {
+function openProvider(decoding: ResponseDecoding): Result<=Provider, SetupError> {
   let library = try openFirstLibrary(
     candidates: sslCandidates,
     missing: "POSIX HTTPS requires OpenSSL 3 libssl (libssl.so.3 / libssl.3.dylib), which is unavailable",
@@ -4656,7 +4671,7 @@ function openProvider(decompress: Bool): Result<=Provider, SetupError> {
       closeLibraryOrPanic(library: library, context: "rejecting an unusable libssl")
       produce Err(error)
     },
-    Ok(symbols) => match openZlib(decompress: decompress) {
+    Ok(symbols) => match openZlib(decoding: decoding) {
       Err(error) => {
         closeLibraryOrPanic(library: library, context: "rejecting a transfer without zlib")
         produce Err(error)
@@ -4749,18 +4764,18 @@ function lineControl(text: String): LineControl {
 /// `name` (lowercase). Field names never contain whitespace or LF, and the
 /// worker rejects whitespace before a colon, so a line-start match is exact.
 function headerBlockNames(block: String, name: String): CInt {
-  return flag(value: string.contains(
+  return CInt(value: string.contains(
     of: "\n" + string.toLowerCase(of: block),
     substring: "\n" + name + ":",
-  ))
+  ) ? 1 : 0)
 }
 
 /// HTTP framing and routing headers belong to the transfer kernel.
 function ownedHeader(block: String): CInt {
-  return flag(value: headerBlockNames(block: block, name: "host").value != 0
+  return CInt(value: headerBlockNames(block: block, name: "host").value != 0
     || headerBlockNames(block: block, name: "content-length").value != 0
     || headerBlockNames(block: block, name: "transfer-encoding").value != 0
-    || headerBlockNames(block: block, name: "connection").value != 0)
+    || headerBlockNames(block: block, name: "connection").value != 0 ? 1 : 0)
 }
 
 function invalidConfig(config: Config): Option<String> {
@@ -4835,10 +4850,6 @@ function invalidConfig(config: Config): Option<String> {
   return None
 }
 
-function flag(value: Bool): CInt {
-  return CInt(value: if (value) { produce 1 } else { produce 0 })
-}
-
 function advance(offset: Int, size: Int): Int {
   return match offset + size {
     Ok(value) => value,
@@ -4898,7 +4909,7 @@ function makeResources(
     maximumResponseBytes,
     maximumResponseHeaderBytes,
     maximumRedirects,
-    decompressResponse,
+    decoding,
     proxyUrl,
     proxyHeaderBlock,
     userAgent,
@@ -5126,7 +5137,7 @@ function makeResources(
   initCustomUserAgent(of: *task, to: headerBlockNames(block: headerBlock, name: "user-agent"))
   initCustomAcceptEncoding(of: *task, to: headerBlockNames(block: headerBlock, name: "accept-encoding"))
   initCustomProxyUserAgent(of: *task, to: headerBlockNames(block: proxyHeaderBlock, name: "user-agent"))
-  initDecompressResponse(of: *task, to: flag(value: decompressResponse))
+  initDecompressResponse(of: *task, to: CInt(value: decoding == DecodeResponse ? 1 : 0))
   initContentLength(of: *task, to: HostI64(value: contentLength))
   initDeadlineNanoseconds(of: *task, to: HostI64(value: deadline))
   initMaximumRequestBytes(of: *task, to: HostSize(value: maximumRequestBytes))
@@ -5306,7 +5317,7 @@ export function start(config: Config): =Start {
 }
 
 function startWithDeadline(config: Config, deadline: Int): =Start {
-  return match openProvider(decompress: config.decompressResponse) {
+  return match openProvider(decoding: config.decoding) {
     Err(error) => KernelStartFailed(message: error.message),
     Ok(=provider) => match makeTransferPipes(unused: 0) {
       Err(error) => {

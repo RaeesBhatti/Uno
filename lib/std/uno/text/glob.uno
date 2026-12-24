@@ -8,6 +8,7 @@
 // `a/**/b` matches `a/b` and `a/x/y/b`, and `a/**` matches `a` and `a/x`.
 // No other path rule applies (dot files are ordinary names).
 
+import { Keep, Drop } from "uno:core"
 import "uno:int" as int
 import "uno:list" as list
 import "uno:string" as string
@@ -76,7 +77,7 @@ export function matchesPath(pattern: Glob, path: String): GlobMatch {
   return simulate(
     segments: pattern.segments,
     inputs: string.split(of: path, separator: "/"),
-    states: initialStates(segments: pattern.segments, carry: true, reversed: []),
+    states: initialStates(segments: pattern.segments, carry: Reached, reversed: []),
   )
 }
 
@@ -164,18 +165,23 @@ function drop(of: List<Int>, count: Int): List<Int> {
   }
 }
 
+/// Whether the pattern NFA occupies a node.
+type NodeState =
+  | Reached
+  | Unreached
+
 // Segment-level NFA: one flag per pattern segment plus a final accepting
 // flag. A globstar consumes any path segment while staying put and may also
 // be skipped, so the work is O(path segments × pattern segments) matches.
-function simulate(segments: List<Segment>, inputs: List<String>, states: List<Bool>): GlobMatch {
+function simulate(segments: List<Segment>, inputs: List<String>, states: List<NodeState>): GlobMatch {
   return match inputs {
     [] => match list.last(of: states) {
-      Some(true) => Matched,
+      Some(Reached) => Matched,
       _ => NotMatched,
     },
     [input, ...rest] => {
-      let next = stepStates(segments: segments, states: states, input: input, carry: false, alive: false, reversed: [])
-      produce if (next.alive) {
+      let next = stepStates(segments: segments, states: states, input: input, carry: Unreached, progress: Unreached, reversed: [])
+      produce if (next.progress == Reached) {
         produce simulate(segments: segments, inputs: rest, states: next.states)
       } else {
         produce NotMatched
@@ -184,14 +190,14 @@ function simulate(segments: List<Segment>, inputs: List<String>, states: List<Bo
   }
 }
 
-type Stepped = Stepped(states: List<Bool>, alive: Bool)
+type Stepped = Stepped(states: List<NodeState>, progress: NodeState)
 
-function initialStates(segments: List<Segment>, carry: Bool, reversed: List<Bool>): List<Bool> {
+function initialStates(segments: List<Segment>, carry: NodeState, reversed: List<NodeState>): List<NodeState> {
   return match segments {
     [] => list.reverse(of: list.prepend(item: carry, onto: reversed)),
     [segment, ...rest] => initialStates(
       segments: rest,
-      carry: carry && segment == Globstar,
+      carry: segment == Globstar ? carry : Unreached,
       reversed: list.prepend(item: carry, onto: reversed),
     ),
   }
@@ -199,19 +205,19 @@ function initialStates(segments: List<Segment>, carry: Bool, reversed: List<Bool
 
 function stepStates(
   segments: List<Segment>,
-  states: List<Bool>,
+  states: List<NodeState>,
   input: String,
-  carry: Bool,
-  alive: Bool,
-  reversed: List<Bool>,
+  carry: NodeState,
+  progress: NodeState,
+  reversed: List<NodeState>,
 ): Stepped {
   return match states {
     [] => panic("glob state vector invariant"),
     [current, ...restStates] => match segments {
-      [] => Stepped(states: list.reverse(of: list.prepend(item: carry, onto: reversed)), alive: alive || carry),
+      [] => Stepped(states: list.reverse(of: list.prepend(item: carry, onto: reversed)), progress: carry == Reached ? Reached : progress),
       [segment, ...restSegments] => {
-        let now = carry || (current && segment == Globstar)
-        let consumed = current && match segment {
+        let now = segment == Globstar && current == Reached ? Reached : carry
+        let consumed = current == Reached && match segment {
           Globstar => false,
           Part(shape) => matchShape(shape: shape, text: input) == Matched,
         }
@@ -219,8 +225,8 @@ function stepStates(
           segments: restSegments,
           states: restStates,
           input: input,
-          carry: consumed || (now && segment == Globstar),
-          alive: alive || now,
+          carry: consumed || (now == Reached && segment == Globstar) ? Reached : Unreached,
+          progress: now == Reached ? Reached : progress,
           reversed: list.prepend(item: now, onto: reversed),
         )
       },
@@ -229,11 +235,7 @@ function stepStates(
 }
 
 function classStep(negated: Negation, ranges: List<CodeRange>, value: Int): Step {
-  let inside = list.fold(
-    over: ranges,
-    from: false,
-    with: (found: Bool, range: CodeRange) => found || (value >= range.low && value <= range.high),
-  )
+  let inside = list.filter(over: ranges, where: (range: CodeRange) => value >= range.low && value <= range.high ? Keep : Drop) != []
   return match negated {
     Inclusive => if (inside) { produce Advance } else { produce Reject },
     Negated => if (inside) { produce Reject } else { produce Advance },
@@ -300,23 +302,28 @@ function parseToken(value: Int, rest: List<Int>, at: Int): Result<Parsed, GlobEr
         Negated => plus(left: next, right: 1),
         Inclusive => next,
       }
-      let parsed = try parseClass(rest: body, at: bodyAt, start: at, first: true, reversed: [])
+      let parsed = try parseClass(rest: body, at: bodyAt, start: at, first: ClassStart, reversed: [])
       produce Ok(Parsed(token: Class(negated: negated, ranges: parsed.ranges), rest: parsed.rest, at: parsed.at))
     },
     _ => Ok(Parsed(token: Literal(value), rest: rest, at: next)),
   }
 }
 
+/// Where a class member is read: a leading `]` is a literal, a later one closes.
+type ClassPosition =
+  | ClassStart
+  | ClassInterior
+
 function parseClass(
   rest: List<Int>,
   at: Int,
   start: Int,
-  first: Bool,
+  first: ClassPosition,
   reversed: List<CodeRange>,
 ): Result<ClassParse, GlobError> {
   return match rest {
     [] => Err(GlobError(message: "unclosed character class starting at index " + int.toString(of: start))),
-    [93, ...tail] if !first => Ok(ClassParse(ranges: list.reverse(of: reversed), rest: tail, at: plus(left: at, right: 1))),
+    [93, ...tail] if first == ClassInterior => Ok(ClassParse(ranges: list.reverse(of: reversed), rest: tail, at: plus(left: at, right: 1))),
     _ => {
       let low = try classItem(rest: rest, at: at, start: start)
       produce match low.rest {
@@ -324,7 +331,7 @@ function parseClass(
           rest: low.rest,
           at: low.at,
           start: start,
-          first: false,
+          first: ClassInterior,
           reversed: list.prepend(item: CodeRange(low: low.value, high: low.value), onto: reversed),
         ),
         [45, ...tail] => {
@@ -338,7 +345,7 @@ function parseClass(
               rest: high.rest,
               at: high.at,
               start: start,
-              first: false,
+              first: ClassInterior,
               reversed: list.prepend(item: CodeRange(low: low.value, high: high.value), onto: reversed),
             )
           }
@@ -347,7 +354,7 @@ function parseClass(
           rest: low.rest,
           at: low.at,
           start: start,
-          first: false,
+          first: ClassInterior,
           reversed: list.prepend(item: CodeRange(low: low.value, high: low.value), onto: reversed),
         ),
       }

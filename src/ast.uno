@@ -1,7 +1,23 @@
 // Syntax trees retain related values in one typed entry.
 
 import { type Span } from "file:./diag.uno"
+import { type Pred } from "file:./util.uno"
 import "uno:list" as list
+
+/// Whether a value or type must be consumed exactly once (R-LINEAR).
+export type Linearity =
+  | Linear
+  | Unrestricted
+
+/// Whether other modules may name a declaration.
+export type Visibility =
+  | Exported
+  | Internal
+
+/// The source literals `true` and `false`.
+export type BoolLiteral =
+  | LitTrue
+  | LitFalse
 
 export type BinOp =
   | OpAdd
@@ -34,7 +50,7 @@ export type UnaOp =
 export type TypeExpr =
   /// `linear` is the surface `=` sigil on this named type (`=File`). The
   /// checker verifies it against the type's declaration (R-LINEAR).
-  | TENamed(name: String, args: List<TypeExpr>, linear: Bool)
+  | TENamed(name: String, args: List<TypeExpr>, linear: Linearity)
   /// Anonymous record syntax is retained through parsing so checking can
   /// reject it with E0632 at the semantic boundary without losing fields.
   | TERecord(fields: List<NamedValue<TypeExpr>>)
@@ -47,7 +63,7 @@ export type TypeExpr =
 export type Param = Param(name: String, ty: TypeExpr, span: Span)
 
 /// `private` is semantic module-boundary metadata, not formatting trivia.
-export type CtorField = CtorField(name: String, ty: TypeExpr, isPrivate: Bool)
+export type CtorField = CtorField(name: String, ty: TypeExpr, isPrivate: Pred)
 
 export type Ctor =
   | CtorNullary(name: String)
@@ -57,10 +73,10 @@ export type Ctor =
 export type Pattern =
   | PWild
   /// `linear` is the binder sigil (`=x` in `Ok(=file)` / `let =x = …` patterns).
-  | PBind(name: String, linear: Bool)
+  | PBind(name: String, linear: Linearity)
   | PLitInt(value: Int)
   | PLitStr(value: String)
-  | PLitBool(value: Bool)
+  | PLitBool(value: BoolLiteral)
   | PLitVoid
   | PCtor(name: String, args: List<LabeledValue<Pattern>>)
   /// Code generation consumes only layouts resolved from checked constructors.
@@ -176,7 +192,7 @@ export type Expr =
   /// Float lexeme text (source digits). The LLVM backend emits its finite
   /// IEEE-754 payload directly after lexical validation.
   | EFloat(value: String, span: Span)
-  | EBool(value: Bool, span: Span)
+  | EBool(value: BoolLiteral, span: Span)
   | EStr(value: String, span: Span)
   /// `tag` is None for an ordinary template and Some(expr) for an adjacent
   /// bare/qualified template tag. Keeping it on the node prevents parsing
@@ -202,7 +218,7 @@ export type Expr =
   | EMatch(scrut: Expr, arms: List<MatchArm>, span: Span)
   | EBlock(items: List<Expr>, span: Span)
   /// `linear` is the binder sigil on `let =x = …` (required iff the value is linear).
-  | ELet(name: String, linear: Bool, ty: Option<TypeExpr>, value: Expr, span: Span)
+  | ELet(name: String, linear: Linearity, ty: Option<TypeExpr>, value: Expr, span: Span)
   | ELetPattern(pat: Pattern, value: Expr, span: Span)
   | ELambda(params: List<Param>, body: Expr, span: Span)
   | EList(items: List<Expr>, span: Span)
@@ -308,7 +324,7 @@ export type ExternFunctionOperation =
 export type ExternFunctionType = ExternFunctionType(
   foreign: String,
   local: String,
-  linear: Bool,
+  linear: Linearity,
   operations: List<ExternFunctionOperation>,
   span: Span,
 )
@@ -322,7 +338,7 @@ export type ExternCallback = ExternCallback(
   /// A foreign-thread callback may run without a Uno thread entry. The
   /// checker therefore proves its complete reachable implementation uses
   /// only immediate host scalars/views and direct extern operations.
-  threaded: Bool,
+  threaded: Pred,
   span: Span,
 )
 
@@ -342,12 +358,12 @@ export type ExternLayoutField = ExternLayoutField(
 export type ExternType = ExternType(
   foreign: String,
   local: String,
-  linear: Bool,
+  linear: Linearity,
   /// Exported raw host types retain one nominal identity and one C spelling
   /// when explicitly imported by another POSIX module. They remain usable
   /// only in direct extern declarations; ordinary Uno code cannot construct
   /// or inspect an opaque value.
-  exported: Bool,
+  exported: Visibility,
   /// `type "size_t" as Size(value: Int)` exposes an integral C scalar as a
   /// transparent nominal Uno value. Construction and observation remain
   /// explicit in source while the generated adapter transports the raw word.
@@ -355,16 +371,16 @@ export type ExternType = ExternType(
   /// `storage` is true only for addressable, caller-owned C storage. Its
   /// operations state every permitted construction, access, and lifetime end;
   /// an ordinary opaque/scalar host type has an empty operation list.
-  storage: Bool,
+  storage: Pred,
   /// A view is a non-owning foreign pointer value with indexed read only. It
   /// has no construction, mutation, take, or lifetime operation.
-  view: Bool,
+  view: Pred,
   /// Mutation is opt-in at the extern declaration (`mutable view`). It still
   /// conveys no ownership and exposes only explicitly named set operations.
-  mutableView: Bool,
+  mutableView: Pred,
   /// Dynamic array storage spells one C element type followed by `array` and
   /// receives its checked capacity explicitly in the zeroed constructor.
-  dynamic: Bool,
+  dynamic: Pred,
   /// A fixed storage declaration may own the complete named C struct layout.
   /// `None` means the type is supplied by the included host header. `Some`
   /// is always checked non-empty, so declared and absent layouts cannot blur.
@@ -383,7 +399,7 @@ export type ExternConstant = ExternConstant(
   /// Variables are read afresh on every use. Constants and variables share
   /// the same generated zero-argument getter ABI, but their source semantics
   /// and formatting remain distinct.
-  variable: Bool,
+  variable: Pred,
   span: Span,
 )
 
@@ -487,18 +503,18 @@ export type Decl =
       params: List<Param>,
       ret: TypeExpr,
       body: List<Expr>,
-      exported: Bool,
-      isAsync: Bool,
+      exported: Visibility,
+      isAsync: Pred,
       span: Span,
     )
   /// `exported` marks public API (export let) — exempt from R-RELEVANT unused checks.
   /// `linear` is the binder sigil on module-level `let =x` (always E0421 in v1).
   | DLet(
       name: String,
-      linear: Bool,
+      linear: Linearity,
       ty: Option<TypeExpr>,
       value: Expr,
-      exported: Bool,
+      exported: Visibility,
       span: Span,
     )
   /// A forbidden type equation is retained explicitly so the checker can
@@ -506,27 +522,27 @@ export type Decl =
   /// `linear` is the declaration sigil on `type =Name = …`.
   | DTypeEquation(
       name: String,
-      linear: Bool,
+      linear: Linearity,
       generics: List<String>,
       rhs: TypeExpr,
-      exported: Bool,
+      exported: Visibility,
       span: Span,
     )
   | DTypeSubset(
       name: String,
-      linear: Bool,
+      linear: Linearity,
       generics: List<String>,
       constructors: List<String>,
       parent: String,
-      exported: Bool,
+      exported: Visibility,
       span: Span,
     )
   | DType(
       name: String,
-      linear: Bool,
+      linear: Linearity,
       generics: List<String>,
       ctors: List<Ctor>,
-      exported: Bool,
+      exported: Visibility,
       span: Span,
     )
   | DExtern(path: String, fns: List<ExternFn>, span: Span)
@@ -537,7 +553,7 @@ export type Decl =
       span: Span,
     )
   | DTest(name: String, body: List<Expr>, span: Span)
-  | DLaw(name: String, params: List<Param>, claim: Expr, exported: Bool, span: Span)
+  | DLaw(name: String, params: List<Param>, claim: Expr, exported: Visibility, span: Span)
   | DProof(target: ProofTarget, params: List<Param>, body: ProofStep, span: Span)
 
 export type Import =
@@ -547,7 +563,7 @@ export type Import =
 
 /// Named import specifier. `linear` is the surface `=` sigil on type imports
 /// only (`import { type =File }`); value/ctor items are never linear-spelled.
-export type ImportItem = ImportItem(name: String, isType: Bool, linear: Bool)
+export type ImportItem = ImportItem(name: String, isType: Pred, linear: Linearity)
 
 export type Module = Module(imports: List<Import>, decls: List<Decl>)
 

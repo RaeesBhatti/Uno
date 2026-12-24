@@ -459,7 +459,7 @@ function run(
             divisor: divisor,
             work: WorkAt(pc: 0, caps: Unsaved, rest: NoWork),
             byte: at,
-            atEnd: atEnd,
+            atEnd: atEnd ? InputEnd : InputMiddle,
             seen: seen,
             ready: carried,
             tracking: tracking,
@@ -469,7 +469,7 @@ function run(
         Some(_) => carried,
       }, reversed: NoReady)
       produce if (atEnd) {
-        produce match step(code: code, divisor: divisor, ready: current, input: -1, byte: at, atEnd: true, seen: Unseen, added: NoReady, tracking: tracking).matched {
+        produce match step(code: code, divisor: divisor, ready: current, input: -1, byte: at, atEnd: InputEnd, seen: Unseen, added: NoReady, tracking: tracking).matched {
           Some(caps) => Some(caps),
           None => matched,
         }
@@ -479,7 +479,7 @@ function run(
             let width = leadWidth(lead: lead)
             let input = if (lead < 128) { produce lead } else { produce scalarAt(encoded: encoded, at: at, lead: lead, width: width) }
             let next = plus(left: at, right: width)
-            let processed = step(code: code, divisor: divisor, ready: current, input: input, byte: next, atEnd: next >= length, seen: Unseen, added: NoReady, tracking: tracking)
+            let processed = step(code: code, divisor: divisor, ready: current, input: input, byte: next, atEnd: next >= length ? InputEnd : InputMiddle, seen: Unseen, added: NoReady, tracking: tracking)
             let found = match processed.matched {
               Some(caps) => Some(caps),
               None => matched,
@@ -512,7 +512,7 @@ function run(
             divisor: divisor,
             work: WorkAt(pc: tailLoop(code: code, accept: accept, loop: loop), caps: loopCaps, rest: NoWork),
             byte: end,
-            atEnd: end >= length,
+            atEnd: end >= length ? InputEnd : InputMiddle,
             seen: Unseen,
             ready: NoReady,
             tracking: tracking,
@@ -810,10 +810,14 @@ function leadWidth(lead: Int): Int {
   }
 }
 
+type InputPosition =
+  | InputEnd
+  | InputMiddle
+
 // Runs threads in priority order over `input` (-1 at end of text), adding
 // their successors at byte `byte`. A thread reaching Accept records its
 // captures and cuts all lower-priority threads.
-function step(code: Bytes, divisor: Int, ready: Ready, input: Int, byte: Int, atEnd: Bool, seen: Seen, added: Ready, tracking: Tracking): Processed {
+function step(code: Bytes, divisor: Int, ready: Ready, input: Int, byte: Int, atEnd: InputPosition, seen: Seen, added: Ready, tracking: Tracking): Processed {
   return match ready {
     ReadyAt(pc, caps, rest) => {
       let at = times(left: pc, right: 7)
@@ -888,7 +892,7 @@ function operand(code: Bytes, at: Int): Int {
 // Follows Jump/Split/Save/assertions depth-first in priority order with an
 // explicit work stack, visiting each pc at most once per position. `ready`
 // is in reverse priority order.
-function addThreads(code: Bytes, divisor: Int, work: Work, byte: Int, atEnd: Bool, seen: Seen, ready: Ready, tracking: Tracking): Added {
+function addThreads(code: Bytes, divisor: Int, work: Work, byte: Int, atEnd: InputPosition, seen: Seen, ready: Ready, tracking: Tracking): Added {
   return match work {
     WorkAt(pc, caps, rest: pending) => match isSeen(seen: seen, pc: pc, divisor: divisor) {
       Consumes => addThreads(code: code, divisor: divisor, work: pending, byte: byte, atEnd: atEnd, seen: seen, ready: ready, tracking: tracking),
@@ -919,7 +923,7 @@ function addThreads(code: Bytes, divisor: Int, work: Work, byte: Int, atEnd: Boo
           }
           produce addThreads(code: code, divisor: divisor, work: WorkAt(pc: operand(code: code, at: plus(left: at, right: 4)), caps: saved, rest: pending), byte: byte, atEnd: atEnd, seen: marked, ready: ready, tracking: tracking)
         } else if (op == opStart || op == opEnd) {
-          let holds = if (op == opStart) { produce byte == 0 } else { produce atEnd }
+          let holds = if (op == opStart) { produce byte == 0 } else { produce atEnd == InputEnd }
           produce addThreads(
             code: code,
             divisor: divisor,
@@ -1882,7 +1886,7 @@ function parseClass(source: Source, start: Int): Result<Parsed, RegexError> {
   } else {
     produce source
   }
-  let parsed = try classItems(source: body, start: start, first: true, reversed: [])
+  let parsed = try classItems(source: body, start: start, first: ClassStart, reversed: [])
   let merged = mergeRanges(sorted: list.sort(over: parsed.ranges, by: compareRanges), reversed: [])
   return Ok(Parsed(
     node: setOf(ranges: if (negated) { produce complement(ranges: merged, from: 0, reversed: []) } else { produce merged }),
@@ -1890,16 +1894,21 @@ function parseClass(source: Source, start: Int): Result<Parsed, RegexError> {
   ))
 }
 
-function classItems(source: Source, start: Int, first: Bool, reversed: List<CodeRange>): Result<ClassPart, RegexError> {
+/// Where a class member is read: a leading `]` is a literal, a later one closes.
+type ClassPosition =
+  | ClassStart
+  | ClassInterior
+
+function classItems(source: Source, start: Int, first: ClassPosition, reversed: List<CodeRange>): Result<ClassPart, RegexError> {
   return match source.rest {
     [] => Err(RegexError(message: "missing ] for character class at index " + int.toString(of: start))),
-    [93, ...tail] if !first => Ok(ClassPart(ranges: reversed, single: None, source: advance(source: source, rest: tail))),
+    [93, ...tail] if first == ClassInterior => Ok(ClassPart(ranges: reversed, single: None, source: advance(source: source, rest: tail))),
     _ => {
       let low = try classAtom(source: source, start: start)
       produce match low.single {
-        None => classItems(source: low.source, start: start, first: false, reversed: prependRanges(ranges: low.ranges, onto: reversed)),
+        None => classItems(source: low.source, start: start, first: ClassInterior, reversed: prependRanges(ranges: low.ranges, onto: reversed)),
         Some(lowValue) => match low.source.rest {
-          [45, 93, ..._] | [45] => classItems(source: low.source, start: start, first: false, reversed: list.prepend(item: CodeRange(low: lowValue, high: lowValue), onto: reversed)),
+          [45, 93, ..._] | [45] => classItems(source: low.source, start: start, first: ClassInterior, reversed: list.prepend(item: CodeRange(low: lowValue, high: lowValue), onto: reversed)),
           [45, ...tail] => {
             let high = try classAtom(source: advance(source: low.source, rest: tail), start: start)
             produce match high.single {
@@ -1907,11 +1916,11 @@ function classItems(source: Source, start: Int, first: Bool, reversed: List<Code
               Some(highValue) => if (highValue < lowValue) {
                 produce Err(RegexError(message: "inverted range " + string.fromCodePoint(of: lowValue) + "-" + string.fromCodePoint(of: highValue) + " in character class at index " + int.toString(of: start)))
               } else {
-                produce classItems(source: high.source, start: start, first: false, reversed: list.prepend(item: CodeRange(low: lowValue, high: highValue), onto: reversed))
+                produce classItems(source: high.source, start: start, first: ClassInterior, reversed: list.prepend(item: CodeRange(low: lowValue, high: highValue), onto: reversed))
               },
             }
           },
-          _ => classItems(source: low.source, start: start, first: false, reversed: list.prepend(item: CodeRange(low: lowValue, high: lowValue), onto: reversed)),
+          _ => classItems(source: low.source, start: start, first: ClassInterior, reversed: list.prepend(item: CodeRange(low: lowValue, high: lowValue), onto: reversed)),
         },
       }
     },

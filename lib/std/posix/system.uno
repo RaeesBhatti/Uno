@@ -48,45 +48,6 @@ extern "<errno.h>" for posix {
   constant "EINTR" as errnoInterrupted: Int
 }
 
-/// Runtime-only source constructor. The flags make absence explicit without
-/// asking C to construct Option or ErrorKind values. It deliberately remains
-/// private: callers use the stable SystemError type, not host error mechanics.
-function source(
-  kindName: String,
-  operation: String,
-  subjectValue: String,
-  hasSubject: Bool,
-  codeValue: Int,
-  hasCode: Bool,
-  message: String,
-): SystemError {
-  return SystemError(
-    kind: sourceKind(name: kindName),
-    operation: operation,
-    subject: if (hasSubject) { produce Some(subjectValue) } else { produce None },
-    code: if (hasCode) { produce Some(codeValue) } else { produce None },
-    message: message,
-  )
-}
-
-/// Runtime-only errno constructor. C snapshots errno and copies strerror's
-/// transient bytes; all classification and Uno value construction lives here.
-function fromErrno(
-  operation: String,
-  subjectValue: String,
-  hasSubject: Bool,
-  code: Int,
-  message: String,
-): SystemError {
-  return SystemError(
-    kind: errnoKind(code: code),
-    operation: operation,
-    subject: if (hasSubject) { produce Some(subjectValue) } else { produce None },
-    code: Some(code),
-    message: message,
-  )
-}
-
 /// Convert an errno captured by a direct POSIX `extern` call into the shared
 /// portable error vocabulary. The caller supplies operation-specific context;
 /// this module remains the single source of truth for errno classification.
@@ -96,50 +57,13 @@ export function fromHostErrno(
   code: Int,
   message: String,
 ): SystemError {
-  return match subject {
-    None => fromErrno(
-      operation: operation,
-      subjectValue: "",
-      hasSubject: false,
-      code: code,
-      message: message,
-    ),
-    Some(value) => fromErrno(
-      operation: operation,
-      subjectValue: value,
-      hasSubject: true,
-      code: code,
-      message: message,
-    ),
-  }
-}
-
-function sourceKind(name: String): ErrorKind {
-  return if (name == "NotFound") {
-    produce NotFound
-  } else if (name == "PermissionDenied") {
-    produce PermissionDenied
-  } else if (name == "AlreadyExists") {
-    produce AlreadyExists
-  } else if (name == "InvalidInput") {
-    produce InvalidInput
-  } else if (name == "InvalidData") {
-    produce InvalidData
-  } else if (name == "TimedOut") {
-    produce TimedOut
-  } else if (name == "BrokenPipe") {
-    produce BrokenPipe
-  } else if (name == "ResourceLimit") {
-    produce ResourceLimit
-  } else if (name == "Unsupported") {
-    produce Unsupported
-  } else if (name == "Interrupted") {
-    produce Interrupted
-  } else if (name == "Other") {
-    produce Other
-  } else {
-    produce panic("posix:system received an unknown explicit error kind: " + name)
-  }
+  return SystemError(
+    kind: errnoKind(code: code),
+    operation: operation,
+    subject: subject,
+    code: Some(code),
+    message: message,
+  )
 }
 
 function errnoKind(code: Int): ErrorKind {

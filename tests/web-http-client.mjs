@@ -89,7 +89,7 @@ try {
     const report = emitted.report(response);
     assert.ok(isOk(report));
     assert.equal(report.value.status, status);
-    assert.equal(report.value.success, status >= 200 && status < 300);
+    assert.ok(isCtor(report.value.outcome, status >= 200 && status < 300 ? "Succeeded" : "Failed"));
     assert.equal(report.value.body, status === 204 ? "" : "transport body");
     assert.ok(isSome(report.value.header));
     assert.equal(report.value.header.value, "first, second");

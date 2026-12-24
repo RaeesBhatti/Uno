@@ -1,7 +1,7 @@
 // Optional browser bindings snapshot through the canonical portable renderer.
 import "uno:html" as html
 import "pkg:web/browser/ui" as ui
-import { type VNode, Prop } from "pkg:web/browser/ui"
+import { type VNode, Prop, type PropertyState, PropertyOn, PropertyOff } from "pkg:web/browser/ui"
 import "pkg:web/browser/reactive" as reactive
 import { type Store } from "pkg:web/browser/reactive"
 import "uno:dict" as dict
@@ -44,8 +44,8 @@ export function invalidVoidBrowser(): VNode {
 }
 
 export function invalidFalseProperty(name: String): String {
-  let state = reactive.store(initial: false)
-  let selected = reactive.select(from: state, project: (value: Bool) => value)
+  let state = reactive.store(initial: PropertyOff)
+  let selected = reactive.select(from: state, project: (value: PropertyState) => value)
   return ui.renderHtml(node: ui.el(
     tag: "input",
     props: [ui.signalBoolProperty(name: name, of: selected)],
@@ -56,10 +56,10 @@ export function invalidFalseProperty(name: String): String {
 export function snapshot(): String {
   let label = reactive.store(initial: "<&label")
   let labelSignal = reactive.select(from: label, project: (value: String) => value)
-  let checked = reactive.store(initial: true)
-  let checkedSignal = reactive.select(from: checked, project: (value: Bool) => value)
-  let disabled = reactive.store(initial: false)
-  let disabledSignal = reactive.select(from: disabled, project: (value: Bool) => value)
+  let checked = reactive.store(initial: PropertyOn)
+  let checkedSignal = reactive.select(from: checked, project: (value: PropertyState) => value)
+  let disabled = reactive.store(initial: PropertyOff)
+  let disabledSignal = reactive.select(from: disabled, project: (value: PropertyState) => value)
   let rows = reactive.store(initial: dict.from(entries: [Entry(key: "a", value: "one&"), Entry(key: "b", value: "two<")]))
   let rowsSignal = reactive.select(from: rows, project: (value: Dict<String, String>) => value)
   let repeated = ui.each(over: rowsSignal, render: (key: String, row: Store<String>) => ui.el(

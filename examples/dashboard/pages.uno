@@ -53,16 +53,20 @@ function overview(data: Overview): String {
       html.el(tag: "div",props: [Prop(name: "class",value: "bar"),Prop(name: "style",value: "height:" + int.toString(of: match item.revenue / 2000 | Ok(value) => value | Err(_) => panic("revenue division invariant")) + "px")],children: []),
       node(tag: "span",children: [text(value: item.month)]),node(tag: "small",children: [text(value: contract.currency(cents: item.revenue))]),
     ]))),
-    node(tag: "h3",children: [text(value: "Latest invoices")]),table(items: data.latest,editable: false),
+    node(tag: "h3",children: [text(value: "Latest invoices")]),table(items: data.latest,actions: ReadOnly),
   ])
 }
-function table(items: List<Invoice>, editable: Bool): Node {
+type RowActions =
+  | Editable
+  | ReadOnly
+
+function table(items: List<Invoice>, actions: RowActions): Node {
   return node(tag: "table",children: [node(tag: "thead",children: [node(tag: "tr",children: list.map(over: ["Customer","Email","Amount","Date","Status",""],transform: (value: String) => node(tag: "th",children: [text(value: value)])))]),
     node(tag: "tbody",children: list.map(over: items,transform: (item: Invoice) => node(tag: "tr",children: [
       node(tag: "td",children: [html.el(tag: "img",props: [Prop(name: "src",value: item.image),Prop(name: "alt",value: ""),Prop(name: "width",value: "32"),Prop(name: "height",value: "32")],children: []),text(value: item.name)]),
       cell(value: item.email),cell(value: contract.currency(cents: item.amount)),cell(value: item.date),
       html.el(tag: "td",props: [Prop(name: "class",value: contract.statusText(value: item.status))],children: [text(value: contract.statusText(value: item.status))]),
-      node(tag: "td",children: editable ? [link(url: "/dashboard/invoices/edit?id=" + form.encodeComponent(s: item.id),label: "Edit"),
+      node(tag: "td",children: actions == Editable ? [link(url: "/dashboard/invoices/edit?id=" + form.encodeComponent(s: item.id),label: "Edit"),
         html.el(tag: "form",props: [Prop(name: "id",value: "delete-" + item.id),Prop(name: "data-action",value: "delete"),Prop(name: "data-payload",value: item.id)],children: [button(label: "Delete")])] : []),
     ]))),
   ])
@@ -76,7 +80,7 @@ function invoices(data: Invoices, query: String, page: Int): String {
   let pages = match (match data.total + 5 | Ok(value) => value | Err(_) => panic("invoice count overflow")) / 6 | Ok(value) => value | Err(_) => panic("pagination division invariant")
   let prev = match page - 1 | Ok(value) => value | Err(_) => panic("pagination underflow")
   let next = match page + 1 | Ok(value) => value | Err(_) => panic("pagination overflow")
-  return shell(title: "Invoices",content: [search(query: query,destination: "/dashboard/invoices"),link(url: "/dashboard/invoices/create",label: "Create invoice +"),table(items: data.items,editable: true),
+  return shell(title: "Invoices",content: [search(query: query,destination: "/dashboard/invoices"),link(url: "/dashboard/invoices/create",label: "Create invoice +"),table(items: data.items,actions: Editable),
     node(tag: "nav",children: [
       (page > 1) ? link(url: "/dashboard/invoices?query=" + form.encodeComponent(s: query) + "&page=" + int.toString(of: prev),label: "← Previous") : text(value: ""),
       text(value: "Page " + int.toString(of: page) + " / " + int.toString(of: pages)),

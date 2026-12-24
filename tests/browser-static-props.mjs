@@ -38,7 +38,8 @@ for (const value of ["false", "true", "checked", ""]) {
     const original = root.firstChild;
     if (mode === "resume") root.setAttribute("data-uno-ssr", "1");
     document.body.append(root);
-    if (mode !== "ssr") fixture.mount(value, mode === "resume");
+    if (mode === "fresh") fixture.mountFresh(value);
+    if (mode === "resume") fixture.mountResumed(value);
     const input = root.querySelector("input");
     reports.push({ value, mode, checked: input.checked,
       attribute: input.getAttribute("checked"), sameNode: input === original });

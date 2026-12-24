@@ -1,11 +1,15 @@
 type FnBox<T> =
   | FnBox(apply: (x: T) => T)
 
-function makeBox<T>(flag: Bool): FnBox<T> {
-  return flag ? FnBox(apply: (x: T) => x) : FnBox(apply: (x: T) => x)
+type Switch =
+  | On
+  | Off
+
+function makeBox<T>(flag: Switch): FnBox<T> {
+  return flag == On ? FnBox(apply: (x: T) => x) : FnBox(apply: (x: T) => x)
 }
 
 export function main(): Int {
-  let box = makeBox(flag: true)
+  let box = makeBox(flag: On)
   return box.apply(x: 1)
 }

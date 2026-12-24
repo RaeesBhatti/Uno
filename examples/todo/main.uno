@@ -4,7 +4,7 @@
 //   cd examples/todo && python3 -m http.server 8766
 
 import "pkg:web/browser/ui"
-import { type VNode, type Prop, Prop, type UiEvent, Click, Input, Submit, KeyDown } from "pkg:web/browser/ui"
+import { type VNode, type Prop, Prop, type UiEvent, Click, Input, Submit, KeyDown, type PropertyState, PropertyOn, PropertyOff } from "pkg:web/browser/ui"
 import "pkg:web/browser/app"
 import "pkg:web/browser/reactive" as reactive
 import { type Store, type Signal } from "pkg:web/browser/reactive"
@@ -23,7 +23,11 @@ import "uno:log"
 
 // ── Model ──────────────────────────────────────────────────────────────
 
-export type Todo = Todo(id: Int, title: String, done: Bool)
+export type Completion =
+  | Done
+  | NotDone
+
+export type Todo = Todo(id: Int, title: String, done: Completion)
 
 export type Model = Model(nextId: Int, items: Dict<Int, Todo>, draft: String)
 
@@ -34,7 +38,7 @@ type State = State(nextId: Int, items: List<Todo>, draft: String)
 let todoSchema: Schema<Todo> = schema.shape({
   id: schema.required(values: schema.int),
   title: schema.required(values: schema.string),
-  done: schema.required(values: schema.bool),
+  done: schema.required(values: schema.flag(whenTrue: Done, whenFalse: NotDone)),
 })
 let stateSchema: Schema<State> = schema.shape({
   nextId: schema.required(values: schema.int),
@@ -105,8 +109,8 @@ export type Msg =
 export let initial: Model = Model(
   nextId: 3,
   items: dict.from(entries: [
-    Entry(key: 1, value: Todo(id: 1, title: "Learn Uno JSX", done: false)),
-    Entry(key: 2, value: Todo(id: 2, title: "Ship a todo demo", done: false)),
+    Entry(key: 1, value: Todo(id: 1, title: "Learn Uno JSX", done: NotDone)),
+    Entry(key: 2, value: Todo(id: 2, title: "Ship a todo demo", done: NotDone)),
   ]),
   draft: "",
 )
@@ -123,7 +127,7 @@ export function update(model: Model, msg: Msg): Model {
         items: dict.insert(
           dict: model.items,
           key: id,
-          value: Todo(id: todo.id, title: todo.title, done: !todo.done),
+          value: Todo(id: todo.id, title: todo.title, done: todo.done == Done ? NotDone : Done),
         ),
         draft: model.draft,
       ),
@@ -132,7 +136,7 @@ export function update(model: Model, msg: Msg): Model {
       nextId: model.nextId,
       items: dict.filter(
         over: model.items,
-        where: (todo: Todo) => todo.done ? Drop : Keep,
+        where: (todo: Todo) => todo.done == Done ? Drop : Keep,
       ),
       draft: model.draft,
     ),
@@ -150,7 +154,7 @@ function addTodo(model: Model, title: String): Model {
     Ok(v) => v,
     Err(_) => panic("todo: nextId overflow"),
   }
-  let item = Todo(id, title: title, done: false)
+  let item = Todo(id, title: title, done: NotDone)
 
   return Model(
     nextId: n,
@@ -182,6 +186,7 @@ export function decodeEvent(event: UiEvent): Option<Msg> {
 
 function todoRow(id: Int, todo: Store<Todo>): VNode {
   let done = reactive.select(from: todo, project: (item: Todo) => item.done)
+  let checked = reactive.select(from: todo, project: (item: Todo) => item.done == Done ? PropertyOn : PropertyOff)
   let title = reactive.select(from: todo, project: (item: Todo) => item.title)
   let idStr = int.toString(of: id)
 
@@ -191,7 +196,7 @@ function todoRow(id: Int, todo: Store<Todo>): VNode {
       ui.signalAttr(
         name: "class",
         of: done,
-        render: (isDone: Bool) => isDone ? "todo done" : "todo",
+        render: (value: Completion) => value == Done ? "todo done" : "todo",
       ),
       Prop(name: "data-id", value: idStr),
     ],
@@ -203,7 +208,7 @@ function todoRow(id: Int, todo: Store<Todo>): VNode {
           Prop(name: "type", value: "checkbox"),
           Prop(name: "data-action", value: "toggle"),
           Prop(name: "data-payload", value: idStr),
-          ui.signalBoolProperty(name: "checked", of: done),
+          ui.signalBoolProperty(name: "checked", of: checked),
         ],
         children: [],
       ),
@@ -218,14 +223,14 @@ function todoRow(id: Int, todo: Store<Todo>): VNode {
 
 function todoList(
   items: Signal<Dict<Int, Todo>>,
-  hasItems: Signal<Bool>,
+  hideEmpty: Signal<PropertyState>,
 ): VNode {
   return <>
     ${ui.el(
       tag: "p",
       props: [
         Prop(name: "class", value: "empty"),
-        ui.signalBoolProperty(name: "hidden", of: hasItems),
+        ui.signalBoolProperty(name: "hidden", of: hideEmpty),
       ],
       children: [ui.text(of: "Nothing here — add a todo.")],
     )}
@@ -244,9 +249,9 @@ export function view(model: Store<Model>): VNode {
     from: model,
     project: (state: Model) => int.toString(of: countOpen(items: state.items)) + " open",
   )
-  let hasItems = reactive.select(
+  let hideEmpty = reactive.select(
     from: model,
-    project: (state: Model) => match dict.length(of: state.items) | Ok(0) => false | Ok(_) => true | Err(_) => panic("todo: item count overflow"),
+    project: (state: Model) => match dict.length(of: state.items) | Ok(0) => PropertyOff | Ok(_) => PropertyOn | Err(_) => panic("todo: item count overflow"),
   )
   let draftInput = ui.el(
     tag: "input",
@@ -272,7 +277,7 @@ export function view(model: Store<Model>): VNode {
           Add
         </button>
       </form>
-      ${todoList(items: items, hasItems: hasItems)}
+      ${todoList(items: items, hideEmpty: hideEmpty)}
       <p class="toolbar">
         <button type="button" class="btn ghost" data-action="clear">
           Clear done
@@ -294,7 +299,7 @@ function countOpenEntries(entries: List<Entry<Int, Todo>>): Int {
     [] => 0,
     [entry, ...rest] => {
       let n = countOpenEntries(entries: rest)
-      if (entry.value.done) {
+      if (entry.value.done == Done) {
         produce n
       }
 

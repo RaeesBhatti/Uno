@@ -74,11 +74,15 @@ type SmallMantissaResult =
   )
   | NeedBigMantissa
 
+type DecimalPoint =
+  | PointSeen
+  | PointNotSeen
+
 type MantissaParse = MantissaParse(
   digitsReversed: List<Int>,
   digitCount: Int,
   fracDigits: Int,
-  sawDot: Bool,
+  sawDot: DecimalPoint,
   nextIndex: Int,
 )
 
@@ -122,14 +126,14 @@ export function fromString(of: String): Result<Decimal, DecimalError> {
     sigDigits: 0,
     digitCount: 0,
     fracDigits: 0,
-    sawDot: false,
+    sawDot: PointNotSeen,
   )
   return match fast {
     NeedBigMantissa => fromStringBig(
       encoded: encoded,
       start: start,
       length: length,
-      negative: negative,
+      negative: negative ? NegativeValue : NonNegativeValue,
     ),
     SmallMantissa(acc, sigDigits, digitCount, fracDigits, nextIndex) => {
       if (digitCount == 0) {
@@ -172,29 +176,24 @@ export function fromString(of: String): Result<Decimal, DecimalError> {
 export function toString(of: Decimal): String {
   return match of {
     SmallDecimal(coeff, decScale) => {
-      let negFlag = coeff < 0
-      let absCoeff = negFlag
+      let negative = coeff < 0
+      let absCoeff = negative
         ? (match 0 - coeff {
           Ok(v) => v,
           Err(_) => panic("decimal toString abs invariant"),
         })
         : coeff
       produce formatDecimalParts(
-        negFlag: negFlag,
-        isZeroCoeff: coeff == 0,
+        polarity: negative ? NegativeValue : NonNegativeValue,
+        magnitude: coeff == 0 ? ZeroValue : NonZeroValue,
         digits: int.toString(of: absCoeff),
         decScale: decScale,
       )
     },
     BigDecimal(coeff, decScale) => {
-      let negFlag = bigint.lt(left: coeff, right: bigint.zero)
-      let isZeroCoeff = match bigint.isZero(of: coeff) {
-        ZeroValue => true,
-        NonZeroValue => false,
-      }
       produce formatDecimalParts(
-        negFlag: negFlag,
-        isZeroCoeff: isZeroCoeff,
+        polarity: bigint.isNegative(of: coeff),
+        magnitude: bigint.isZero(of: coeff),
         digits: bigint.toString(of: bigint.abs(of: coeff)),
         decScale: decScale,
       )
@@ -499,7 +498,7 @@ export function round(
         Err(_) => Err(ScaleOutOfRange),
         Ok(drop) => if (drop > 15) {
           produce Ok(SmallDecimal(
-            coeff: roundTinyNonZeroSmall(isNeg: coeff < 0, mode: mode),
+            coeff: roundTinyNonZeroSmall(isNeg: coeff < 0 ? NegativeValue : NonNegativeValue, mode: mode),
             decScale: scale,
           ))
         } else {
@@ -888,7 +887,7 @@ function roundSmallNonZeroDown(
     Err(_) => Err(ScaleOutOfRange),
     Ok(drop) => if (drop > 15) {
       produce Ok(SmallDecimal(
-        coeff: roundTinyNonZeroSmall(isNeg: coeff < 0, mode: mode),
+        coeff: roundTinyNonZeroSmall(isNeg: coeff < 0 ? NegativeValue : NonNegativeValue, mode: mode),
         decScale: targetScale,
       ))
     } else {
@@ -942,7 +941,7 @@ function divRoundedSmallNonZero(
   if (upperOrder < 0) {
     let resultNeg = (lc < 0) != (rc < 0)
     return Ok(SmallDecimal(
-      coeff: roundTinyNonZeroSmall(isNeg: resultNeg, mode: mode),
+      coeff: roundTinyNonZeroSmall(isNeg: resultNeg ? NegativeValue : NonNegativeValue, mode: mode),
       decScale: scale,
     ))
   }
@@ -1036,10 +1035,10 @@ function divRoundedSmallNonZero(
   )
 }
 
-function roundTinyNonZeroSmall(isNeg: Bool, mode: RoundingMode): Int {
+function roundTinyNonZeroSmall(isNeg: Polarity, mode: RoundingMode): Int {
   return match mode {
-    Floor => isNeg ? smallMinusOne : 0,
-    Ceiling => isNeg ? 0 : 1,
+    Floor => isNeg == NegativeValue ? smallMinusOne : 0,
+    Ceiling => isNeg == NegativeValue ? 0 : 1,
     _ => 0,
   }
 }
@@ -1449,7 +1448,7 @@ function divRoundedBigNonZero(
     let resultNeg = bigint.lt(left: leftCoeff, right: bigint.zero)
       != bigint.lt(left: rightCoeff, right: bigint.zero)
     return Ok(SmallDecimal(
-      coeff: roundTinyNonZeroSmall(isNeg: resultNeg, mode: mode),
+      coeff: roundTinyNonZeroSmall(isNeg: resultNeg ? NegativeValue : NonNegativeValue, mode: mode),
       decScale: scale,
     ))
   }
@@ -1487,7 +1486,7 @@ function roundBigNonZeroDown(
   if (drop > digits) {
     let isNeg = bigint.lt(left: coeff, right: bigint.zero)
     return Ok(SmallDecimal(
-      coeff: roundTinyNonZeroSmall(isNeg: isNeg, mode: mode),
+      coeff: roundTinyNonZeroSmall(isNeg: isNeg ? NegativeValue : NonNegativeValue, mode: mode),
       decScale: targetScale,
     ))
   }
@@ -1583,15 +1582,15 @@ function pow10(n: Int): BigInt {
 // --- Parsing & formatting helpers ---
 
 function formatDecimalParts(
-  negFlag: Bool,
-  isZeroCoeff: Bool,
+  polarity: Polarity,
+  magnitude: Magnitude,
   digits: String,
   decScale: Int,
 ): String {
   let body = if (decScale == 0) {
     produce digits
   } else if (decScale < 0) {
-    produce if (isZeroCoeff) {
+    produce if (magnitude == ZeroValue) {
       produce "0"
     } else {
       let zeros = match 0 - decScale {
@@ -1619,7 +1618,7 @@ function formatDecimalParts(
           left: "0.",
           right: string.concat(left: repeatZero(count: pad), right: digits),
         )
-      } else if (isZeroCoeff) {
+      } else if (magnitude == ZeroValue) {
         produce "0"
       } else {
         produce string.concat(
@@ -1643,7 +1642,7 @@ function formatDecimalParts(
       )
     }
   }
-  return negFlag ? string.concat(left: "-", right: body) : body
+  return polarity == NegativeValue ? string.concat(left: "-", right: body) : body
 }
 
 function parseMantissaSmall(
@@ -1654,7 +1653,7 @@ function parseMantissaSmall(
   sigDigits: Int,
   digitCount: Int,
   fracDigits: Int,
-  sawDot: Bool,
+  sawDot: DecimalPoint,
 ): Result<SmallMantissaResult, DecimalError> {
   if (at == end) {
     return Ok(SmallMantissa(
@@ -1679,7 +1678,7 @@ function parseMantissaSmall(
       Ok(v) => v,
       Err(_) => panic("decimal parse count invariant"),
     }
-    let nextFrac = sawDot
+    let nextFrac = sawDot == PointSeen
       ? (match fracDigits + 1 {
         Ok(v) => v,
         Err(_) => panic("decimal parse frac invariant"),
@@ -1724,7 +1723,7 @@ function parseMantissaSmall(
     )
   }
   if (code == 46) {
-    if (sawDot) {
+    if (sawDot == PointSeen) {
       return Err(InvalidDecimal)
     }
     let nextAt = match at + 1 {
@@ -1739,7 +1738,7 @@ function parseMantissaSmall(
       sigDigits: sigDigits,
       digitCount: digitCount,
       fracDigits: fracDigits,
-      sawDot: true,
+      sawDot: PointSeen,
     )
   }
   if (code == 101 || code == 69) {
@@ -1758,7 +1757,7 @@ function fromStringBig(
   encoded: Bytes,
   start: Int,
   length: Int,
-  negative: Bool,
+  negative: Polarity,
 ): Result<Decimal, DecimalError> {
   let mantissa = try parseMantissa(
     encoded: encoded,
@@ -1767,7 +1766,7 @@ function fromStringBig(
     digitsReversed: [],
     digitCount: 0,
     fracDigits: 0,
-    sawDot: false,
+    sawDot: PointNotSeen,
   )
   if (mantissa.digitCount == 0) {
     return Err(InvalidDecimal)
@@ -1799,7 +1798,7 @@ function fromStringBig(
       produce Ok(SmallDecimal(coeff: 0, decScale: zeroScale))
     },
     NonZeroValue => {
-      let signedCoeff = negative ? bigint.neg(of: mag) : mag
+      let signedCoeff = negative == NegativeValue ? bigint.neg(of: mag) : mag
       produce Ok(fromBigParts(coeff: signedCoeff, decScale: rawScale))
     },
   }
@@ -1812,7 +1811,7 @@ function parseMantissa(
   digitsReversed: List<Int>,
   digitCount: Int,
   fracDigits: Int,
-  sawDot: Bool,
+  sawDot: DecimalPoint,
 ): Result<MantissaParse, DecimalError> {
   if (at == end) {
     return Ok(MantissaParse(
@@ -1825,7 +1824,7 @@ function parseMantissa(
   }
   let code = readByteUnchecked(encoded: encoded, at: at)
   if (code >= 48 && code <= 57) {
-    let nextFrac = sawDot
+    let nextFrac = sawDot == PointSeen
       ? exactAdd(left: fracDigits, right: 1)
       : fracDigits
     return parseMantissa(
@@ -1839,7 +1838,7 @@ function parseMantissa(
     )
   }
   if (code == 46) {
-    if (sawDot) {
+    if (sawDot == PointSeen) {
       return Err(InvalidDecimal)
     }
     return parseMantissa(
@@ -1849,7 +1848,7 @@ function parseMantissa(
       digitsReversed: digitsReversed,
       digitCount: digitCount,
       fracDigits: fracDigits,
-      sawDot: true,
+      sawDot: PointSeen,
     )
   }
   if (code == 101 || code == 69) {
