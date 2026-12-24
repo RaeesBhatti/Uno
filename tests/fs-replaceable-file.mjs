@@ -27,10 +27,9 @@ import { type SystemError } from "posix:system"
 import "uno:bytes" as bytes
 
 export function main(): Int {
-  let argv = env.args(unused: 0)
-  return match argv {
-    [_, directory, name] => at(directory: directory, name: name, run: replace),
-    [_, directory, name, "create"] => at(directory: directory, name: name, run: create),
+  return match env.args(unused: 0) {
+    Ok([_, directory, name]) => at(directory: directory, name: name, run: replace),
+    Ok([_, directory, name, "create"]) => at(directory: directory, name: name, run: create),
     _ => 64,
   }
 }

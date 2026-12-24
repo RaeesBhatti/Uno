@@ -69,7 +69,7 @@ function requireClosed(step: CloseStep): void {
 }
 
 export function main(): Int {
-  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => fail(message: "fixture requires TMPDIR") }
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Ok(Some(value)) => value, _ => fail(message: "fixture requires TMPDIR") }
   let shell = match process.searchPath(name: "sh") {
     Err(error) => fail(message: error.message),
     Ok(found) => found,

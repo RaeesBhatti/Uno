@@ -2130,7 +2130,7 @@ export function main(): Int {
   let certificatePath = executable + ".certificate.pem"
   let keyPath = executable + ".key.pem"
   return match env.args(unused: 0) {
-    [_, "secure"] => match tls.serverConfig(
+    Ok([_, "secure"]) => match tls.serverConfig(
       certificateChainPath: certificatePath,
       privateKeyPath: keyPath,
     ) {

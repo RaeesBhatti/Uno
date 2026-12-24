@@ -322,7 +322,7 @@ function loadDecompressSymbols(library: Library): Result<DecompressSymbols, Zstd
 
 function allocateBuffer(capacity: Int, prefix: String): Result<=Buffer, ZstdError> {
   let allocated = exactAdd(left: capacity, right: 1)
-  let =reservation = managedStorage.reserve(bytes: allocated)
+  let =reservation = managedStorage.reserveClamped(bytes: allocated)
   let =storage = allocate(capacity: HostSize(value: allocated))
   return match managedStorage.observe(storage: storage) {
     NullStorage(=missing) => {

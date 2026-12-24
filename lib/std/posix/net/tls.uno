@@ -1545,7 +1545,7 @@ function allocate(capacity: Int): =BufferStep {
     Ok(value) => value,
     Err(_) => capacity,
   }
-  let =reservation = managedStorage.reserve(bytes: allocated)
+  let =reservation = managedStorage.reserveClamped(bytes: allocated)
   let =storage = hostAllocate(capacity: HostSize(value: allocated))
   return match managedStorage.observe(storage: storage) {
     NullStorage(=missing) => {

@@ -292,7 +292,7 @@ function loadInflateStreamSymbols(library: Library): Result<InflateStreamSymbols
 
 function allocateBufferWithPrefix(capacity: Int, prefix: String): Result<=Buffer, KernelError> {
   let allocated = exactAdd(left: capacity, right: 1)
-  let =reservation = managedStorage.reserve(bytes: allocated)
+  let =reservation = managedStorage.reserveClamped(bytes: allocated)
   let =storage = allocate(capacity: HostSize(value: allocated))
   return match managedStorage.observe(storage: storage) {
     NullStorage(=missing) => {

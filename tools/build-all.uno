@@ -116,7 +116,7 @@ function parseOptions(args: List<String>, options: BuildOptions): ParsedOptions 
 
 function envFlag(name: String): Pred {
   return match env.get(name: name) {
-    Some("1") => Yes,
+    Ok(Some("1")) => Yes,
     _ => No,
   }
 }

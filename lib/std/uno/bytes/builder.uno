@@ -368,7 +368,7 @@ function allocateBuilder(maximumBytes: Int): =ByteBuilder {
   } else {
     produce firstAllocationBytes
   }
-  let ReservedStorage(=storage, =reservation) = managedStorage.allocate(bytes: capacity)
+  let ReservedStorage(=storage, =reservation) = managedStorage.allocateClamped(bytes: capacity)
   return ByteBuilder(
     storage: storage,
     reservation: reservation,
@@ -603,7 +603,7 @@ function grow(
   )
   // Until the old storage is freed both allocations are deliberately charged,
   // matching peak live memory.
-  let ReservedStorage(=nextStorage, =nextReservation) = managedStorage.allocate(bytes: nextCapacity)
+  let ReservedStorage(=nextStorage, =nextReservation) = managedStorage.allocateClamped(bytes: nextCapacity)
   if (length > 0) {
     hostCopyStorage(
       destination: *nextStorage,

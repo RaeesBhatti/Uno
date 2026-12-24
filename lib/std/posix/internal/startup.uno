@@ -147,8 +147,9 @@ type =RunningProgram = RunningProgram(
 
 function configuredStackSize(): HostSize {
   return match env.get(name: "UNO_STACK_SIZE") {
-    None => defaultStackSize(),
-    Some(configured) => if (configured == "") {
+    Ok(None) => defaultStackSize(),
+    Err(_) => invalidStackSize(configured: "<not UTF-8>"),
+    Ok(Some(configured)) => if (configured == "") {
       produce defaultStackSize()
     } else {
       produce match int.fromString(of: configured) {

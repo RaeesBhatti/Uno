@@ -13,7 +13,7 @@ type TestFailure = TestFailure(message: String)
 
 function checks(): Result<Int, TestFailure> {
   let fixture = match env.args(unused: 0) {
-    [_, fixture] => fixture,
+    Ok([_, fixture]) => fixture,
     _ => try Err(TestFailure(message: "usage: string_lowercase_native <oracle-fixture>")),
   }
   let file = match path.fromString(value: fixture) { Ok(value) => value, Err(error) => try Err(TestFailure(message: error.message)) }

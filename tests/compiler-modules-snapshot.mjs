@@ -71,9 +71,8 @@ import "uno:list" as list
 import "uno:string" as string
 
 export function main(): Int {
-  let arguments = env.args(unused: 0)
-  return match arguments {
-    [_, mode, entry] => snapshot(mode: mode, entry: entry),
+  return match env.args(unused: 0) {
+    Ok([_, mode, entry]) => snapshot(mode: mode, entry: entry),
     _ => failed(message: "usage: snapshots <mode> <entry>"),
   }
 }

@@ -1028,7 +1028,7 @@ function caseChunks(
     let expanded = match span * 3 { Ok(value) => value, Err(_) => span }
     produce plus(left: expanded, right: 10)
   }
-  let ReservedStorage(=storage, =reservation) = managedStorage.allocate(bytes: capacity)
+  let ReservedStorage(=storage, =reservation) = managedStorage.allocateClamped(bytes: capacity)
   let =builder = CaseBuffer(storage: storage, reservation: reservation, at: 0, capacity: capacity)
   let chunk = if (encoding == AsciiOnly) {
     produce CaseChunk(

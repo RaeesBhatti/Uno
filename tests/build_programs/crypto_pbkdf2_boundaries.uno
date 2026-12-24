@@ -49,9 +49,9 @@ async function repeat(remaining: Int, expected: Expectation): AsyncResult<Int, C
 
 export async function main(): AsyncResult<Int, CryptoError> {
   return match env.get(name: "UNO_PBKDF2_TEST_MODE") {
-    Some("failure") => await repeat(remaining: 1024, expected: ExpectFailure),
-    Some("repeat") => await repeat(remaining: 1024, expected: ExpectKey),
-    None => {
+    Ok(Some("failure")) => await repeat(remaining: 1024, expected: ExpectFailure),
+    Ok(Some("repeat")) => await repeat(remaining: 1024, expected: ExpectKey),
+    Ok(None) => {
       let checked = try await limits(remaining: [
         Limit(iterations: 0, keyLength: 32, message: "iterations must be between 1 and 1000000"),
         Limit(iterations: -1, keyLength: 32, message: "iterations must be between 1 and 1000000"),
@@ -70,6 +70,6 @@ export async function main(): AsyncResult<Int, CryptoError> {
         produce Ok(passwordRejected && saltRejected ? 0 : 3)
       }
     },
-    Some(_) => Ok(4),
+    Ok(Some(_)) | Err(_) => Ok(4),
   }
 }

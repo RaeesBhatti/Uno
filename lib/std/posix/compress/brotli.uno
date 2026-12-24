@@ -375,7 +375,7 @@ function loadDecoderSymbols(library: Library): Result<DecoderSymbols, BrotliErro
 
 function allocateBuffer(capacity: Int, prefix: String): Result<=Buffer, BrotliError> {
   let allocated = exactAdd(left: capacity, right: 1)
-  let =reservation = managedStorage.reserve(bytes: allocated)
+  let =reservation = managedStorage.reserveClamped(bytes: allocated)
   let =storage = allocate(capacity: HostSize(value: allocated))
   return match managedStorage.observe(storage: storage) {
     NullStorage(=missing) => {

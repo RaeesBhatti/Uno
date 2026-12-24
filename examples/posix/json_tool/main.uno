@@ -11,13 +11,17 @@ import "posix:path"
 import { type Path } from "posix:path"
 
 export function main(): Result<Int, ArithError> {
-  let argv = env.args(unused: 0)
-  let outPath = match list.tail(of: argv) {
-    None => "/tmp/uno-json-tool-out.json",
-    Some(rest) => match list.head(of: rest) {
-      None => "/tmp/uno-json-tool-out.json",
-      Some(given) => given,
+  let outPath = match env.args(unused: 0) {
+    Ok([_, given, ..._]) => given,
+    Ok(_) => "/tmp/uno-json-tool-out.json",
+    Err(error) => {
+      io.eprint(message: error.message)
+      produce ""
     },
+  }
+  if (outPath == "") {
+    io.eprint(message: "usage: json_tool [output]")
+    return Ok(2)
   }
   let document = JsonArray([1, 2, 3, 4, 5] |> list.map(transform: (n) => JsonInt(n)))
   let text = match json.stringify(value: document) {

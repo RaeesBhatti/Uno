@@ -38,7 +38,7 @@ function exactIncrement(value: Int): Int {
 
 function filled(capacity: Int, byte: Int): Result<Bytes, TestFailure> {
   let allocatedBytes = exactIncrement(value: capacity)
-  let =reservation = managedStorage.reserve(bytes: allocatedBytes)
+  let =reservation = managedStorage.reserveClamped(bytes: allocatedBytes)
   let =allocation = allocateStorage(capacity: HostSize(value: allocatedBytes))
   return Ok(match managedStorage.observe(storage: allocation) {
     NullStorage(=missing) => {

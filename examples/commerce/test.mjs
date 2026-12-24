@@ -82,7 +82,8 @@ function start(env) {
     };
     child.stdout.on("data", onData);
     child.stderr.on("data", onData);
-    child.on("exit", (code) => {
+    // "close" follows "exit" once both pipes are drained, so `output` is complete.
+    child.on("close", (code) => {
       clearTimeout(timer);
       resolveStart({ child, port: null, output, exit: code });
     });

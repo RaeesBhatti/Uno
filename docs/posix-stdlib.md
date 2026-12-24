@@ -114,15 +114,20 @@ fast path; web delegates to the JavaScript engine (which must support Unicode
 `tests/string-lowercase.mjs` against Node Unicode 17.0 for every scalar,
 property boundaries, sigma contexts, and long inputs.
 
-No library function stops the program because of its arguments (spec §7.4).
+No library function stops the program because of its arguments (spec §7.4), with
+one exception: `bytes.adoptStorage`, the low-level step that turns host storage
+into `Bytes`, requires the reservation and terminator it documents.
 `dict.from` returns `Err(DuplicateKey)` for a repeated key. `bytes.fromIntList`,
 `string.fromCodePoint`/`fromCodePoints`, `string.padStart`/`padEnd`, the
 `uno:time/date` constructors and `uno:html.render` return `Result` too. Text
 builders clamp their size limits and slice offsets, take bytes as `U8`, and report
 invalid UTF-8 from `finish`. `io.print`, `io.eprint` and `uno:log` return `void`:
 `print` and `log.info` report a failed write on standard error, and the program
-continues. Use `io.write` to handle the failure. `env.args` and `env.get` replace
-bytes that are not UTF-8 with U+FFFD.
+continues. Use `io.write` to handle the failure. `env.args` and `env.get` return
+an `Err` when an argument or value is not UTF-8, because replacement text could
+name a different file. `ffi/storage.reserve` and `allocate` return
+`Err(NegativeSize)`; `reserveClamped` and `allocateClamped` count a negative size
+as 0.
 
 ## Parallel batches
 

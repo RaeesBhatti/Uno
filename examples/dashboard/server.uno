@@ -55,8 +55,9 @@ function requireDb<T>(result: Result<T, DatabaseError>): Result<void, Error> {
 }
 function required(name: String): Result<String, Error> {
   return match env.get(name: name) {
-    None => failure(operation: "configuration",message: "required environment variable " + name + " is absent"),
-    Some(value) => if (string.length(of: value) == 0) { produce failure(operation: "configuration",message: name + " must not be empty") } else { produce Ok(value) },
+    Err(error) => failure(operation: "configuration",message: error.message),
+    Ok(None) => failure(operation: "configuration",message: "required environment variable " + name + " is absent"),
+    Ok(Some(value)) => if (string.length(of: value) == 0) { produce failure(operation: "configuration",message: name + " must not be empty") } else { produce Ok(value) },
   }
 }
 function integer(name: String): Result<Int, Error> {

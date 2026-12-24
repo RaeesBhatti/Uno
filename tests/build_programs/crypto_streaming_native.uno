@@ -607,14 +607,14 @@ function checks(): Result<Int, TestFailure> {
   ])
   let mebibyte = doubled(of: bytes.fromUtf8(of: "0123456789abcdef"), times: 16)
   let large = match env.get(name: "CRYPTO_STREAMING_SKIP_LARGE") {
-    Some(_) => 0,
-    None => try largeStreams(mebibyte: mebibyte),
+    Ok(Some(_)) | Err(_) => 0,
+    Ok(None) => try largeStreams(mebibyte: mebibyte),
   }
   let key = try unwrapKey(result: crypto.aes256GcmKey(value: pattern(count: 32, multiplier: 11, offset: 1)))
   let nonce = try unwrapNonce(result: crypto.gcmNonce(value: pattern(count: 12, multiplier: 5, offset: 9)))
   let gcm = match env.get(name: "CRYPTO_STREAMING_SKIP_GCM") {
-    Some(_) => 0,
-    None => add(
+    Ok(Some(_)) | Err(_) => 0,
+    Ok(None) => add(
       left: try gcmCases(key: key, nonce: nonce, cases: [
         GcmCase(name: "empty", plaintext: bytes.empty, associatedData: bytes.empty),
         GcmCase(name: "aadOnly", plaintext: bytes.empty, associatedData: bytes.fromUtf8(of: "header")),

@@ -15,7 +15,7 @@ import "uno:log"
 type TestFailure = TestFailure(message: String)
 
 function directory(): Result<Path, TestFailure> {
-  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => try Err(TestFailure(message: "fixture requires TMPDIR")) }
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Ok(Some(value)) => value, _ => try Err(TestFailure(message: "fixture requires TMPDIR")) }
   return Ok(match path.fromString(value: tempRoot) {
     Err(error) => try Err(TestFailure(message: error.message)),
     Ok(value) => value,

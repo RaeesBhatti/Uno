@@ -4,7 +4,7 @@
 // construction.
 
 import "uno:bytes" as bytes
-import { type Bytes } from "uno:bytes"
+import "uno:int" as int
 import "uno:list" as list
 import "uno:ffi/storage" as managedStorage
 import { type =Storage, ReservedStorage } from "uno:ffi/storage"
@@ -13,6 +13,7 @@ import {
   type CStringStorage,
   type HostSize,
 } from "posix:ffi/memory"
+import { type SystemError, SystemError, InvalidInput } from "posix:system"
 
 extern "rt:compiler/env" {
   function argumentCount as hostArgumentCount(): Int
@@ -40,9 +41,9 @@ extern "<string.h>" for posix {
 }
 
 /// Command-line arguments (`argv`), including the program name at index 0.
-/// Pass `0` for `unused`; its value is ignored. Bytes that are not UTF-8 become
-/// U+FFFD.
-export function args(unused: Int): List<String> {
+/// Pass `0` for `unused`; its value is ignored. An argument that is not UTF-8 is
+/// an `Err`: any replacement text could name a different file.
+export function args(unused: Int): Result<List<String>, SystemError> {
   let count = unused == 0 ? hostArgumentCount() : hostArgumentCount()
   return copyArguments(
     index: match count - 1 { Ok(value) => value, Err(_) => -1 },
@@ -50,35 +51,46 @@ export function args(unused: Int): List<String> {
   )
 }
 
-/// Look up an environment variable by name. Bytes of its value that are not UTF-8
-/// become U+FFFD.
-export function get(name: String): Option<String> {
+/// Look up an environment variable by name: `Ok(None)` when it is not set, and an
+/// `Err` when its value is not UTF-8.
+export function get(name: String): Result<Option<String>, SystemError> {
   // The host would look up the text before the NUL instead.
   if (string.contains(of: name, substring: "\u{0}")) {
-    return None
+    return Ok(None)
   }
   let storage = hostGet(name: *name)
-  return if (storage == nullHostString) {
-    produce None
-  } else {
-    produce Some(copyHostString(storage: storage))
+  if (storage == nullHostString) {
+    return Ok(None)
+  }
+  return match copyHostString(storage: storage) {
+    Some(value) => Ok(Some(value)),
+    None => notUtf8(operation: "env.get", subject: name, message: "environment variable " + name + " is not valid UTF-8"),
   }
 }
 
-function copyArguments(index: Int, result: List<String>): List<String> {
+function copyArguments(index: Int, result: List<String>): Result<List<String>, SystemError> {
   if (index < 0) {
-    return result
+    return Ok(result)
   }
+  let next = match index - 1 { Ok(value) => value, Err(_) => -1 }
   let storage = hostArgumentAt(index: index)
-  return copyArguments(
-    index: match index - 1 { Ok(value) => value, Err(_) => -1 },
-    result: storage == nullHostString ? result : list.prepend(item: copyHostString(storage: storage), onto: result),
-  )
+  if (storage == nullHostString) {
+    return copyArguments(index: next, result: result)
+  }
+  return match copyHostString(storage: storage) {
+    Some(argument) => copyArguments(index: next, result: list.prepend(item: argument, onto: result)),
+    None => notUtf8(operation: "env.args", subject: int.toString(of: index), message: "argument " + int.toString(of: index) + " is not valid UTF-8"),
+  }
 }
 
-function copyHostString(storage: CStringStorage): String {
+function notUtf8<T>(operation: String, subject: String, message: String): Result<T, SystemError> {
+  return Err(SystemError(kind: InvalidInput, operation: operation, subject: Some(subject), code: None, message: message))
+}
+
+/// A copy of the host's text, or None when its bytes are not UTF-8.
+function copyHostString(storage: CStringStorage): Option<String> {
   let length = hostLength(storage: *storage).value
-  let ReservedStorage(=buffer, =reservation) = managedStorage.allocate(bytes: next(at: length))
+  let ReservedStorage(=buffer, =reservation) = managedStorage.allocateClamped(bytes: match length + 1 { Ok(value) => value, Err(_) => length })
   hostCopy(
     destination: *buffer,
     source: *storage,
@@ -89,32 +101,9 @@ function copyHostString(storage: CStringStorage): String {
     value: CInt(value: 0),
     length: HostSize(value: 1),
   )
-  let copied = bytes.adoptStorage(
+  return bytes.toUtf8(of: bytes.adoptStorage(
     storage: buffer,
     initializedBytes: length,
     reservation: reservation,
-  )
-  return match bytes.toUtf8(of: copied) {
-    Some(value) => value,
-    None => replaceInvalid(contents: copied, at: 0, reversed: []),
-  }
-}
-
-/// Decode host bytes that are not all UTF-8, one sequence at a time.
-function replaceInvalid(contents: Bytes, at: Int, reversed: List<String>): String {
-  return match bytes.readU8(of: contents, at: at) {
-    Err(_) => string.join(items: list.reverse(of: reversed), separator: ""),
-    Ok(lead) => {
-      let width = lead < 128 ? 1 : (lead < 224 ? 2 : (lead < 240 ? 3 : 4))
-      let end = match at + width { Ok(value) => value, Err(_) => at }
-      produce match bytes.toUtf8(of: bytes.slice(of: contents, from: at, to: end)) {
-        Some(text) => replaceInvalid(contents: contents, at: end, reversed: list.prepend(item: text, onto: reversed)),
-        None => replaceInvalid(contents: contents, at: next(at: at), reversed: list.prepend(item: "\u{FFFD}", onto: reversed)),
-      }
-    },
-  }
-}
-
-function next(at: Int): Int {
-  return match at + 1 { Ok(value) => value, Err(_) => at }
+  ))
 }

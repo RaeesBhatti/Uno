@@ -15,8 +15,9 @@ type TestFailure =
 function required(name: String): Result<String, TestFailure> {
   return Ok(
     match env.get(name) {
-      Some(value) => value,
-      None => try Err(TestFailure(message: "missing test environment " + name)),
+      Ok(Some(value)) => value,
+      Ok(None) => try Err(TestFailure(message: "missing test environment " + name)),
+      Err(error) => try Err(TestFailure(message: error.message)),
     },
   )
 }

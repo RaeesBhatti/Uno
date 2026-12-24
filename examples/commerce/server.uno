@@ -165,8 +165,9 @@ function readSettings(prefix: String): Result<Settings, Error> {
 
 function required(name: String): Result<String, Error> {
   return match env.get(name: name) {
-    None => failure(operation: "commerce.config", context: name, message: "required environment variable is missing"),
-    Some(value) => value == "" ? failure(operation: "commerce.config", context: name, message: "required environment variable is empty") : Ok(value),
+    Err(error) => failure(operation: "commerce.config", context: name, message: error.message),
+    Ok(None) => failure(operation: "commerce.config", context: name, message: "required environment variable is missing"),
+    Ok(Some(value)) => value == "" ? failure(operation: "commerce.config", context: name, message: "required environment variable is empty") : Ok(value),
   }
 }
 

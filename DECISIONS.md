@@ -3707,7 +3707,8 @@ program declares that name. `inspect` stays a keyword form.
   `Result<Dict<K, V>, DictError>` and `dict.empty()` is the empty dictionary;
   `bytes.fromIntList`, `string.fromCodePoint` and `string.fromCodePoints` are
   `Result<_, OutOfRange>`; rendering `uno:html` reports an unsafe name instead of
-  stopping.
+  stopping. `ffi/storage.reserve` and `allocate` report a negative size, and
+  `env.args` and `env.get` report bytes that are not UTF-8.
 - **Checked arithmetic is unchanged.** Every `+ - * / %` on `Int` still returns
   `Result<Int, ArithError>`. Where a bound makes the `Err` impossible, private
   helpers fall back to a value that is safe to continue with (usually an operand)
@@ -3715,8 +3716,11 @@ program declares that name. `inspect` stays a keyword form.
 - **The runtime still stops a program that cannot continue:** out of memory, over
   the heap budget, out of stack, or an `extern` that broke its contract. These
   stops live only in the generated native runtime and in `uno_runtime.mjs`, and
-  Uno code cannot start one. Native allocation wrappers hand a NULL from `malloc`
+  only `bytes.adoptStorage` lets Uno code start one. Native allocation wrappers hand a NULL from `malloc`
   to the runtime, so memory exhaustion has one report.
+- **`bytes.adoptStorage` keeps its runtime check.** It joins two linear owners that
+  only the runtime can inspect, so a reservation of the wrong size stops the
+  program. It is documented as the one library function with such a precondition.
 - **`Never` stays** for `return`, `posix:process` `exit` and `abort`, and functions
   that end in one of them. Library modules call `abort` only where a failed
   cleanup leaves another thread or process with access to live memory.

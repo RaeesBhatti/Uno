@@ -5,6 +5,10 @@
 // `allocate` pairs the two. A consumer that reports exhaustion as a value calls
 // literal host malloc after reserving instead. Both keep
 // Storage/Reservation/capacity together in a private linear state type.
+//
+// Neither `reserve` nor `allocate` stops the program because of its argument: a
+// negative size is an `Err`. The `Clamped` forms count a negative size as 0, for
+// callers whose size cannot be negative.
 
 /// Only compiler memory leaves can produce a live reservation. The private
 /// carrier prevents callers from forging the public linear authority.
@@ -16,7 +20,11 @@ export type =StorageState =
   | NullStorage(storage: =Storage)
   | PresentStorage(storage: =Storage)
 
-/// Storage with the reservation that accounts for exactly its size.
+/// Why a size cannot be reserved.
+export type StorageError = | NegativeSize
+
+/// Storage with the reservation that accounts for exactly its size. Its bytes are
+/// not initialized.
 export type =ReservedStorage = ReservedStorage(storage: =Storage, reservation: =Reservation)
 
 extern "<stddef.h>" for posix {
@@ -51,7 +59,9 @@ function reserveStorage(bytes: Int): =Reservation {
 
 function allocateStorage(bytes: Int): =ReservedStorage {
   let =reservation = rawReserve(bytes: bytes)
-  return match observeStorage(storage: hostAllocate(capacity: AllocationSize(value: bytes))) {
+  // C may answer a request for 0 bytes with NULL, which is not exhaustion.
+  let capacity = bytes == 0 ? 1 : bytes
+  return match observeStorage(storage: hostAllocate(capacity: AllocationSize(value: capacity))) {
     PresentStorage(=storage) => ReservedStorage(storage: storage, reservation: reservation),
     NullStorage(=missing) => rejectNullStorage(storage: missing, initializedBytes: 0, reservation: reservation),
   }
@@ -79,15 +89,26 @@ extern "./storage_shim.mjs" for web implements {
   observe as observeStorage
 }
 
-/// The runtime stops the program when `bytes` is negative or over the budget.
-export function reserve(bytes: Int): =Reservation {
-  return reserveStorage(bytes: bytes)
+/// Charge `bytes` to the managed heap budget. The runtime stops the program when
+/// the budget is exhausted, as it does for every managed value.
+export function reserve(bytes: Int): Result<=Reservation, StorageError> {
+  return bytes < 0 ? Err(NegativeSize) : Ok(reserveStorage(bytes: bytes))
 }
 
-/// Reserve `bytes` (at least 1) and allocate them. The runtime stops the program
-/// when the host is out of memory, as it does for every managed value.
-export function allocate(bytes: Int): =ReservedStorage {
-  return allocateStorage(bytes: bytes)
+/// `reserve`, counting a negative size as 0.
+export function reserveClamped(bytes: Int): =Reservation {
+  return reserveStorage(bytes: bytes < 0 ? 0 : bytes)
+}
+
+/// Reserve `bytes` and allocate them. The runtime stops the program when the
+/// budget or the host's memory is exhausted, as it does for every managed value.
+export function allocate(bytes: Int): Result<=ReservedStorage, StorageError> {
+  return bytes < 0 ? Err(NegativeSize) : Ok(allocateStorage(bytes: bytes))
+}
+
+/// `allocate`, counting a negative size as 0.
+export function allocateClamped(bytes: Int): =ReservedStorage {
+  return allocateStorage(bytes: bytes < 0 ? 0 : bytes)
 }
 
 export function release(reservation: =Reservation): void {

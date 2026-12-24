@@ -11,9 +11,10 @@ extern "rt:compiler/target" {
 }
 
 export function resolve(): Result<Target, TargetError> {
-  let triple = match env.get(name: "UNO_TARGET_TRIPLE") {
-    None => hostTriple(),
-    Some(value) => value,
+  let triple = try match env.get(name: "UNO_TARGET_TRIPLE") {
+    Err(error) => Err(TargetError(message: error.message)),
+    Ok(None) => Ok(hostTriple()),
+    Ok(Some(value)) => Ok(value),
   }
   return match triple {
     "x86_64-unknown-linux-gnu" => Ok(LinuxX64),

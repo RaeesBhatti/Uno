@@ -83,7 +83,16 @@ type TestRequest = TestRequest(inputs: SourceList, filter: Option<String>, profi
 type TestTotals = TestTotals(passed: Int, failed: Int, rejected: Int, exitCode: Int)
 
 export function main(): Int {
-  let argv = env.args(unused: 0)
+  return match env.args(unused: 0) {
+    Ok(argv) => runCommand(argv: argv),
+    Err(error) => {
+      io.eprint(message: "error: " + error.message)
+      produce 2
+    },
+  }
+}
+
+function runCommand(argv: List<String>): Int {
   return match list.tail(of: argv) {
     None => {
       printUsage()
@@ -278,18 +287,20 @@ function runCacheRoot(configured: Option<String>): Result<String, CacheLocationE
   return match configured {
     Some(root) => Ok(root),
     None => match env.get(name: "XDG_CACHE_HOME") {
-      Some(base) => if (util.startsWith(s: base, prefix: "/") == Yes) {
+      Err(error) => Err(CacheLocationError(message: error.message)),
+      Ok(Some(base)) => if (util.startsWith(s: base, prefix: "/") == Yes) {
         produce Ok(base + "/uno/run-v1")
       } else {
         produce Err(CacheLocationError(message: "XDG_CACHE_HOME must be absolute for the uno run cache; pass --cache-dir DIR"))
       },
-      None => match env.get(name: "HOME") {
-        Some(home) => if (util.startsWith(s: home, prefix: "/") == Yes) {
+      Ok(None) => match env.get(name: "HOME") {
+        Err(error) => Err(CacheLocationError(message: error.message)),
+        Ok(Some(home)) => if (util.startsWith(s: home, prefix: "/") == Yes) {
           produce Ok(home + "/.cache/uno/run-v1")
         } else {
           produce Err(CacheLocationError(message: "HOME must be absolute for the uno run cache; pass --cache-dir DIR"))
         },
-        None => Err(CacheLocationError(message: "no uno run cache location: set HOME or XDG_CACHE_HOME, or pass --cache-dir DIR")),
+        Ok(None) => Err(CacheLocationError(message: "no uno run cache location: set HOME or XDG_CACHE_HOME, or pass --cache-dir DIR")),
       },
     },
   }

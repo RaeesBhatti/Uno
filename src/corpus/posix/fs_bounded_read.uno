@@ -110,7 +110,7 @@ function directoryIsRejected(pathValue: Path, subject: String): Probe {
 }
 
 function checks(): Result<Int, TestFailure> {
-  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => try Err(TestFailure(message: "fixture requires TMPDIR")) }
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Ok(Some(value)) => value, _ => try Err(TestFailure(message: "fixture requires TMPDIR")) }
   let dataPath = try requiredPath(value: tempRoot + "/uno-fs-bounded-read-data.bin")
   let emptyPath = try requiredPath(value: tempRoot + "/uno-fs-bounded-read-empty.bin")
   let largePath = try requiredPath(value: tempRoot + "/uno-fs-bounded-read-large.bin")

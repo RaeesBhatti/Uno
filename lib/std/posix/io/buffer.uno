@@ -157,7 +157,7 @@ export function create(capacity: Int): Result<=IoBuffer, SystemError> {
       message: "capacity must be between 1 and 67108864",
     ))
   }
-  let =reservation = managedStorage.reserve(bytes: capacity)
+  let =reservation = managedStorage.reserveClamped(bytes: capacity)
   let =storage = hostAllocate(capacity: HostSize(value: capacity))
   let allocationErrno = hostErrno.value
   return match managedStorage.observe(storage: storage) {
@@ -216,7 +216,7 @@ export function copyOut(buffer: =IoBuffer, length: Int): =CopyOutStep {
   }
   let IoBuffer(=source, =sourceReservation, sourceCapacity) = owned
   let allocatedBytes = exactAdd(left: length, right: 1)
-  let =copyReservation = managedStorage.reserve(bytes: allocatedBytes)
+  let =copyReservation = managedStorage.reserveClamped(bytes: allocatedBytes)
   let =copyStorage = hostAllocate(capacity: HostSize(value: allocatedBytes))
   let allocationErrno = hostErrno.value
   return match managedStorage.observe(storage: copyStorage) {

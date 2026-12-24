@@ -86,8 +86,9 @@ function nextWrite(reactor: =Reactor, connection: Connection, attempts: Int): In
 
 export function main(): Int {
   let port = match env.get(name: "UNO_BROKEN_PIPE_PORT") {
-    None => fail(message: "missing TCP fixture port"),
-    Some(value) => match int.fromString(of: value) {
+    Err(error) => fail(message: error.message),
+    Ok(None) => fail(message: "missing TCP fixture port"),
+    Ok(Some(value)) => match int.fromString(of: value) {
       Ok(parsed) => parsed,
       Err(_) => fail(message: "invalid TCP fixture port"),
     },

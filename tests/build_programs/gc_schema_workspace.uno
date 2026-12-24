@@ -11,7 +11,7 @@ let strings = json.codec(using: schema.list(of: schema.string))
 
 export function main(): Int {
   let source = match env.args(unused: 0) {
-    [_, provided] => provided,
+    Ok([_, provided]) => provided,
     _ => jsonArray(index: 0, remaining: 500, acc: "["),
   }
   return match codec.decode(input: source, using: strings) {

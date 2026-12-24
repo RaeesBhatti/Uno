@@ -352,7 +352,7 @@ function rawRandomBytes(count: Int): Result<Bytes, CryptoError> {
     return Ok(bytes.empty)
   }
   let allocated = exactAdd(left: count, right: 1)
-  let =reservation = managedStorage.reserve(bytes: allocated)
+  let =reservation = managedStorage.reserveClamped(bytes: allocated)
   let =allocation = hostAllocate(capacity: HostSize(value: allocated))
   return match managedStorage.observe(storage: allocation) {
     NullStorage(=missing) => {

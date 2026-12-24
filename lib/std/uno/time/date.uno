@@ -110,25 +110,32 @@ function rawNowMs(unused: Int): Int {
   )
 }
 
+// The clock fields carry into the day before the host reads them: `mktime` adds
+// surplus seconds after it has picked the daylight-saving rule, not before.
 function rawFromLocal(parts: Components): Result<Int, DateError> {
   let year = if (parts.year >= 0 && parts.year <= 99) {
     produce checkedAdd(left: parts.year, right: 1900)
   } else {
     produce parts.year
   }
-  let hostYear = try dateCInt(value: checkedSub(left: year, right: 1900))
+  let offsetYear = try exact(value: year - 1900)
+  let hostYear = try dateCInt(value: offsetYear)
   let hostMonth = try dateCInt(value: parts.month)
-  let hostDay = try dateCInt(value: parts.day)
-  let hostHour = try dateCInt(value: parts.hour)
-  let hostMinute = try dateCInt(value: parts.minute)
-  let hostSecond = try dateCInt(value: parts.second)
+  let givenDay = try hostInt(value: parts.day)
+  let givenHour = try hostInt(value: parts.hour)
+  let givenMinute = try hostInt(value: parts.minute)
+  let givenSecond = try hostInt(value: parts.second)
+  let second = checkedAdd(left: givenSecond, right: floorDiv(value: parts.millisecond, divisor: 1000))
+  let minute = checkedAdd(left: givenMinute, right: floorDiv(value: second, divisor: 60))
+  let hour = checkedAdd(left: givenHour, right: floorDiv(value: minute, divisor: 60))
+  let hostDay = try dateCInt(value: checkedAdd(left: givenDay, right: floorDiv(value: hour, divisor: 24)))
   let =calendar = makeCalendar()
   setCalendarYear(of: *calendar, to: hostYear)
   setCalendarMonth(of: *calendar, to: hostMonth)
   setCalendarDay(of: *calendar, to: hostDay)
-  setCalendarHour(of: *calendar, to: hostHour)
-  setCalendarMinute(of: *calendar, to: hostMinute)
-  setCalendarSecond(of: *calendar, to: hostSecond)
+  setCalendarHour(of: *calendar, to: CInt(value: floorMod(value: hour, divisor: 24)))
+  setCalendarMinute(of: *calendar, to: CInt(value: floorMod(value: minute, divisor: 60)))
+  setCalendarSecond(of: *calendar, to: CInt(value: floorMod(value: second, divisor: 60)))
   setCalendarDaylightSaving(of: *calendar, to: CInt(value: -1))
   let seconds = makeLocalTime(calendar: *calendar).value
 
@@ -156,7 +163,7 @@ function rawFromLocal(parts: Components): Result<Int, DateError> {
   }
   releaseCalendar(of: calendar)
   return exact(value: match seconds * 1000 {
-    Ok(milliseconds) => milliseconds + parts.millisecond,
+    Ok(milliseconds) => milliseconds + floorMod(value: parts.millisecond, divisor: 1000),
     Err(error) => Err(error),
   })
 }
@@ -829,6 +836,10 @@ function floorDiv(value: Int, divisor: Int): Int {
   } else {
     produce quotient
   }
+}
+
+function floorMod(value: Int, divisor: Int): Int {
+  return checkedSub(left: value, right: checkedMul(left: floorDiv(value: value, divisor: divisor), right: divisor))
 }
 
 function checkedAdd(left: Int, right: Int): Int {

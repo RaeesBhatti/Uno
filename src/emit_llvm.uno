@@ -2416,12 +2416,6 @@ function emitDictKernelRuntime(prefix: String): String {
     + "\n"
     + "static UnoVal uno_dict_entry_key(UnoVal entry) { return uno_dict_layout(entry, 2)->children[0]; }\n"
     + "\n"
-    + "/* A dict literal builds record values (semantic tag 10), which `==` tells apart\n"
-    + " * from the constructor values (semantic tag 9) that this module returns. */\n"
-    + "static bool uno_dict_is_constructed(UnoVal value, int64_t count) {\n"
-    + "  return ((const UnoSchemaLayout *)uno_dict_layout(value, count)->schema)->semantic_tag == 9;\n"
-    + "}\n"
-    + "\n"
     + "static const UnoStringLayout *uno_dict_string(UnoVal value) {\n"
     + "  if (value.tag != 13) return NULL;\n"
     + "  const UnoStringLayout *layout = (const UnoStringLayout *)(uintptr_t)value.payload;\n"
@@ -2597,30 +2591,17 @@ function emitDictKernelRuntime(prefix: String): String {
     + "  int64_t length = uno_arc_list_length(entries);\n"
     + "  const UnoVal *items = uno_arc_list_materialize(entries);\n"
     + "  UnoDictIndex index = { .slots = NULL, .mask = 0 };\n"
-    + "  bool constructed = true;\n"
     + "  for (int64_t at = 0; at < length; at += 1) {\n"
     + "    if (!uno_dict_admit(&index, items, at, uno_dict_entry_key(items[at]))) {\n"
     + "      free(index.slots);\n"
     + "      return uno_v_err(uno_dict_construct_duplicate_key());\n"
     + "    }\n"
-    + "    constructed = constructed && uno_dict_is_constructed(items[at], 2);\n"
     + "  }\n"
     + "  free(index.slots);\n"
-    + "  if (constructed) {\n"
-    + "    const UnoListLayout *node = (const UnoListLayout *)(uintptr_t)entries.payload;\n"
-    + "    /* Share a plain array; copy a chain or a view so that it can be freed. */\n"
-    + "    if (node->node_kind == 0 && node->length == length) return uno_dict_ok(uno_dict_construct(entries));\n"
-    + "    return uno_dict_ok(uno_dict_owning(uno_arc_list_array(items, length)));\n"
-    + "  }\n"
-    + "  UnoVal *next = (UnoVal *)uno_kernel_alloc((size_t)length * sizeof(UnoVal));\n"
-    + "  for (int64_t at = 0; at < length; at += 1) {\n"
-    + "    const UnoNamedLayout *entry = uno_dict_layout(items[at], 2);\n"
-    + "    next[at] = uno_dict_construct_entry(entry->children[0], entry->children[1]);\n"
-    + "  }\n"
-    + "  UnoVal list = uno_arc_list_array(next, length);\n"
-    + "  for (int64_t at = 0; at < length; at += 1) uno_arc_release(next[at]);\n"
-    + "  free(next);\n"
-    + "  return uno_dict_ok(uno_dict_owning(list));\n"
+    + "  const UnoListLayout *node = (const UnoListLayout *)(uintptr_t)entries.payload;\n"
+    + "  /* Share a plain array; copy a chain or a view so that it can be freed. */\n"
+    + "  if (node->node_kind == 0 && node->length == length) return uno_dict_ok(uno_dict_construct(entries));\n"
+    + "  return uno_dict_ok(uno_dict_owning(uno_arc_list_array(items, length)));\n"
     + "}\n"
     + "\n"
     + "UnoVal uno_dict_lookup(UnoVal dict, UnoVal key) {\n"
@@ -2659,7 +2640,6 @@ function emitDictKernelRuntime(prefix: String): String {
     + "  int64_t at = uno_dict_position(entries, key, &removed);\n"
     + "  if (at == 0) return uno_dict_owning(uno_arc_list_drop(entries, 1));\n"
     + "  if (at > 0) return uno_dict_spliced(entries, at, 1, NULL);\n"
-    + "  if (!uno_dict_is_constructed(dict, 1)) return uno_dict_construct(entries);\n"
     + "  uno_arc_retain(dict);\n"
     + "  return dict;\n"
     + "}\n"
@@ -2694,6 +2674,7 @@ let jsonKernelText: String = ""
     + "/* uno:json_value: exactly `rawParse`, `rawStringify`, `quoted` and\n"
     + " * `scanObjectOrdered` of the module. Values under construction live on one\n"
     + " * stack, and error paths are built only when a failure is reported. */\n"
+    + "#include <fenv.h>\n"
     + "#include <locale.h>\n"
     + "#include <stdlib.h>\n"
     + "#if defined(__APPLE__)\n"
@@ -2852,6 +2833,16 @@ let jsonKernelReader: String = ""
     + "  UnoJsonText scratch;\n"
     + "  UnoVal failure; /* the owned result once a read returns false */\n"
     + "} UnoJsonReader;\n"
+    + "\n"
+    + "/* Decimals convert as in round-to-nearest, whatever mode the thread selected. */\n"
+    + "static int uno_json_round_to_nearest(void) {\n"
+    + "  int mode = fegetround();\n"
+    + "  if (mode != FE_TONEAREST) (void)fesetround(FE_TONEAREST);\n"
+    + "  return mode;\n"
+    + "}\n"
+    + "static void uno_json_restore_rounding(int mode) {\n"
+    + "  if (mode != FE_TONEAREST) (void)fesetround(mode);\n"
+    + "}\n"
     + "\n"
     + "static bool uno_json_reject(UnoJsonReader *reader, const UnoJsonPlace *place, const char *message) {\n"
     + "  reader->failure = uno_json_failure(uno_json_construct_decode_error, place, message);\n"
@@ -3097,7 +3088,9 @@ let jsonKernelReader: String = ""
     + "  }\n"
     + "  int64_t at = reader->at;\n"
     + "  double number;\n"
-    + "  if (!uno_json_exact_decimal(reader->bytes + start, at - start, &number)) {\n"
+    + "  int rounding = uno_json_round_to_nearest();\n"
+    + "  bool exact = uno_json_exact_decimal(reader->bytes + start, at - start, &number);\n"
+    + "  if (!exact) {\n"
     + "    int code = pthread_once(&uno_json_locale_once, uno_json_locale_start);\n"
     + "    if (code != 0) uno_panic(\"C numeric locale initialization failed\");\n"
     + "    UnoJsonText *token = &reader->scratch;\n"
@@ -3106,11 +3099,13 @@ let jsonKernelReader: String = ""
     + "    uno_json_append(token, \"\", 1);\n"
     + "    char *end = NULL;\n"
     + "    number = strtod_l(token->data, &end, uno_json_locale);\n"
-    + "    if (end != token->data + (at - start) || !__builtin_isfinite(number)) {\n"
-    + "      return uno_json_reject(reader, place, \"invalid json number\");\n"
-    + "    }\n"
+    + "    exact = end == token->data + (at - start) && __builtin_isfinite(number);\n"
     + "  }\n"
-    + "  *out = uno_json_construct_float(uno_v_float(number));\n"
+    + "  /* The compiler must finish the division before the mode changes back. */\n"
+    + "  volatile double nearest = number;\n"
+    + "  uno_json_restore_rounding(rounding);\n"
+    + "  if (!exact) return uno_json_reject(reader, place, \"invalid json number\");\n"
+    + "  *out = uno_json_construct_float(uno_v_float(nearest));\n"
     + "  return true;\n"
     + "}\n"
     + "\n"
@@ -3483,16 +3478,17 @@ let jsonKernelWriter: String = ""
     + "  if (code != 0) uno_panic(\"C numeric locale initialization failed\");\n"
     + "  locale_t prior = uselocale(uno_json_locale);\n"
     + "  if (prior == (locale_t)0) uno_panic(\"selecting C numeric locale failed\");\n"
+    + "  int rounding = uno_json_round_to_nearest();\n"
     + "  char text[40];\n"
     + "  /* A normal double keeps any decimal of up to 15 digits, so when 15 digits read\n"
     + "   * back exactly, the shortest form is those digits without trailing zeros. */\n"
     + "  int significant = magnitude < 2.2250738585072014e-308 ? 1 : 15;\n"
     + "  for (;; significant += 1) {\n"
-    + "    if (significant > 17) uno_panic(\"finite Float did not round-trip within 17 digits\");\n"
     + "    int width = snprintf(text, sizeof(text), \"%.*e\", significant - 1, magnitude);\n"
     + "    if (width <= 0 || width >= (int)sizeof(text)) uno_panic(\"scientific formatting exceeded its bounded storage\");\n"
-    + "    if (strtod(text, NULL) == magnitude) break;\n"
+    + "    if (significant == 17 || strtod(text, NULL) == magnitude) break;\n"
     + "  }\n"
+    + "  uno_json_restore_rounding(rounding);\n"
     + "  if (uselocale(prior) == (locale_t)0) uno_panic(\"restoring numeric locale failed\");\n"
     + "  char digits[17];\n"
     + "  int count = 0;\n"
@@ -9112,6 +9108,9 @@ function runtimePublicArcDefinitions(seed: Int): String {
       + "  ret %UnoVal %r\n}\n\n"
       + "define %UnoVal @uno_v_rec_sized(ptr %name, ptr %fields, ptr %children, i64 %count) {\nentry:\n"
       + "  %r = call %UnoVal @uno_arc_named_allocate_dynamic(ptr %name, i64 10, ptr %fields, ptr %children, i64 %count, i1 true)\n"
+      + "  ret %UnoVal %r\n}\n\n"
+      + "define %UnoVal @uno_v_adt_sized(ptr %name, ptr %fields, ptr %children, i64 %count) {\nentry:\n"
+      + "  %r = call %UnoVal @uno_arc_named_allocate_dynamic(ptr %name, i64 9, ptr %fields, ptr %children, i64 %count, i1 true)\n"
       + "  ret %UnoVal %r\n}\n\n"
       + "define %UnoVal @uno_v_some(%UnoVal %child) {\nentry:\n  %r = call %UnoVal @uno_arc_v_some(%UnoVal %child)\n  ret %UnoVal %r\n}\n\n"
       + "define %UnoVal @uno_v_ok(%UnoVal %child) {\nentry:\n  %r = call %UnoVal @uno_arc_v_ok(%UnoVal %child)\n  ret %UnoVal %r\n}\n\n"
@@ -19499,9 +19498,9 @@ function emitListStores(
   }
 }
 
-/// Emit the ordinary record representation used by a shape constructor.
-/// Dict literals use this directly for their private `Entry` payloads; no
-/// dictionary-specific native ABI is involved.
+/// Emit a record, or with a `constructor` name the value that calling that
+/// shape constructor builds. Dict literals use the latter for their `Entry`
+/// payloads, so they equal entries made any other way.
 function emitNamedRecord(
   constructor: String,
   fields: List<NamedValue<Expr>>,
@@ -19544,7 +19543,7 @@ function emitNamedRecord(
   let constructorId = strId(strs: strs, s: constructor)
   let =st8 = appendCode(
     st: st7a,
-    line: "  " + t + " = call %UnoVal @uno_v_rec_sized(ptr @.str." + util.intToString(n: constructorId)
+    line: "  " + t + " = call %UnoVal @" + (constructor == "" ? "uno_v_rec_sized" : "uno_v_adt_sized") + "(ptr @.str." + util.intToString(n: constructorId)
       + ", ptr " + keys + ", ptr " + valsA + ", i64 " + nn + ")\n"
       + "  call void @uno_arc_release_array(ptr " + valsA + ", i64 " + nn + ")\n",
   )
@@ -19559,8 +19558,8 @@ function internRecordFields(fields: List<NamedValue<Expr>>, st: =EmitSt): =EmitS
 }
 
 /// A literal's keys are grammar-restricted to String/Int constants and the
-/// checker rejects duplicates. Lower it to the same `Dict(entries: …)` value
-/// that `uno:dict` constructs, with ordinary named `Entry` records.
+/// checker rejects duplicates. Lower it to the same `Dict(entries: …)` value of
+/// `Entry` values that `uno:dict` constructs.
 function emitDictLiteral(
   entries: List<DictionaryEntry>,
   prefix: String,
@@ -19660,7 +19659,7 @@ function emitDictWrapper(entries: String, st: =EmitSt): =LlvmER {
   let =st5 = reserveTemps(code: st5Code, meta: st5Meta, count: 1)
   let =st6 = appendCode(
     st: st5,
-    line: "  " + result + " = call %UnoVal @uno_v_rec_sized(ptr @.str."
+    line: "  " + result + " = call %UnoVal @uno_v_adt_sized(ptr @.str."
       + util.intToString(n: constructorId) + ", ptr " + keys + ", ptr " + values
       + ", i64 1)\n"
       + "  call void @uno_arc_release_array(ptr " + values + ", i64 1)\n",

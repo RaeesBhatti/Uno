@@ -11,7 +11,7 @@ import "uno:log"
 type TestFailure = TestFailure(message: String)
 
 function checks(): Result<Int, TestFailure> {
-  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => try Err(TestFailure(message: "fixture requires TMPDIR")) }
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Ok(Some(value)) => value, _ => try Err(TestFailure(message: "fixture requires TMPDIR")) }
   return Ok(match path.fromString(value: tempRoot + "/uno_posix_json_fs_test.json") {
     Err(e) => {
       io.eprint(message: e.message)

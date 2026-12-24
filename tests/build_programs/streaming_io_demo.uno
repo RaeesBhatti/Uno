@@ -102,8 +102,9 @@ function runHelper(program: String, arguments: List<String>): Int {
 /// Run `scenario` inside a fresh private scratch directory, then remove it.
 function withScratch(label: String, scenario: (root: String) => Outcome): Outcome {
   let base = match env.get(name: "TMPDIR") {
-    Some(value) => value,
-    None => "/tmp",
+    Ok(Some(value)) => value,
+    Ok(None) => "/tmp",
+    Err(error) => fail(message: error.message),
   }
   let suffix = match crypto.randomHex(byteCount: 8) {
     Ok(value) => value,

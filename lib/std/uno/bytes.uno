@@ -90,6 +90,11 @@ export function fromIntList(of: List<Int>): Result<Bytes, OutOfRange> {
   return Ok(u8List(of: of))
 }
 
+/// Take over `storage` as `Bytes` without copying. This is the low-level end of
+/// `uno:ffi/storage`: `reservation` must be the one made for `storage`,
+/// `initializedBytes` must be less than its size, and the byte at that index must
+/// be 0. The runtime checks those three and stops the program when one is false,
+/// because the two owners can then not be paired safely.
 export function adoptStorage(
   storage: =Storage,
   initializedBytes: Int,
@@ -126,7 +131,7 @@ export function u8List(of: List<Int>): Bytes {
     return empty
   }
   let allocated = exactAdd(left: count, right: 1)
-  let ReservedStorage(=storage, =reservation) = managedStorage.allocate(bytes: allocated)
+  let ReservedStorage(=storage, =reservation) = managedStorage.allocateClamped(bytes: allocated)
   let =written = writeBytes(values: of, storage: storage, at: 0, count: count)
   hostFill(destination: *written atBytes count, value: CInt(value: 0), count: FillSize(value: 1))
   return adoptStorage(storage: written, initializedBytes: count, reservation: reservation)

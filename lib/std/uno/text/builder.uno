@@ -513,7 +513,7 @@ function allocateFirst(
     maximum: maximumCapacity,
     initial: initialCapacity,
   )
-  let ReservedStorage(=storage, =reservation) = managedStorage.allocate(bytes: capacity)
+  let ReservedStorage(=storage, =reservation) = managedStorage.allocateClamped(bytes: capacity)
   hostFill(
     destination: *storage,
     value: CInt(value: 0),
@@ -560,7 +560,7 @@ function ensureCapacity(allocation: =Allocation, required: Int): =Allocation {
   )
   // Until old storage is freed both complete allocations are deliberately
   // charged, matching peak live memory.
-  let ReservedStorage(=nextStorage, =nextReservation) = managedStorage.allocate(bytes: nextCapacity)
+  let ReservedStorage(=nextStorage, =nextReservation) = managedStorage.allocateClamped(bytes: nextCapacity)
   hostMove(
     destination: *nextStorage,
     source: *storage,

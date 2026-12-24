@@ -14,12 +14,13 @@ import { type SystemError } from "posix:system"
 
 export async function main(): AsyncResult<Int, Error> {
   let mode = try match env.get(name: "UNO_WEB_TEST_MODE") {
-    Some(value) => Ok(value),
-    None => {
+    Ok(Some(value)) => Ok(value),
+    Ok(None) => {
       let error = Error(operation: "fixture.config", context: "environment", message: "UNO_WEB_TEST_MODE is required")
       io.eprint(message: inspect(error))
       produce Err(error)
     },
+    Err(error) => Err(Error(operation: "fixture.config", context: "environment", message: error.message)),
   }
   if (mode != "requests" && mode != "failure" && mode != "response-limit" && mode != "invalid-config") {
     let error = Error(operation: "fixture.config", context: "environment", message: "unknown UNO_WEB_TEST_MODE: " + mode)

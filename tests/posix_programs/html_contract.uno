@@ -8,8 +8,9 @@ type TestFailure = TestFailure(message: String)
 
 function required(name: String): Result<String, TestFailure> {
   return Ok(match env.get(name: name) {
-    Some(value) => value,
-    None => try Err(TestFailure(message: "missing HTML fixture input: " + name)),
+    Ok(Some(value)) => value,
+    Err(error) => try Err(TestFailure(message: error.message)),
+    Ok(None) => try Err(TestFailure(message: "missing HTML fixture input: " + name)),
   })
 }
 

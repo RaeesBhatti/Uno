@@ -1034,7 +1034,7 @@ export function read(stream: =ReadStream, maximumBytes: Int): =ReadStep {
 
 function allocateReadBuffer(capacity: Int): =ReadBufferAllocation {
   let allocatedBytes = bufferAllocationSize(capacity: capacity)
-  let =reservation = managedStorage.reserve(bytes: allocatedBytes)
+  let =reservation = managedStorage.reserveClamped(bytes: allocatedBytes)
   let =storage = hostAllocate(capacity: HostSize(value: allocatedBytes))
   let allocationErrno = hostErrno.value
   return match managedStorage.observe(storage: storage) {

@@ -809,11 +809,15 @@ function blocksFor(size: Int): Int {
 /// `<base>/hang` must send `first\n` and then keep the response open.
 function clientStreamChecks(): Int {
   return match env.get(name: "UNO_HTTP_STREAM_URL") {
-    None => {
+    Err(error) => {
+      io.eprint(message: error.message)
+      produce 1
+    },
+    Ok(None) => {
       io.print(message: "http_client stream checks skipped: UNO_HTTP_STREAM_URL is not set")
       produce 0
     },
-    Some(base) => match streamOnce(url: base + "/chunks", mode: ReadToCompletion) {
+    Ok(Some(base)) => match streamOnce(url: base + "/chunks", mode: ReadToCompletion) {
       0 => streamOnce(url: base + "/hang", mode: CancelAfterFirstChunk),
       code => code,
     },

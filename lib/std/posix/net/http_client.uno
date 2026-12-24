@@ -381,15 +381,20 @@ function validateLimits(
 }
 
 export function start(reactor: =Reactor, request: ClientRequest): =StartStep {
+  return match env.get(name: "UNO_TLS_CA_BUNDLE") {
+    Err(error) => RequestStartFailed(reactor: reactor, error: HttpClientError(message: error.message)),
+    Ok(None) => startTrusting(reactor: reactor, request: request, caBundle: ""),
+    Ok(Some(path)) => startTrusting(reactor: reactor, request: request, caBundle: path),
+  }
+}
+
+/// `caBundle` is the path of the trusted certificates, or "" for the system's.
+function startTrusting(reactor: =Reactor, request: ClientRequest, caBundle: String): =StartStep {
   let ClientRequest(
     method, url, headerBlock, body, timeoutMilliseconds, maximumResponseBytes,
     maximumRedirects, proxyUrl, proxyHeaderBlock,
   ) = request
   let requestBytes = bytes.length(of: body)
-  let caBundle = match env.get(name: "UNO_TLS_CA_BUNDLE") {
-    None => "",
-    Some(path) => path,
-  }
   return match transferKernel.start(config: Config(
     method: method,
     url: url,

@@ -54,9 +54,22 @@ class BindingHandle {
     this.signal = signal;
     this.render = render;
     this.synchronous = synchronous;
-    this.current = render(currentSignal(signal));
+    this.value = currentSignal(signal);
+    this.current = render(this.value);
     this.sinks = new Set();
     this.unsubscribe = null;
+  }
+
+  /** What attaching would mount now, without subscribing. */
+  preview() {
+    if (this.unsubscribe === null) {
+      const value = currentSignal(this.signal);
+      if (value !== this.value) {
+        this.value = value;
+        this.current = this.render(value);
+      }
+    }
+    return this.current;
   }
 
   activate() {
@@ -151,6 +164,12 @@ class RepeatHandle {
     this.rows = Object.freeze(next);
     this.rowByKey = new Map(next.map((row) => [row.wireKey, row]));
     for (const controller of [...this.controllers]) scheduleDomWrite(controller);
+  }
+
+  /** The rows attaching would mount now, without subscribing. */
+  preview() {
+    if (this.unsubscribe === null) this.reconcile(currentSignal(this.signal));
+    return this.rows;
   }
 
   attach(controller) {
@@ -282,6 +301,46 @@ function attachProps(element, props, applyStatic) {
   return detachments;
 }
 
+/**
+ * The error of the first part of `vnode` that cannot be mounted, or null. Every
+ * mount asks first, so a rejected view never replaces part of the document and
+ * never leaves a subscription behind.
+ */
+function mountError(vnode) {
+  switch (tagOf(vnode)) {
+    case "Text":
+    case "BoundText":
+    case "Raw":
+      return null;
+    case "El":
+    case "Frag":
+      return firstMountError(vnode.children);
+    case "BoundNode":
+      return mountError(vnode.binding.preview());
+    case "Repeated":
+      return firstMountError(vnode.repeat.preview().map((row) => row.vnode));
+    case "Malformed":
+      return new Error("browser UI cannot mount this view: " + vnode.error.message);
+    default:
+      return new TypeError("browser UI unknown VNode constructor " + tagOf(vnode));
+  }
+}
+
+function firstMountError(vnodes) {
+  for (const vnode of vnodes) {
+    const error = mountError(vnode);
+    if (error !== null) return error;
+  }
+  return null;
+}
+
+/** An update that cannot be mounted leaves the last mounted view in place. */
+function acceptsUpdate(vnodes) {
+  const error = firstMountError(vnodes);
+  if (error !== null) console.error("[uno:ui] kept the previous view", error);
+  return error === null;
+}
+
 function mountVNode(vnode, parent, before = null) {
   switch (tagOf(vnode)) {
     case "Text": {
@@ -325,10 +384,8 @@ function mountVNode(vnode, parent, before = null) {
     }
     case "Repeated":
       return mountRepeat(vnode.repeat, parent, before);
-    case "Malformed":
-      throw new Error("browser UI cannot mount this view: " + vnode.error.message);
     default:
-      throw new TypeError("browser UI unknown VNode constructor " + tagOf(vnode));
+      throw mountError(vnode);
   }
 }
 
@@ -339,6 +396,7 @@ function mountBoundNode(binding, parent, before) {
   parent.insertBefore(end, before);
   let mounted = mountVNode(binding.current, parent, end);
   const replace = () => {
+    if (!acceptsUpdate([binding.current])) return;
     removeMounted(mounted);
     mounted = mountVNode(binding.current, parent, end);
   };
@@ -376,6 +434,8 @@ function mountRepeat(repeat, parent, before) {
 
 function attachRepeatController(repeat, parent, end, mountedByKey) {
   const reconcile = () => {
+    const added = repeat.rows.filter((row) => !mountedByKey.has(row.wireKey));
+    if (!acceptsUpdate(added.map((row) => row.vnode))) return;
     const live = new Set(repeat.rows.map((row) => row.wireKey));
     for (const [key, mounted] of [...mountedByKey]) {
       if (live.has(key)) continue;
@@ -496,6 +556,7 @@ function hydrateVNode(vnode, parent, node) {
       const end = document.createComment("uno-bound-node:end");
       parent.insertBefore(end, hydrated.next);
       const replace = () => {
+        if (!acceptsUpdate([vnode.binding.current])) return;
         removeMounted(mounted);
         mounted = mountVNode(vnode.binding.current, parent, end);
       };
@@ -721,6 +782,8 @@ export function startManagedFineGrained(selector, store, vnode, handle, mount) {
 }
 
 function mountFineRoot(root, vnode, mount) {
+  const error = mountError(vnode);
+  if (error !== null) throw error;
   const canResume =
     isCtor(mount, "ResumeExisting") &&
     root.getAttribute("data-uno-ssr") === "1" &&

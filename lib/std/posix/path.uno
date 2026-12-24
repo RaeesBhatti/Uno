@@ -208,7 +208,7 @@ function finishHostPath(
   let OwnedPathStorage(hostStorage) = owned
   let initializedBytes = hostLength(storage: *hostStorage).value
   let allocatedBytes = pathAllocationSize(length: initializedBytes)
-  let =reservation = managedStorage.reserve(bytes: allocatedBytes)
+  let =reservation = managedStorage.reserveClamped(bytes: allocatedBytes)
   let =destination = allocateUnoStorage(capacity: HostSize(value: allocatedBytes))
   let code = hostErrno
   return match managedStorage.observe(storage: destination) {

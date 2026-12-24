@@ -780,7 +780,7 @@ function allocateBuffer(capacity: Int): Result<=OwnedBuffer, ProviderError> {
     left: capacity,
     right: 1,
   )
-  let =reservation = managedStorage.reserve(bytes: allocated)
+  let =reservation = managedStorage.reserveClamped(bytes: allocated)
   let =storage = allocateBytes(capacity: HostSize(value: allocated))
   return match managedStorage.observe(storage: storage) {
     NullStorage(=missing) => {

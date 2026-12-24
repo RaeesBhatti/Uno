@@ -82,7 +82,7 @@ function closeOnExec(pathValue: Path): Int {
 }
 
 function checks(): Result<Int, TestFailure> {
-  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => try Err(TestFailure(message: "fixture requires TMPDIR")) }
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Ok(Some(value)) => value, _ => try Err(TestFailure(message: "fixture requires TMPDIR")) }
   let filePath = try requiredPath(value: tempRoot + "/uno-fs-open-modes.bin")
   let missingPath = try requiredPath(value: tempRoot + "/uno-fs-open-modes-missing.bin")
   let directoryPath = try requiredPath(value: tempRoot)

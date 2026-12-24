@@ -592,6 +592,23 @@ export function transferHttps(
   connection: Connection,
   request: TransferRequest,
 ): =TransferStep {
+  return match env.get(name: "UNO_TLS_CA_BUNDLE") {
+    Err(error) => TransferStartRejected(
+      server: server,
+      error: TransferFailure(error: TransferError(message: error.message)),
+    ),
+    Ok(None) => transferTrusting(server: server, connection: connection, request: request, caBundle: ""),
+    Ok(Some(path)) => transferTrusting(server: server, connection: connection, request: request, caBundle: path),
+  }
+}
+
+/// `caBundle` is the path of the trusted certificates, or "" for the system's.
+function transferTrusting(
+  server: =Server,
+  connection: Connection,
+  request: TransferRequest,
+  caBundle: String,
+): =TransferStep {
   let Server(reactor: =reactor, listener: listener, clients: =clients) = server
   return match takeClient(clients: clients, connection: connection) {
     ClientMissing(=rest) => TransferStartRejected(
@@ -605,6 +622,7 @@ export function transferHttps(
         clients: rest,
         connection: connection,
         request: request,
+        caBundle: caBundle,
         resumeBuffer: buffer,
         resumePolicy: policy,
         resumeRequest: awaited,
@@ -627,6 +645,7 @@ function startTransfer(
   clients: =Clients,
   connection: Connection,
   request: TransferRequest,
+  caBundle: String,
   resumeBuffer: Bytes,
   resumePolicy: ConnectionPolicy,
   resumeRequest: AwaitedRequest,
@@ -658,10 +677,7 @@ function startTransfer(
     proxyUrl: "",
     proxyHeaderBlock: "",
     userAgent: "Uno/1 native-http-transfer-kernel",
-    caBundle: match env.get(name: "UNO_TLS_CA_BUNDLE") {
-      None => "",
-      Some(path) => path,
-    },
+    caBundle: caBundle,
   )) {
     KernelStartFailed(message) => TransferStartRejected(
       server: Server(

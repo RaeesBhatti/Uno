@@ -129,8 +129,9 @@ function earlyErrors(remaining: Int): Int {
 
 export function main(): Int {
   let mode = match env.get(name: "UNO_TAIL_PROBE") {
-    Some(value) => value,
-    None => fail(message: "UNO_TAIL_PROBE is required"),
+    Ok(Some(value)) => value,
+    Ok(None) => fail(message: "UNO_TAIL_PROBE is required"),
+    Err(error) => fail(message: error.message),
   }
   let count = 1000000
   let result = if (mode == "scalar") {

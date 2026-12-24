@@ -85,7 +85,7 @@ function fileStreamProbe(filePath: Path): Result<Int, TestFailure> {
 }
 
 function checks(): Result<Int, TestFailure> {
-  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => try Err(TestFailure(message: "fixture requires TMPDIR")) }
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Ok(Some(value)) => value, _ => try Err(TestFailure(message: "fixture requires TMPDIR")) }
   let fixture = bytes.u8List(of: [65, 0, 66, 255])
   return Ok(match path.fromString(value: tempRoot + "/uno-posix-stdlib-fixture.bin") {
     Err(_) => 1,

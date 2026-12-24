@@ -108,8 +108,9 @@ export function key(cache: RunCache, inputs: NativeBuildInputs, profile: NativeP
     input: RunClosedInput,
     operation: "hash run cache inputs",
   )
+  let environment = try inheritedEnvironment()
   let material = "uno-native-run-cache-v1\n"
-    + inheritedEnvironment()
+    + environment
     + "profile=" + pipeline.nativeProfileName(profile: profile) + "\n"
     + "target=" + inputs.triple + "\n"
     + "units=" + int.toString(of: inputs.units) + "\n"
@@ -445,9 +446,10 @@ export function sourceKey(cache: RunCache, source: String, profile: NativeProfil
   }
   let libraryFiles = try treeFiles(directory: library)
   let identities = try hashFiles(cache: cache, files: appendAll(values: [compiler, tools.opt, tools.clang], onto: libraryFiles))
+  let environment = try inheritedEnvironment()
   let material = "uno-source-cache-v1\n" + inspect(source) + "\n" + inspect(cwd) + "\n"
     + inspect(library) + "\n" + tools.triple + "\n" + int.toString(of: tools.processors) + "\n" + pipeline.nativeProfileName(profile: profile) + "\n"
-    + inheritedEnvironment() + identities
+    + environment + identities
   return Ok(SourceKey(digest: try hashText(cache: cache, contents: material), tools: tools, source: source, profile: profile))
 }
 
@@ -460,8 +462,16 @@ let compilationVariables: List<String> = [
   "SOURCE_DATE_EPOCH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "ZERO_AR_DATE",
 ]
 
-function inheritedEnvironment(): String {
-  return pipeline.compilationEnvironment(names: pipeline.codegenVariables) + pipeline.compilationEnvironment(names: compilationVariables)
+function inheritedEnvironment(): Result<String, CacheError> {
+  let codegen = try environmentOf(names: pipeline.codegenVariables)
+  return Ok(codegen + try environmentOf(names: compilationVariables))
+}
+
+function environmentOf(names: List<String>): Result<String, CacheError> {
+  return match pipeline.compilationEnvironment(names: names) {
+    Ok(settings) => Ok(settings),
+    Err(error) => Err(CacheError(message: error.message)),
+  }
 }
 
 /// Return a private copy only after validating the complete manifest and all

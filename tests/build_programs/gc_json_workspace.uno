@@ -12,7 +12,7 @@ type TestFailure = TestFailure(message: String)
 
 function checks(): Result<Int, TestFailure> {
   let source = match env.args(unused: 0) {
-    [_, provided] => provided,
+    Ok([_, provided]) => provided,
     _ => try jsonArray(index: 0, remaining: 300),
   }
   return Ok(match json.parse(source: source) {

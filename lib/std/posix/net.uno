@@ -946,7 +946,7 @@ export function close(reactor: =Reactor): Result<ReactorClosed, SystemError> {
 
 function allocateReadBuffer(capacity: Int): =ReadBufferAllocation {
   let allocatedBytes = bufferAllocationSize(capacity: capacity)
-  let =reservation = managedStorage.reserve(bytes: allocatedBytes)
+  let =reservation = managedStorage.reserveClamped(bytes: allocatedBytes)
   let =storage = hostAllocate(capacity: HostSize(value: allocatedBytes))
   let code = hostErrno
   return match managedStorage.observe(storage: storage) {

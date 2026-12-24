@@ -451,9 +451,15 @@ export function fileExists(path: String): Pred {
 
 /// argv without the process name (for shebang scripts: user args only after run).
 export function scriptArgs(unused: Int): List<String> {
-  return match list.tail(of: env.args(unused: unused)) {
-    None => [],
-    Some(t) => t,
+  return match env.args(unused: unused) {
+    Ok(found) => match list.tail(of: found) {
+      None => [],
+      Some(t) => t,
+    },
+    Err(error) => {
+      io.eprint(message: "error: " + error.message)
+      produce process.exit(code: 2)
+    },
   }
 }
 
@@ -469,8 +475,12 @@ export function resolveUno(arg: Option<String>): String {
   return match arg {
     Some(p) => p,
     None => match env.get(name: "UNO_BIN") {
-      Some(p) => p,
-      None => "./bin/uno",
+      Ok(Some(p)) => p,
+      Ok(None) => "./bin/uno",
+      Err(error) => {
+        io.eprint(message: "error: " + error.message)
+        produce process.exit(code: 2)
+      },
     },
   }
 }

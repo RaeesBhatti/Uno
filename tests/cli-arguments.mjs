@@ -71,6 +71,30 @@ try {
   await reject({ name: "run no source", args: ["run"], message: /missing source/ });
   await reject({ name: "run empty source", args: ["run", ""], message: /empty source path/ });
 
+  // An argument that is not UTF-8 is never decoded into another file's name.
+  for (const command of ["check", "fmt", "build", "run", "test"]) {
+    const cwd = await mkdtemp(join(scratch, "not-utf8-"));
+    await writeFile(join(cwd, "bad-\u{fffd}.uno"), unformatted);
+    if (process.platform === "linux") await writeFile(Buffer.concat([Buffer.from(join(cwd, "bad-")), Buffer.of(0xff), Buffer.from(".uno")]), unformatted);
+    const files = () => readdir(cwd, { encoding: "buffer" }).then((names) => Promise.all(names
+      .sort(Buffer.compare)
+      .map(async (name) => [name.toString("hex"), await readFile(Buffer.concat([Buffer.from(cwd + "/"), name]), "utf8")])));
+    const before = await files();
+    // Node encodes arguments as UTF-8, so the shell makes the byte.
+    const result = spawnSync("sh", ["-c", 'exec "$1" "$2" "$(printf "bad-\\377.uno")"', "sh", compiler, command], { cwd, env: environment, encoding: "utf8", timeout: 180_000 });
+    assert.equal(result.status, 2, `${command}: ${result.stdout}\n${result.stderr}`);
+    assert.equal(result.stdout, "", `${command} must not report success`);
+    assert.match(result.stderr, /argument 2 is not valid UTF-8/);
+    assert.deepEqual(await files(), before, `${command} must not touch any file`);
+  }
+
+  // Two values that are not UTF-8 must not share one build-cache key either.
+  const localized = await mkdtemp(join(scratch, "not-utf8-variable-"));
+  await writeFile(join(localized, "app.uno"), valid);
+  const inherited = spawnSync("sh", ["-c", 'LANG="$(printf "\\377")" exec "$1" run app.uno', "sh", compiler], { cwd: localized, env: environment, encoding: "utf8", timeout: 180_000 });
+  assert.equal(inherited.status, 2, inherited.stderr);
+  assert.match(inherited.stderr, /environment variable LANG is not valid UTF-8/);
+
   // Omission defaults are explicit and documented: native target, `dist` output.
   const defaults = await mkdtemp(join(scratch, "defaults-"));
   await writeFile(join(defaults, "app.uno"), valid);
@@ -93,7 +117,7 @@ try {
     'import "uno:list"',
     'import "posix:env"',
     "export function main(): Int {",
-    "  return match list.length(of: env.args(unused: 0)) { Ok(count) => count, Err(_) => 99 }",
+    "  return match env.args(unused: 0) { Ok(arguments) => match list.length(of: arguments) { Ok(count) => count, Err(_) => 99 }, Err(_) => 98 }",
     "}",
     "",
   ].join("\n"));

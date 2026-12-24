@@ -125,7 +125,7 @@ function readChunks(
     produce remaining
   }
   let allocated = allocationSize(capacity: requested)
-  let =reservation = managedStorage.reserve(bytes: allocated)
+  let =reservation = managedStorage.reserveClamped(bytes: allocated)
   let =allocation = hostAllocate(capacity: HostSize(value: allocated))
   return match managedStorage.observe(storage: allocation) {
     NullStorage(=missing) => {

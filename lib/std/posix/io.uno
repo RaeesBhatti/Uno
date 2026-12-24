@@ -179,7 +179,7 @@ function readStdinChunks(
 
 function readHostChunk(maximumBytes: Int): Result<Option<Bytes>, IoError> {
   let allocatedBytes = bufferAllocationSize(capacity: maximumBytes)
-  let =reservation = managedStorage.reserve(bytes: allocatedBytes)
+  let =reservation = managedStorage.reserveClamped(bytes: allocatedBytes)
   let =storage = hostAllocate(capacity: HostSize(value: allocatedBytes))
   return match managedStorage.observe(storage: storage) {
     NullStorage(=missing) => {

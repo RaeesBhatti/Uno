@@ -13,12 +13,12 @@ import "posix:path"
 import { type Path } from "posix:path"
 
 export function main(): Result<Int, ArithError> {
-  let argv = env.args(unused: 0)
-  let fileName = match list.tail(of: argv) {
-    None => "",
-    Some(rest) => match list.head(of: rest) {
-      None => "",
-      Some(p) => p,
+  let fileName = match env.args(unused: 0) {
+    Ok([_, given, ..._]) => given,
+    Ok(_) => "",
+    Err(error) => {
+      io.eprint(message: error.message)
+      produce ""
     },
   }
 

@@ -1211,8 +1211,9 @@ function checks(): Result<Int, TestFailure> {
 
   // Optional Node node:zlib interop directory
   match env.get(name: "UNO_COMPRESSION_INTEROP_DIR") {
-    Some(dir) => try runNodeInterop(dir: dir),
-    None => void,
+    Ok(Some(dir)) => try runNodeInterop(dir: dir),
+    Ok(None) => void,
+    Err(error) => try Err(TestFailure(message: error.message)),
   }
 
   io.print(message: "compression_streaming_demo: ALL PASS (gzip, zlib, rawDeflate, zstd, brotli)")

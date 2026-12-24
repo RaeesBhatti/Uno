@@ -175,8 +175,11 @@ function command(cmd: String, args: List<String>): Result<String, InstallError> 
 /// The per-user prefix, or "" without a home directory; `install` rejects "".
 export function defaultPrefix(): String {
   return match env.get(name: "HOME") {
-    Some("") => "",
-    Some(home) => home + "/.local",
-    None => "",
+    Ok(Some("")) | Ok(None) => "",
+    Ok(Some(home)) => home + "/.local",
+    Err(error) => {
+      io.eprint(message: "error: " + error.message)
+      produce ""
+    },
   }
 }

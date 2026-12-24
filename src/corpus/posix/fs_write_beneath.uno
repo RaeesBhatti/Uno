@@ -17,7 +17,7 @@ import "uno:log"
 type TestFailure = TestFailure(message: String)
 
 function checks(): Result<Int, TestFailure> {
-  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => try Err(TestFailure(message: "fixture requires TMPDIR")) }
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Ok(Some(value)) => value, _ => try Err(TestFailure(message: "fixture requires TMPDIR")) }
   let rootText = tempRoot + "/uno-fs-write-beneath-" + int.toString(
     of: date.nowMs(unused: 0),
   )

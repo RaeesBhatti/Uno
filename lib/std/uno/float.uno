@@ -108,6 +108,15 @@ extern "<math.h>" for posix {
   ): Float
 }
 
+extern "<fenv.h>" for posix {
+  type "int" as RoundingMode(value: Int)
+
+  constant "FE_TONEAREST" as toNearest: RoundingMode
+
+  function "fegetround" as selectedRounding(): RoundingMode
+  function "fesetround" as selectRounding(mode: RoundingMode): CInt
+}
+
 let outputCapacity: Int = 64
 let maximumDecimalBytes: Int = 67108864
 
@@ -147,11 +156,13 @@ function parseFiniteDecimalNative(
     to: HostChar(value: 0),
   )
   let =endStorage = makeEnd()
+  let priorRounding = roundToNearest()
   let raw = parseRaw(
     source: start,
     end: *endStorage,
     locale: numericLocale,
   )
+  restoreRounding(mode: priorRounding)
   let complete = parsedEnd(of: *endStorage)
     == charOffset(of: start, by: HostSize(value: length))
   let finite = hostIsFinite(value: raw).value != 0
@@ -161,6 +172,27 @@ function parseFiniteDecimalNative(
     produce Some(exposeProvenFinite(magnitude: raw, sign: raw))
   } else {
     produce None
+  }
+}
+
+// The C library converts decimals in the rounding mode the thread selected, but
+// Uno's decimal text and values are those of round-to-nearest. Both helpers leave
+// a thread that already rounds to nearest untouched.
+function roundToNearest(): RoundingMode {
+  let prior = selectedRounding()
+  restoreRounding(mode: toNearest)
+  return prior
+}
+
+function restoreRounding(mode: RoundingMode): void {
+  return if (selectedRounding().value == mode.value) {
+    produce void
+  } else {
+    // Both modes are ones the host reported, so selecting them succeeds.
+    produce match selectRounding(mode: mode).value == 0 {
+      true => void,
+      false => void,
+    }
   }
 }
 
@@ -177,15 +209,26 @@ function toStringNative(of: Float): String {
   } else {
     produce of
   }
-  let scientific = shortestScientific(
+  let priorRounding = roundToNearest()
+  let shortest = shortestScientific(
     magnitude: magnitude,
     significant: 1,
   )
+  restoreRounding(mode: priorRounding)
+  return match shortest {
+    Some(scientific) => (negative ? "-" : "") + layOut(scientific: scientific),
+    // Only a host whose `snprintf` fails outright gets here.
+    None => inspect(of),
+  }
+}
+
+/// The text of a positive number, with an exponent below 1e-6 and from 1e21.
+function layOut(scientific: Scientific): String {
   let Scientific(digits, exponent) = scientific
   let digitsText = ascii(chars: digits)
   let digitCount = listLength(values: digits)
   let decimalPosition = exactAdd(left: exponent, right: 1)
-  let body = if (decimalPosition > 0 && decimalPosition <= 21) {
+  return if (decimalPosition > 0 && decimalPosition <= 21) {
     produce if (decimalPosition >= digitCount) {
       produce digitsText + repeat(text: "0", count: exactSubtract(
         left: decimalPosition,
@@ -214,23 +257,24 @@ function toStringNative(of: Float): String {
     produce coefficient + "e" + (if (exponent >= 0) { produce "+" } else { produce "" })
       + int.toString(of: exponent)
   }
-  return if (negative) { produce "-" + body } else { produce body }
 }
+
+// This many significant digits round-trip every finite binary64 value.
+let maximumSignificant: Int = 17
 
 function shortestScientific(
   magnitude: Float,
   significant: Int,
-): Scientific {
-  // Unreachable: 17 significant digits round-trip every finite binary64 value.
-  if (significant > 17) {
-    return Scientific(digits: [0], exponent: 0)
+): Option<Scientific> {
+  if (significant > maximumSignificant) {
+    return None
   }
   let candidate = scientificCandidate(
     magnitude: magnitude,
     significant: significant,
   )
   return match candidate {
-    Some(value) => value,
+    Some(value) => Some(value),
     None => shortestScientific(
       magnitude: magnitude,
       significant: exactAdd(left: significant, right: 1),
@@ -284,7 +328,8 @@ function scientificCandidate(
         && exposeProvenFinite(magnitude: raw, sign: raw) == magnitude
       endEnd(of: endStorage)
       endChars(of: storage)
-      produce if (roundTrips && listLength(values: digits) == significant) {
+      let settled = roundTrips || significant == maximumSignificant
+      produce if (settled && listLength(values: digits) == significant) {
         produce Some(Scientific(digits: digits, exponent: exponent))
       } else {
         produce None

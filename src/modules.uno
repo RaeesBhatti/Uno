@@ -214,9 +214,10 @@ function resolveLibraryRoot(): Result<String, SystemError> {
     Err(error) => Err(libraryRootError(message: "cannot locate Uno executable: " + error.message)),
   }
   let bundledRoot = dirOf(path: dirOf(path: executable)) + "/lib"
-  let selected = match env.get(name: "UNO_LIB") {
-    Some(root) => root,
-    None => bundledRoot,
+  let selected = try match env.get(name: "UNO_LIB") {
+    Ok(Some(root)) => Ok(root),
+    Ok(None) => Ok(bundledRoot),
+    Err(error) => Err(libraryRootError(message: "invalid Uno library root (UNO_LIB): " + error.message)),
   }
   let validated = try match hostPath.fromString(value: selected) {
     Ok(path) => Ok(path),
@@ -518,18 +519,20 @@ export function compilerBinaryStamp(): String {
 
 export function compilerCacheBaseDir(): Option<String> {
   return match env.get(name: "XDG_CACHE_HOME") {
-    Some(base) => if (util.startsWith(s: base, prefix: "/") == Yes) {
+    Err(_) => None,
+    Ok(Some(base)) => if (util.startsWith(s: base, prefix: "/") == Yes) {
       produce Some(base + "/uno")
     } else {
       produce None
     },
-    None => match env.get(name: "HOME") {
-      Some(home) => if (util.startsWith(s: home, prefix: "/") == Yes) {
+    Ok(None) => match env.get(name: "HOME") {
+      Err(_) => None,
+      Ok(Some(home)) => if (util.startsWith(s: home, prefix: "/") == Yes) {
         produce Some(home + "/.cache/uno")
       } else {
         produce None
       },
-      None => None,
+      Ok(None) => None,
     },
   }
 }
@@ -539,7 +542,7 @@ function resolveCheckCacheDir(stamp: String): Option<String> {
     return None
   }
   return match env.get(name: "UNO_NO_CHECK_CACHE") {
-    Some("1") => None,
+    Ok(Some("1")) => None,
     _ => match compilerCacheBaseDir() {
       None => None,
       Some(base) => {
@@ -1199,7 +1202,7 @@ export function loadImportGraphWithOverlays(
 
 function timingNowMs(): Int {
   return match env.get(name: "UNO_TIMING") {
-    Some("1") => match hostClock.monotonicMilliseconds(unused: 0) {
+    Ok(Some("1")) => match hostClock.monotonicMilliseconds(unused: 0) {
       Ok(ms) => ms,
       Err(_) => 0,
     },
@@ -1209,7 +1212,7 @@ function timingNowMs(): Int {
 
 function timingReport(label: String, startedMs: Int): void {
   return match env.get(name: "UNO_TIMING") {
-    Some("1") => {
+    Ok(Some("1")) => {
       let ended = match hostClock.monotonicMilliseconds(unused: 0) {
         Ok(ms) => ms,
         Err(_) => startedMs,

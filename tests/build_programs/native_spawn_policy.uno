@@ -49,8 +49,9 @@ extern "<signal.h>" for posix {
 
 function checks(): Result<Int, TestFailure> {
   let probePath = match env.get(name: "UNO_SPAWN_POLICY_PROBE") {
-    None => try Err(TestFailure(message: "native spawn policy probe path is required")),
-    Some(value) => value,
+    Err(error) => try Err(TestFailure(message: error.message)),
+    Ok(None) => try Err(TestFailure(message: "native spawn policy probe path is required")),
+    Ok(Some(value)) => value,
   }
   let probe = process.executable(path: match path.fromString(value: probePath) {
     Err(error) => try Err(TestFailure(message: error.message)),

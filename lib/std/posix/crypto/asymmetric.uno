@@ -698,7 +698,7 @@ function openCryptoLocked(): Result<Symbols, CryptoAsymError> {
 
 function allocate(capacity: Int): =BufferStep {
   let allocated = exactAdd(left: capacity, right: 1)
-  let =reservation = managedStorage.reserve(bytes: allocated)
+  let =reservation = managedStorage.reserveClamped(bytes: allocated)
   let =allocation = hostAllocate(capacity: HostSize(value: allocated))
   return match managedStorage.observe(storage: allocation) {
     NullStorage(=missing) => {

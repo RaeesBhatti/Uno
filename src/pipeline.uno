@@ -870,7 +870,7 @@ export function nativeBuildInputs(prepared: PreparedNative, profile: NativeProfi
 /// Load, check, emit and verify a native program into `outDir`.
 function timingNowMs(): Int {
   return match env.get(name: "UNO_TIMING") {
-    Some("1") => match hostClock.monotonicMilliseconds(unused: 0) {
+    Ok(Some("1")) => match hostClock.monotonicMilliseconds(unused: 0) {
       Ok(ms) => ms,
       Err(_) => 0,
     },
@@ -880,7 +880,7 @@ function timingNowMs(): Int {
 
 function timingReport(label: String, startedMs: Int): void {
   return match env.get(name: "UNO_TIMING") {
-    Some("1") => {
+    Ok(Some("1")) => {
       let ended = match hostClock.monotonicMilliseconds(unused: 0) {
         Ok(ms) => ms,
         Err(_) => startedMs,
@@ -895,7 +895,7 @@ function timingReport(label: String, startedMs: Int): void {
 
 function shouldVerifyNativeIr(profile: NativeProfile): Pred {
   return match env.get(name: "UNO_VERIFY_IR") {
-    Some("1") => Yes,
+    Ok(Some("1")) => Yes,
     _ => match profile {
       NativeRelease => Yes,
       NativeFast => No,
@@ -925,7 +925,7 @@ function shouldUseModularBuild(clang: String, selectedTarget: Target, profile: N
   }
   return if (supported == No) { produce No } else {
     produce match env.get(name: "UNO_NO_MOD_CACHE") {
-      Some("1") => No,
+      Ok(Some("1")) => No,
       _ => Yes,
     }
   }
@@ -942,10 +942,13 @@ export let codegenVariables: List<String> = [
   "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
 ]
 
-export function compilationEnvironment(names: List<String>): String {
+export function compilationEnvironment(names: List<String>): Result<String, SystemError> {
   return match names {
-    [] => "",
-    [name, ...rest] => name + "=" + inspect(env.get(name: name)) + "\n" + compilationEnvironment(names: rest),
+    [] => Ok(""),
+    [name, ...rest] => {
+      let value = try env.get(name: name)
+      produce Ok(name + "=" + inspect(value) + "\n" + try compilationEnvironment(names: rest))
+    },
   }
 }
 
@@ -1472,8 +1475,12 @@ function prepareNativeModular(
   let llFile = outDir + "/" + stem + ".ll"
   let externCFile = outDir + "/" + stem + ".extern.c"
   let clang = toolchain.clang
+  let environment = try match compilationEnvironment(names: codegenVariables) {
+    Ok(settings) => Ok(settings),
+    Err(error) => { io.eprint(message: "error: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
+  }
   let toolIdentity = clang + "\n" + clangStamp + "\n" + nativeTarget.triple(of: selectedTarget) + "\n"
-    + compilationEnvironment(names: codegenVariables)
+    + environment
   // The clang flags separate the profiles, and ThinLTO bitcode from ordinary
   // objects.
   let irFlags = clangIrFlags(clang: clang, selectedTarget: selectedTarget, profile: profile)
@@ -2227,7 +2234,7 @@ function testHarnessSource(fileName: String, prefix: String, marker: String, sel
     + "}\n"
     + "\n"
     + "export function main(): Int {\n"
-    + "  return match selectedOutcome(arguments: env.args(unused: 0)) {\n"
+    + "  return match selectedOutcome(arguments: match env.args(unused: 0) { Ok(found) => found, Err(_) => [] }) {\n"
     + "    None => {\n"
     + "      io.eprint(message: \"uno test harness: expected one selected test index\")\n"
     + "      produce 2\n"
@@ -2919,12 +2926,13 @@ type LlvmOptResolution =
 /// `UNO_OPT_BIN`.
 function resolveLlvmOpt(): LlvmOptResolution {
   return match env.get(name: "UNO_OPT_BIN") {
-    Some(configured) => if (string.length(of: configured) == 0) {
+    Err(error) => LlvmOptUnavailable(message: error.message),
+    Ok(Some(configured)) => if (string.length(of: configured) == 0) {
       produce LlvmOptUnavailable(message: "UNO_OPT_BIN is set but empty")
     } else {
       produce requireConfiguredLlvmOpt(path: configured)
     },
-    None => findDefaultLlvmOpt(candidates: [
+    Ok(None) => findDefaultLlvmOpt(candidates: [
       "/home/linuxbrew/.linuxbrew/opt/llvm/bin/opt",
       "/opt/homebrew/opt/llvm/bin/opt",
       "/usr/local/opt/llvm/bin/opt",
@@ -2967,20 +2975,19 @@ type LlvmToolchainResolution =
 function resolveLlvmToolchain(): LlvmToolchainResolution {
   return match resolveLlvmOpt() {
     LlvmOptUnavailable(message) => LlvmToolchainUnavailable(message: message),
-    LlvmOptResolved(opt) => {
-      let clang = match env.get(name: "UNO_CLANG_BIN") {
-        None => parentDir(path: opt) + "/clang",
-        Some(path) => path,
-      }
-      if (clang == "") {
-        produce LlvmToolchainUnavailable(message: "UNO_CLANG_BIN is set but empty")
-      } else {
-        produce match llvmCompileCommand(clang: clang, values: []) {
-          Err(LlvmCompileCommandError(message)) => LlvmToolchainUnavailable(message: message),
-          Ok(_) => LlvmToolchainResolved(toolchain: LlvmToolchain(opt: opt, clang: clang)),
-        }
-      }
+    LlvmOptResolved(opt) => match env.get(name: "UNO_CLANG_BIN") {
+      Err(error) => LlvmToolchainUnavailable(message: error.message),
+      Ok(Some("")) => LlvmToolchainUnavailable(message: "UNO_CLANG_BIN is set but empty"),
+      Ok(Some(clang)) => toolchainWith(opt: opt, clang: clang),
+      Ok(None) => toolchainWith(opt: opt, clang: parentDir(path: opt) + "/clang"),
     },
+  }
+}
+
+function toolchainWith(opt: String, clang: String): LlvmToolchainResolution {
+  return match llvmCompileCommand(clang: clang, values: []) {
+    Err(LlvmCompileCommandError(message)) => LlvmToolchainUnavailable(message: message),
+    Ok(_) => LlvmToolchainResolved(toolchain: LlvmToolchain(opt: opt, clang: clang)),
   }
 }
 

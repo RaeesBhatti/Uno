@@ -74,7 +74,7 @@ import "posix:env" as env
 import "posix:io" as io
 import "uno:int" as int
 function required(name: String): String {
-  return match env.get(name: name) { Some(value) => value, None => "missing HTML benchmark input: " + name }
+  return match env.get(name: name) { Ok(Some(value)) => value, _ => "missing HTML benchmark input: " + name }
 }
 export function main(): Int {
   if (fixture.main() != 0) { return 3 }

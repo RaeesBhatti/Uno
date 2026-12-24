@@ -661,6 +661,10 @@ export function posixPrograms(uno: String): Int {
     NativeCase(name: "json_entries_field", source: "tests/build_programs/json_entries_field.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "json_native_kernel", source: "tests/build_programs/json_native_kernel.uno", check: NativeExpected(profile: FastNative, expected: 42)),
     NativeCase(name: "dict_json_kernels", source: "tests/build_programs/dict_json_kernels.uno", check: NativeZero(profile: FastNative)),
+    NativeCase(name: "dict_literal_equality", source: "tests/build_programs/dict_literal_equality.uno", check: NativeZero(profile: FastNative)),
+    NativeCase(name: "float_rounding_mode", source: "tests/build_programs/float_rounding_mode.uno", check: NativeZero(profile: ReleaseNative)),
+    NativeCase(name: "byte_order_mark", source: "tests/build_programs/byte_order_mark.uno", check: NativeZero(profile: FastNative)),
+    NativeCase(name: "storage_portable", source: "tests/build_programs/storage_portable.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "json_object_scan", source: "tests/build_programs/json_object_scan.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "utf8_validation", source: "tests/build_programs/utf8_validation.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "bloom_filter", source: "tests/build_programs/bloom_filter.uno", check: NativeZero(profile: FastNative)),
@@ -702,6 +706,7 @@ export function posixPrograms(uno: String): Int {
     NativeCase(name: "fs_directory_beneath", source: "src/corpus/posix/fs_directory_beneath.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "date_demo", source: "tests/build_programs/date_demo.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "date_parity", source: "tests/build_programs/date_parity.uno", check: NativeZero(profile: FastNative)),
+    NativeCase(name: "date_range_parity", source: "tests/build_programs/date_range_parity.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "crypto_demo", source: "tests/build_programs/crypto_demo.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "aes_gcm_demo", source: "tests/build_programs/aes_gcm_demo.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "crypto_signature_provider", source: "tests/build_programs/crypto_signature_provider.uno", check: NativeExpected(profile: FastNative, expected: 0)),
@@ -1508,6 +1513,7 @@ export function webPrograms(uno: String): Int {
       "tail_sum", "string_concat", "match_demo", "question", "list_map",
       "json_roundtrip", "multi_main", "url_demo", "urlpattern_demo",
       "tagged_template", "async_result", "extern_bind", "date_demo", "date_parity",
+      "date_range_parity", "dict_literal_equality", "byte_order_mark", "storage_portable",
       "web_crypto_demo", "crypto_demo", "crypto_hash_vectors", "aes_gcm_demo",
       "crypto_streaming_web", "data_numerics_demo", "string_text_demo",
       "wrapper_representation",
@@ -1572,6 +1578,18 @@ export function webPrograms(uno: String): Int {
     )
     produce increment(n: withSchema)
   }
+  let mountCode = lib.runExitBounded(
+    cmd: "node",
+    args: ["tests/reactive-ui-mount.mjs"],
+    seconds: 20,
+  )
+  let withMount = if (mountCode == 0) {
+    io.print(message: "PASS rejected browser views change nothing")
+    produce withReactive
+  } else {
+    io.eprint(message: "FAIL rejected browser views exit=" + lib.intStr(n: mountCode))
+    produce increment(n: withReactive)
+  }
   let todoOut = lib.tmpDir(prefix: "uno-web-todo")
   let todoBuild = if (string.length(of: todoOut) == 0) {
     produce 2
@@ -1608,10 +1626,10 @@ export function webPrograms(uno: String): Int {
   }
   let withTodo = if (todoRun == 0) {
     io.print(message: "PASS todo SSR/resume example contract")
-    produce withReactive
+    produce withMount
   } else {
     io.eprint(message: "FAIL todo SSR/resume example exit=" + lib.intStr(n: todoRun))
-    produce increment(n: withReactive)
+    produce increment(n: withMount)
   }
   let chromiumReady = lib.runInheritBounded(
     cmd: "sh",
@@ -2008,8 +2026,8 @@ export function llvmVerifier(uno: String): Int {
   let clangSentinel = dir + "/clang"
   let clangMarker = dir + "/clang-invoked"
   let realOpt = match env.get(name: "UNO_OPT_BIN") {
-    Some(path) => path,
-    None => "/opt/homebrew/opt/llvm/bin/opt",
+    Ok(Some(path)) => path,
+    _ => "/opt/homebrew/opt/llvm/bin/opt",
   }
   let sourceWritten = hostFs.writeText(
     file: source,
@@ -2506,7 +2524,7 @@ function compilerBoundaryContracts(uno: String): Int {
 }
 
 function nativeRuntimeContracts(uno: String): Int {
-  let optBin = match env.get(name: "UNO_OPT_BIN") { Some(value) => value, None => "opt" }
+  let optBin = match env.get(name: "UNO_OPT_BIN") { Ok(Some(value)) => value, _ => "opt" }
   return match releaseOutput(
     cmd: "sh",
     args: ["-c", "set -eu; p=$(command -v \"$1\"); d=$(dirname \"$p\"); test -x \"$d/opt\"; test -x \"$d/clang\"; printf '%s\\n' \"$d\"", "uno-llvm-prerequisite", optBin],
